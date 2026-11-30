@@ -39,6 +39,8 @@ export interface AgentHostSyncState {
   sessionRoots: Record<string, string>
   /** `PI_WORKBENCH_WEB_SEARCH_KEY_*` 环境变量增量，供内置 pi-web-access 扩展在配置更新后即时生效 */
   webSearchEnv?: Record<string, string | null>
+  /** 子进程 `globalThis.fetch` 是否跟随操作系统代理（默认 true，设置页切换后实时推送热生效） */
+  useSystemProxy?: boolean
 }
 
 /**

@@ -1,8 +1,9 @@
 /**
  * 主进程系统代理适配：让 Node 运行时的全局 `fetch` 与 `ws` 跟随操作系统代理设置。
  *
- * Pi Agent、供应商目录、GitHub 与联网搜索均在主进程调用 `globalThis.fetch`；
- * Node 内置 undici `fetch` 默认忽略操作系统代理（Windows WinINET / macOS / Linux）。
+ * 供应商目录、GitHub、自动更新与云端连接在主进程调用 `globalThis.fetch` / `ws`；
+ * Agent 与插件的独立 `utilityProcess` 则复用 `./proxy-fetch.js` 的 `installUtilitySystemProxy`
+ * 接入同一套 Chromium NetworkService 代理路径。
  * 开启后把 `http:` / `https:` 请求路由给 Electron `net.fetch`（走 Chromium 网络栈与
  * 系统代理 / PAC / SOCKS5），`ws:` / `wss:` 连接经 Chromium `resolveProxy()` 解析后
  * 通过 `https-proxy-agent` / `socks-proxy-agent` 建隧道；关闭时直接回退到原始 `fetch`。
@@ -16,6 +17,27 @@ import * as net from 'net'
 import * as tls from 'tls'
 import type { ClientRequestArgs } from 'http'
 import type { Duplex } from 'stream'
+import {
+  createSystemProxyFetch,
+  extractHttpUrl,
+  isLoopbackUrl,
+  type FetchInput,
+  type FetchLike,
+  type NetFetchInit,
+  type NetFetchLike,
+  type SystemProxyFetchDeps,
+} from './proxy-fetch.js'
+
+export {
+  createSystemProxyFetch,
+  extractHttpUrl,
+  isLoopbackUrl,
+  type FetchInput,
+  type FetchLike,
+  type NetFetchInit,
+  type NetFetchLike,
+  type SystemProxyFetchDeps,
+}
 
 interface ProxyAgentConnectOpts extends Omit<ClientRequestArgs, 'host' | 'port'> {
   host?: string | null
@@ -48,79 +70,6 @@ const { HttpsProxyAgent } = requireProxyAgent('https-proxy-agent') as {
 }
 const { SocksProxyAgent } = requireProxyAgent('socks-proxy-agent') as {
   SocksProxyAgent: ProxyAgentConstructor
-}
-
-export type FetchInput = string | URL | Request
-
-export type FetchLike = (input: FetchInput, init?: RequestInit) => Promise<Response>
-
-export type NetFetchInit = RequestInit & {
-  bypassCustomProtocolHandlers?: boolean
-}
-
-export type NetFetchLike = (input: string | Request, init?: NetFetchInit) => Promise<Response>
-
-export interface SystemProxyFetchDeps {
-  isEnabled: () => boolean
-  isAppReady: () => boolean
-  baseFetch: FetchLike
-  netFetch: NetFetchLike | null
-}
-
-/** 回环地址直连不走系统代理，防止本机 Vite / OAuth 回调 / 局部测试服务被代理劫持 */
-export function isLoopbackUrl(rawUrl: string): boolean {
-  try {
-    const hostname = new URL(rawUrl).hostname.toLowerCase()
-    return (
-      hostname === 'localhost' ||
-      hostname === '127.0.0.1' ||
-      hostname === '::1' ||
-      hostname === '[::1]' ||
-      hostname.endsWith('.localhost')
-    )
-  } catch {
-    return false
-  }
-}
-
-/** 提取 http(s) URL；非 http(s)（如 file:/data:/blob: 或非法地址）返回 null，交回原始 fetch */
-export function extractHttpUrl(input: FetchInput): string | null {
-  let raw: string | null = null
-  if (typeof input === 'string') {
-    raw = input
-  } else if (input instanceof URL) {
-    raw = input.href
-  } else if (typeof input === 'object' && input !== null && 'url' in input && typeof input.url === 'string') {
-    raw = input.url
-  }
-  if (!raw) return null
-  try {
-    const parsed = new URL(raw)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * 构造可热切换的全局 fetch 包装器。
- * 保持单一函数身份：即便第三方 SDK 在初始化时缓存了 `globalThis.fetch`，开关切换仍能即时生效。
- */
-export function createSystemProxyFetch(deps: SystemProxyFetchDeps): FetchLike {
-  return (input: FetchInput, init?: RequestInit): Promise<Response> => {
-    if (!deps.isEnabled() || !deps.netFetch || !deps.isAppReady()) {
-      return deps.baseFetch(input, init)
-    }
-    const httpUrl = extractHttpUrl(input)
-    if (!httpUrl || isLoopbackUrl(httpUrl)) {
-      return deps.baseFetch(input, init)
-    }
-    const target: string | Request = input instanceof URL ? input.toString() : input
-    const nextInit: NetFetchInit = init
-      ? { ...init, bypassCustomProtocolHandlers: true }
-      : { bypassCustomProtocolHandlers: true }
-    return deps.netFetch(target, nextInit)
-  }
 }
 
 export type ProxyProtocol =

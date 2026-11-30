@@ -238,6 +238,16 @@ class PluginHostProcess {
     return this.child.kill()
   }
 
+  syncSystemProxy(enabled: boolean): void {
+    if (!this.child || this.disposed || this.crashed) return
+    const msg: MainToPluginWorkerMessage = { type: 'sync-proxy', enabled }
+    try {
+      this.child.postMessage(msg)
+    } catch {
+      // worker 可能已退出
+    }
+  }
+
   call<T>(method: PluginWorkerRpcMethod, payload: unknown, timeoutMs: number): Promise<T> {
     if (!this.child || this.disposed || this.crashed) {
       return Promise.reject(new Error('Plugin process is not running'))
@@ -329,6 +339,8 @@ export interface PluginManagerOptions {
   childRegistry?: ChildRegistry
   /** 插件 RPC 超时上限（毫秒，默认 30_000） */
   rpcTimeoutMs?: number
+  /** 读取当前系统代理总开关（用于初始化插件 utilityProcess，默认 true） */
+  getUseSystemProxy?: () => boolean
 }
 
 const DEFAULT_PLUGIN_RPC_TIMEOUT_MS = 30_000
@@ -595,6 +607,7 @@ export class PluginManager {
         {
           workspaceDir,
           plugins: verified.map((item) => item.descriptor),
+          useSystemProxy: this.options.getUseSystemProxy ? this.options.getUseSystemProxy() : true,
         },
         rpcTimeoutMs
       )
@@ -664,6 +677,13 @@ export class PluginManager {
   /** 测试用：强杀该工作区的插件 utilityProcess 以验证崩溃自愈 */
   killWorkerForTest(workspaceDir: string): boolean {
     return this.workspaces.get(this.mapKey(workspaceDir))?.worker?.killForTest() ?? false
+  }
+
+  /** 将最新系统代理开关热推送给所有运行中的插件 utilityProcess */
+  syncSystemProxy(enabled: boolean): void {
+    for (const state of this.workspaces.values()) {
+      state.worker?.syncSystemProxy(enabled)
+    }
   }
 
   /** 当前工作区的插件信息 */

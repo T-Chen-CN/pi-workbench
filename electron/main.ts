@@ -419,6 +419,7 @@ const terminalManager = new TerminalManager({
 
 const pluginManager = new PluginManager({
   stateFilePath: path.join(getAppDir(), 'config', 'workspace-plugins.json'),
+  getUseSystemProxy: () => getAppSettingsCache().useSystemProxy !== false,
   onChanged: (workspaceDir) => {
     broadcastToWindows('plugins:changed', { workspaceDir })
   }
@@ -501,6 +502,7 @@ const agentIpcContext: AgentIpcContext = {
   getMainWindow: () => mainWindow,
   getDefaultPermissionLevel: () => getAppSettingsCache().permissionLevel,
   getLanguage: () => ((getAppSettingsCache().language ?? 'zh') === 'en' ? 'en' : 'zh'),
+  getUseSystemProxy: () => getAppSettingsCache().useSystemProxy !== false,
   logger: agentLogger,
   notificationText,
   notify: (event) => notificationRouter.notify(event)
@@ -695,7 +697,16 @@ const cloudIpcContext: CloudIpcContext = {
   }
 }
 
-registerSettingsIpc({ onSettingsSaved: (saved) => syncAllTitleBarOverlays(saved.theme) })
+registerSettingsIpc({
+  onSettingsSaved: (saved) => {
+    syncAllTitleBarOverlays(saved.theme)
+    const useSystemProxy = saved.useSystemProxy !== false
+    for (const workspaceDir of agentRegistry.listWorkspaces()) {
+      agentRegistry.get(workspaceDir)?.pushSyncState?.()
+    }
+    pluginManager.syncSystemProxy(useSystemProxy)
+  }
+})
 registerWebSearchIpc()
 registerMcpIpc({ agentRegistry, logger: agentLogger })
 registerCloudIpc(cloudIpcContext)

@@ -27,6 +27,7 @@ import {
   refreshSystemProxy,
   uninstallSystemProxy,
 } from '../../electron/system-proxy'
+import { installUtilitySystemProxy } from '../../electron/proxy-fetch'
 
 afterEach(() => {
   uninstallSystemProxy()
@@ -495,5 +496,81 @@ describe('createHttpConnectAgent & parseFirstHttpProxyEntry', () => {
       await new Promise<void>((resolve) => socksServer.close(() => resolve()))
       await new Promise<void>((resolve) => targetServer.close(() => resolve()))
     }
+  })
+})
+
+describe('installUtilitySystemProxy', () => {
+  it('wraps globalThis.fetch with single-identity hot toggling, bypasses loopback, logs changes, and restores cleanly', async () => {
+    const saved = globalThis.fetch
+    const stubBase = vi.fn(async () => new Response('direct'))
+    const stubNet = vi.fn(async () => new Response('proxied'))
+    globalThis.fetch = stubBase as unknown as typeof globalThis.fetch
+
+    let enabled = true
+    const infoLogs: string[] = []
+    const handle = installUtilitySystemProxy({
+      getEnabled: () => enabled,
+      netFetch: stubNet,
+      logger: { info: (...args: unknown[]) => infoLogs.push(args.map(String).join(' ')) },
+      label: '[AgentHost]',
+    })
+
+    try {
+      expect(handle.isInstalled()).toBe(true)
+      // 模拟第三方 SDK（如 @google/genai / openai）初始化时缓存 globalThis.fetch 引用
+      const cachedFetch = globalThis.fetch
+
+      // 初始未显式 refresh 时不提前打日志，待首帧 syncState 同步到真实设置后再记一次
+      expect(infoLogs).toEqual([])
+      handle.refresh()
+      handle.refresh()
+      expect(infoLogs).toEqual(['[AgentHost] System proxy enabled'])
+
+      // 外部 HTTPS 走 netFetch，回环地址走原始直连
+      expect(await (await cachedFetch('https://generativelanguage.googleapis.com/v1beta/models')).text()).toBe(
+        'proxied'
+      )
+      expect(stubNet).toHaveBeenCalledTimes(1)
+      expect(stubNet).toHaveBeenCalledWith('https://generativelanguage.googleapis.com/v1beta/models', {
+        bypassCustomProtocolHandlers: true,
+      })
+
+      expect(await (await cachedFetch('http://127.0.0.1:11434/v1/models')).text()).toBe('direct')
+      expect(stubBase).toHaveBeenCalledTimes(1)
+
+      // 热关闭系统代理：即便使用缓存的 cachedFetch 也立即回退直连
+      enabled = false
+      handle.refresh()
+      expect(infoLogs).toEqual([
+        '[AgentHost] System proxy enabled',
+        '[AgentHost] System proxy disabled',
+      ])
+      expect(await (await cachedFetch('https://api.openai.com/v1/responses')).text()).toBe('direct')
+      expect(stubBase).toHaveBeenCalledTimes(2)
+      expect(stubNet).toHaveBeenCalledTimes(1)
+
+      // 热重新开启
+      enabled = true
+      handle.refresh()
+      expect(await (await cachedFetch('https://api.anthropic.com/v1/messages')).text()).toBe('proxied')
+      expect(stubNet).toHaveBeenCalledTimes(2)
+    } finally {
+      handle.uninstall()
+      expect(globalThis.fetch).toBe(stubBase)
+      globalThis.fetch = saved
+    }
+  })
+
+  it('returns a safe no-op handle without touching globalThis.fetch when netFetch is unavailable', () => {
+    const saved = globalThis.fetch
+    const handle = installUtilitySystemProxy({
+      getEnabled: () => true,
+      netFetch: null,
+    })
+    expect(handle.isInstalled()).toBe(false)
+    expect(globalThis.fetch).toBe(saved)
+    handle.refresh()
+    handle.uninstall()
+    expect(globalThis.fetch).toBe(saved)
   })
 })

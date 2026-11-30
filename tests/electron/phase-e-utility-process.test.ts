@@ -1045,4 +1045,247 @@ module.exports = {
     expect(gracefulPluginKill).toHaveBeenCalledTimes(1)
     expect(killedPids).toEqual([-51001, -51002])
   })
+
+  it('syncs and hot-toggles system proxy fetch in Agent utilityProcess via sync-state', async () => {
+    const workspace = await makeTempDir('pw-phase-e-agent-proxy-')
+    const savedFetch = globalThis.fetch
+    const directFetch = vi.fn(async () => new Response('direct'))
+    const proxyFetch = vi.fn(async () => new Response('proxied'))
+    globalThis.fetch = directFetch as unknown as typeof globalThis.fetch
+
+    let useSystemProxy = true
+    const workerHandles: Array<{ detach: () => void }> = []
+    let capturedSdkFetch: typeof globalThis.fetch | null = null
+    const infoLogs: string[] = []
+
+    const fakeAgent: AgentRuntimeInstance = {
+      initialize: async () => {
+        // 模拟第三方 AI SDK 在 initialize 时缓存 globalThis.fetch
+        capturedSdkFetch = globalThis.fetch
+        return { success: true }
+      },
+      chat: (async (sessionIdOrMessage: string, maybeMessage?: string | AgentChatOptions) => {
+        const message = typeof maybeMessage === 'string' ? maybeMessage : sessionIdOrMessage
+        const res = await (capturedSdkFetch ?? globalThis.fetch)(message)
+        return { success: true, response: await res.text() }
+      }) as AgentRuntimeInstance['chat'],
+      abort: async () => undefined,
+      steer: async () => ({ success: true }),
+      dispose: async () => undefined,
+      requestSessionRoot: async () => ({ success: true }),
+      listSessions: async () => [],
+      openSession: async () => ({ success: true }),
+      createSession: async () => ({ success: true }),
+      closeSession: async () => undefined,
+      renameSession: async () => ({ success: true }),
+      deleteSession: async () => ({ success: true }),
+      getContextUsage: async () => ({ success: true }),
+      compactContext: async () => ({ success: true }),
+      rewindToLastUser: async () => ({ success: true }),
+      listBranches: async () => ({ success: true }),
+      switchBranch: async () => ({ success: true }),
+      getToolResultMeta: async () => ({ success: true }),
+      readToolResultChunk: async () => ({ success: true }),
+      getToolResultImage: async () => ({ success: true }),
+      getToolResultText: async () => ({ success: true }),
+      exportSessionMarkdown: async () => ({ success: true }),
+      exportSessionHtml: async () => ({ success: true }),
+      getSessionJsonlPath: async () => ({ success: true }),
+      getModelCapabilities: async () => ({ success: true }),
+      listPromptResources: async () => ({ success: true }),
+      getPlan: async () => ({ success: true }),
+      approvePlan: async () => ({ success: true }),
+      rejectPlan: async () => ({ success: true }),
+      getSessionSettings: async () => ({ success: true }),
+      setSessionModel: async () => ({ success: true }),
+      setSessionThinking: async () => ({ success: true }),
+      setSessionPermission: async () => ({ success: true }),
+      getSessionStats: async () => ({ success: true }),
+      getSessionMessages: () => [],
+      getMessageHistory: () => [],
+      getCurrentSessionId: () => 's-proxy',
+      hasRunningSessions: () => [],
+    }
+
+    const fork: UtilityProcessForkFn = () => {
+      const harness = createMockUtilityProcess(52001)
+      workerHandles.push(
+        attachAgentHostWorker(harness.workerPort, {
+          createAgent: () => fakeAgent,
+          netFetch: proxyFetch,
+        })
+      )
+      return harness.child
+    }
+
+    const client = new AgentHostClient({
+      workspaceDir: workspace,
+      forkUtilityProcess: fork,
+      createMessageChannel: () => createMockMessageChannel().channel,
+      childRegistry: new ChildRegistry(),
+      hostCallbacks: {
+        credentials: createFileCredentialStore({
+          path: path.join(workspace, 'creds.json'),
+          cipher: {
+            encrypt: (plain) => `enc:${Buffer.from(plain, 'utf-8').toString('base64')}`,
+            decrypt: (stored) => Buffer.from(stored.slice(4), 'base64').toString('utf-8'),
+          },
+        }),
+        modelsStore: createFileModelsStore({ path: path.join(workspace, 'models.json') }),
+        readDocument: async () => null,
+        requestApproval: async () => ({ action: 'allow-once' }),
+        getWorktreeContext: () => '',
+        onWorktreeSwitch: async () => ({ success: false, error: 'unused' }),
+        resolveSessionRoot: () => workspace,
+        isSessionOfWorkspace: () => true,
+        getSyncState: (): AgentHostSyncState => ({
+          defaultPermissionLevel: 'ask',
+          language: 'zh',
+          webAccessConfigVersion: '',
+          sessionRoots: {},
+          useSystemProxy,
+        }),
+        onSessionTitle: () => undefined,
+        onSessionRootChanged: () => undefined,
+        logger: {
+          info: (...args: unknown[]) => infoLogs.push(args.map(String).join(' ')),
+          warn: () => undefined,
+          error: () => undefined,
+          debug: () => undefined,
+        },
+      },
+    })
+
+    try {
+      const init = await client.initialize({
+        workspaceDir: workspace,
+        agentDir: path.join(workspace, 'agent'),
+        apiConfig: { providerId: 'google', modelId: 'gemini-2.5-flash' },
+        allowModelNetwork: false,
+      })
+      expect(init).toEqual({ success: true })
+
+      // 1. useSystemProxy=true：外网走 proxyFetch，回环走 directFetch
+      const r1 = await client.chat('https://generativelanguage.googleapis.com/v1beta/models')
+      expect(r1).toMatchObject({ success: true, response: 'proxied' })
+      const rLoop = await client.chat('http://127.0.0.1:11434/v1/chat')
+      expect(rLoop).toMatchObject({ success: true, response: 'direct' })
+
+      // 2. 热关闭开关并主动 pushSyncState()：不重启 utilityProcess，已缓存的 SDK fetch 立刻切回直连
+      useSystemProxy = false
+      client.pushSyncState()
+      await vi.waitFor(() => {
+        expect(infoLogs).toContain('[AgentHost] System proxy disabled')
+      })
+      const r2 = await client.chat('https://generativelanguage.googleapis.com/v1beta/models')
+      expect(r2).toMatchObject({ success: true, response: 'direct' })
+
+      // 3. 热重新开启
+      useSystemProxy = true
+      client.pushSyncState()
+      const r3 = await client.chat('https://api.openai.com/v1/responses')
+      expect(r3).toMatchObject({ success: true, response: 'proxied' })
+    } finally {
+      await client.dispose()
+      for (const h of workerHandles) h.detach()
+      expect(globalThis.fetch).toBe(directFetch)
+      globalThis.fetch = savedFetch
+    }
+  })
+
+  it('syncs and hot-toggles system proxy fetch in Plugin utilityProcess via PluginManager.syncSystemProxy', async () => {
+    const workspace = await makeTempDir('pw-phase-e-plugin-proxy-')
+    const stateDir = await makeTempDir('pw-phase-e-plugin-proxy-state-')
+    const stateFilePath = path.join(stateDir, 'workspace-plugins.json')
+    const pluginDir = path.join(workspace, '.pi-workbench', 'plugins', 'net-plugin')
+    await fs.mkdir(pluginDir, { recursive: true })
+    await fs.writeFile(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({
+        id: 'net-plugin',
+        name: 'Net Plugin',
+        version: '1.0.0',
+        main: 'index.js',
+        contributes: {
+          commands: [{ id: 'net.fetch', title: 'Fetch URL' }],
+        },
+      }),
+      'utf-8'
+    )
+    await fs.writeFile(
+      path.join(pluginDir, 'index.js'),
+      `module.exports = {
+        activate(api) {
+          api.registerCommand('net.fetch', async (url) => {
+            const res = await fetch(String(url))
+            return { success: true, output: await res.text() }
+          })
+        }
+      }`,
+      'utf-8'
+    )
+
+    const savedFetch = globalThis.fetch
+    const directFetch = vi.fn(async () => new Response('plugin-direct'))
+    const proxyFetch = vi.fn(async () => new Response('plugin-proxied'))
+    globalThis.fetch = directFetch as unknown as typeof globalThis.fetch
+
+    let useSystemProxy = false
+    const workerHandles: Array<{ detach: () => void }> = []
+
+    const fork: PluginUtilityProcessForkFn = () => {
+      const harness = createMockUtilityProcess(53001)
+      workerHandles.push(
+        attachPluginHostWorker(harness.workerPort, {
+          netFetch: proxyFetch,
+        })
+      )
+      return harness.child as unknown as PluginUtilityProcessLike
+    }
+
+    const manager = new PluginManager({
+      watch: false,
+      stateFilePath,
+      isolateInUtilityProcess: true,
+      workerModulePath: '/virtual/plugin-host-worker.js',
+      forkUtilityProcess: fork,
+      childRegistry: new ChildRegistry(),
+      getUseSystemProxy: () => useSystemProxy,
+    })
+
+    try {
+      manager.loadWorkspace(workspace)
+      manager.setEnabled(workspace, 'net-plugin', true)
+      await manager.whenReady(workspace)
+
+      // 初始 useSystemProxy=false：插件走直连
+      await expect(
+        manager.invoke(workspace, 'net.fetch', 'https://api.example.com/v1')
+      ).resolves.toEqual({ success: true, output: 'plugin-direct' })
+
+      // 热开启系统代理：无需重载插件立即走 proxyFetch
+      useSystemProxy = true
+      manager.syncSystemProxy(true)
+      await expect(
+        manager.invoke(workspace, 'net.fetch', 'https://api.example.com/v1')
+      ).resolves.toEqual({ success: true, output: 'plugin-proxied' })
+
+      // 回环地址仍直连
+      await expect(
+        manager.invoke(workspace, 'net.fetch', 'http://localhost:8080/health')
+      ).resolves.toEqual({ success: true, output: 'plugin-direct' })
+
+      // 热关闭系统代理
+      useSystemProxy = false
+      manager.syncSystemProxy(false)
+      await expect(
+        manager.invoke(workspace, 'net.fetch', 'https://api.example.com/v1')
+      ).resolves.toEqual({ success: true, output: 'plugin-direct' })
+    } finally {
+      await manager.disposeAllAsync()
+      for (const h of workerHandles) h.detach()
+      expect(globalThis.fetch).toBe(directFetch)
+      globalThis.fetch = savedFetch
+    }
+  })
 })

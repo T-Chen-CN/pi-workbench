@@ -271,6 +271,8 @@ export interface RegisteredAgent {
   getMcpStatuses?: () => Promise<McpServerStatus[]> | McpServerStatus[]
   /** 热刷新已连接的 MCP 服务器配置 */
   refreshMcpServers?: (servers?: McpServerConfig[]) => Promise<McpServerStatus[]>
+  /** 将主进程最新同步状态（含 useSystemProxy / language / permissionLevel）热推给隔离 utilityProcess */
+  pushSyncState?: () => void
 }
 
 interface Entry {

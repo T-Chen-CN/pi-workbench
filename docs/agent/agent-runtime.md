@@ -10,6 +10,7 @@
 ## 1. 运行位置与进程隔离（Phase E）
 
 - **默认隔离运行（Electron `utilityProcess`）**：每个打开的工作区在独立的 Electron `utilityProcess` 中承载 `AgentRuntimeHost`（`electron/agent-host-worker.ts`，调用 `pi-bridge`），主进程持有实现 `RegisteredAgent` 契约的代理 `electron/agent-host-client.ts`，并将子进程 PID 登记进 `childRegistry`（`group: 'utility'`）以确保退出时整棵进程树可靠回收。
+- **系统代理一致性**：主进程通过 `electron/system-proxy.ts`、Agent 与插件 `utilityProcess` 通过共享的 `electron/proxy-fetch.ts`（`installUtilitySystemProxy`，按需加载 Electron `utilityProcess` 原生 `net.fetch` 并默认 `credentials: 'omit'`）统一将非回环 `http(s)` 请求接入 Chromium NetworkService 系统代理；设置页切换 `useSystemProxy` 时主进程立即通过 `sync-state` / `sync-proxy` 热同步至全部活跃子进程，无需重启。
 - **高频直连流式通道（`MessagePort`）**：主进程通过 `MessageChannelMain` 建链，将 `port1` 转交给 Agent `utilityProcess`、将 `port2` 经 `agent:stream-port` 直接转交给渲染层 `preload.cts`。流式 token / thinking / tool 轨迹事件由 Agent 进程直推渲染层，**零主进程逐 token 中转**；仅在单测或无头环境未绑定端口时回退 `parentPort` → `agent:stream`。
 - **受控宿主 RPC（凭证不越界）**：供应商 API Key 与 OAuth 凭证始终留在主进程的 `safeStorage` 加密存储中，**永不写入环境变量、永不随初始化载荷下发、永不在 utilityProcess 落盘明文**。Agent 进程通过 `CredentialStore` 代理按需走 `host:req`（`credentials:get` / `set` / `delete` / `list` / `has` / `modify`）向主进程请求，并复用主进程的文件锁与 OAuth 刷新互斥锁；模型目录缓存（`modelsStore`）、文档读取（`readDocument`）、工具审批（`requestApproval`）与工作树切换（`onWorktreeSwitch`）同理走受控宿主 RPC。
 - **崩溃自愈**：当 Agent `utilityProcess` 异常退出（非主动 `dispose`）时，`AgentHostClient` 立即拒绝在途 RPC、由主进程通过 `approvalBroker.cancelWorkspace` 解除挂起审批、从 `agentRegistry` 原子摘除失效条目并向全部窗口广播 `agent:host-crashed`（渲染层立即释放流式态）；下一次 `ensureWorkspaceAgent()` / `agent:initialize` / `agent:chat` 会自动拉起全新 `utilityProcess` 无缝恢复。

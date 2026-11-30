@@ -264,6 +264,20 @@ export class AgentHostClient implements RegisteredAgent {
     return this.child.kill()
   }
 
+  /** 将最新主进程同步状态（如 useSystemProxy / language / permissionLevel）主动推送给运行中的 utilityProcess */
+  pushSyncState(): void {
+    if (!this.child || this.disposed || this.crashed) return
+    try {
+      const msg: MainToAgentWorkerMessage = {
+        type: 'sync-state',
+        syncState: this.hostCallbacks.getSyncState(),
+      }
+      this.child.postMessage(msg)
+    } catch {
+      // worker 可能已退出
+    }
+  }
+
   /**
    * 为渲染层 webContents 建立直连 Agent utilityProcess 的 MessagePort 流通道。
    * 同一 `(AgentHostClient, webContents.id)` 自动去重；页面销毁或重载时自动清理。

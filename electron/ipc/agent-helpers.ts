@@ -33,6 +33,8 @@ export interface AgentIpcContext {
   getMainWindow: () => BrowserWindow | null
   getDefaultPermissionLevel: () => unknown
   getLanguage: () => 'zh' | 'en'
+  /** 子进程 `globalThis.fetch` 是否跟随操作系统代理（未注入时默认 true） */
+  getUseSystemProxy?: () => boolean
   logger: LoggerLike
   notificationText: () => { approval: string; complete: string; error: string }
   notify: (event: NotificationPayload) => void

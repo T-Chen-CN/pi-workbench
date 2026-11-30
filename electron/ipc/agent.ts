@@ -173,6 +173,7 @@ async function initializeWorkspaceAgent(
             webAccessConfigVersion: currentWebSearchConfigVersion(),
             sessionRoots: coordinator ? coordinator.getSessionRootsSnapshot() : {},
             webSearchEnv: currentWebSearchEnvSnapshot(),
+            useSystemProxy: context.getUseSystemProxy ? context.getUseSystemProxy() : true,
           }),
           onSessionTitle: (sessionId, title) => {
             broadcastToWindows('agent:session-title', { workspaceDir, sessionId, title })

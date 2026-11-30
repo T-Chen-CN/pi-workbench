@@ -39,6 +39,7 @@ import {
   type ParentPortLike,
   type ParentPortMessageEvent,
 } from './agent-host-protocol.js'
+import { installUtilitySystemProxy, type NetFetchLike } from './proxy-fetch.js'
 
 type CredentialStoreLike = NonNullable<AgentConfig['credentials']>
 type CredentialValue = Awaited<ReturnType<CredentialStoreLike['read']>>
@@ -113,6 +114,8 @@ export interface AgentRuntimeInstance {
 
 export interface AgentHostWorkerDeps {
   createAgent?: () => AgentRuntimeInstance
+  /** 测试可显式注入 netFetch 替身；未传时在真实 Electron utilityProcess 自动探测 electron.net.fetch */
+  netFetch?: NetFetchLike | null
 }
 
 export interface AgentHostWorkerHandle {
@@ -178,6 +181,7 @@ export function attachAgentHostWorker(
     language: 'zh',
     webAccessConfigVersion: '',
     sessionRoots: {},
+    useSystemProxy: true,
   }
 
   const post = (message: AgentWorkerToMainMessage): void => {
@@ -188,8 +192,38 @@ export function attachAgentHostWorker(
     }
   }
 
+  const emitHostEvent = (
+    event: AgentHostEventName,
+    payload: unknown
+  ): void => {
+    post({ type: 'host:event', event, payload })
+  }
+
+  const workerLogger: AgentLogger = {
+    info: (...args: unknown[]) =>
+      emitHostEvent('log', { level: 'info', args: serializeLogArgs(args) }),
+    warn: (...args: unknown[]) =>
+      emitHostEvent('log', { level: 'warn', args: serializeLogArgs(args) }),
+    error: (...args: unknown[]) =>
+      emitHostEvent('log', { level: 'error', args: serializeLogArgs(args) }),
+    debug: (...args: unknown[]) =>
+      emitHostEvent('log', { level: 'debug', args: serializeLogArgs(args) }),
+  }
+
+  // 在任何模型 / MCP / 联网搜索请求发起前挂载全局 fetch 代理包装器，确保与主进程 useSystemProxy 开关一致且可热切换
+  const proxyHandle = installUtilitySystemProxy({
+    getEnabled: () => syncState.useSystemProxy !== false,
+    netFetch: deps.netFetch,
+    logger: workerLogger,
+    label: '[AgentHost]',
+  })
+
   const applySyncState = (next?: AgentHostSyncState): void => {
     if (!next) return
+    const nextUseSystemProxy =
+      typeof next.useSystemProxy === 'boolean'
+        ? next.useSystemProxy
+        : syncState.useSystemProxy !== false
     syncState = {
       defaultPermissionLevel: next.defaultPermissionLevel,
       language: next.language === 'en' ? 'en' : 'zh',
@@ -197,6 +231,7 @@ export function attachAgentHostWorker(
         typeof next.webAccessConfigVersion === 'string' ? next.webAccessConfigVersion : '',
       sessionRoots:
         next.sessionRoots && typeof next.sessionRoots === 'object' ? { ...next.sessionRoots } : {},
+      useSystemProxy: nextUseSystemProxy,
     }
     if (next.webSearchEnv && typeof next.webSearchEnv === 'object') {
       for (const [envKey, value] of Object.entries(next.webSearchEnv)) {
@@ -208,6 +243,7 @@ export function attachAgentHostWorker(
         }
       }
     }
+    proxyHandle.refresh()
   }
 
   const collectRunningSessionIds = (): string[] => {
@@ -224,13 +260,6 @@ export function attachAgentHostWorker(
       runningSessionIds: collectRunningSessionIds(),
       currentSessionId: agent.getCurrentSessionId(),
     })
-  }
-
-  const emitHostEvent = (
-    event: AgentHostEventName,
-    payload: unknown
-  ): void => {
-    post({ type: 'host:event', event, payload })
   }
 
   const hostRequest = <T>(
@@ -252,17 +281,6 @@ export function attachAgentHostWorker(
       post({ type: 'host:req', callId, method, payload })
     })
     return raceWithAbortSignal(operation, signal)
-  }
-
-  const workerLogger: AgentLogger = {
-    info: (...args: unknown[]) =>
-      emitHostEvent('log', { level: 'info', args: serializeLogArgs(args) }),
-    warn: (...args: unknown[]) =>
-      emitHostEvent('log', { level: 'warn', args: serializeLogArgs(args) }),
-    error: (...args: unknown[]) =>
-      emitHostEvent('log', { level: 'error', args: serializeLogArgs(args) }),
-    debug: (...args: unknown[]) =>
-      emitHostEvent('log', { level: 'debug', args: serializeLogArgs(args) }),
   }
 
   /** 受控凭证代理：所有明文加解密与落盘均留在主进程 safeStorage 中完成 */
@@ -689,6 +707,7 @@ export function attachAgentHostWorker(
     detach: () => {
       port.off?.('message', onMessage)
       port.removeListener?.('message', onMessage)
+      proxyHandle.uninstall()
       closeAllAttachedPorts()
       rejectPendingHostCalls('Agent host worker detached')
     },

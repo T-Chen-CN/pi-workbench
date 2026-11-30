@@ -13,6 +13,7 @@ import {
   type ParentPortLike,
   type ParentPortMessageEvent,
 } from './agent-host-protocol.js'
+import { installUtilitySystemProxy, type NetFetchLike } from './proxy-fetch.js'
 
 export interface VerifiedPluginDescriptor {
   id: string
@@ -49,12 +50,17 @@ export interface PluginWorkerLoadResult {
 
 export type PluginWorkerRpcMethod = 'load-plugins' | 'invoke-command' | 'emit-hook' | 'dispose'
 
-export type MainToPluginWorkerMessage = {
-  type: 'rpc:req'
-  id: number
-  method: PluginWorkerRpcMethod
-  payload: unknown
-}
+export type MainToPluginWorkerMessage =
+  | {
+      type: 'rpc:req'
+      id: number
+      method: PluginWorkerRpcMethod
+      payload: unknown
+    }
+  | {
+      type: 'sync-proxy'
+      enabled: boolean
+    }
 
 export type PluginWorkerToMainMessage =
   | { type: 'ready' }
@@ -101,6 +107,8 @@ interface WorkerLoadedPlugin {
 
 export interface PluginHostWorkerDeps {
   requireModule?: (entryPath: string) => unknown
+  /** 测试可显式注入 netFetch 替身；未传时在真实 Electron utilityProcess 自动探测 electron.net.fetch */
+  netFetch?: NetFetchLike | null
 }
 
 export interface PluginHostWorkerHandle {
@@ -143,6 +151,7 @@ export function attachPluginHostWorker(
 ): PluginHostWorkerHandle {
   let loadedPlugins: WorkerLoadedPlugin[] = []
   const commandIndex = new Map<string, PluginCommandHandler>()
+  let useSystemProxy = true
 
   const post = (message: PluginWorkerToMainMessage): void => {
     try {
@@ -160,6 +169,13 @@ export function attachPluginHostWorker(
       args: serializeLogArgs(args),
     })
   }
+
+  const proxyHandle = installUtilitySystemProxy({
+    getEnabled: () => useSystemProxy,
+    netFetch: deps.netFetch,
+    logger: { info: (...args: unknown[]) => emitLog('info', 'host', args) },
+    label: '[PluginHost]',
+  })
 
   const deactivateAll = async (): Promise<void> => {
     const previous = loadedPlugins
@@ -180,7 +196,12 @@ export function attachPluginHostWorker(
   const handleLoadPlugins = async (payload: {
     workspaceDir: string
     plugins: VerifiedPluginDescriptor[]
+    useSystemProxy?: boolean
   }): Promise<PluginWorkerLoadResult> => {
+    if (typeof payload.useSystemProxy === 'boolean') {
+      useSystemProxy = payload.useSystemProxy
+    }
+    proxyHandle.refresh()
     await deactivateAll()
     const entries: PluginWorkerActivationEntry[] = []
 
@@ -320,6 +341,13 @@ export function attachPluginHostWorker(
     const raw = event?.data
     if (!raw || typeof raw !== 'object') return
     const msg = raw as MainToPluginWorkerMessage
+    if (msg.type === 'sync-proxy') {
+      if (typeof msg.enabled === 'boolean') {
+        useSystemProxy = msg.enabled
+        proxyHandle.refresh()
+      }
+      return
+    }
     if (msg.type !== 'rpc:req') return
 
     void (async () => {
@@ -339,6 +367,7 @@ export function attachPluginHostWorker(
     detach: () => {
       port.off?.('message', onMessage)
       port.removeListener?.('message', onMessage)
+      proxyHandle.uninstall()
     },
   }
 }
