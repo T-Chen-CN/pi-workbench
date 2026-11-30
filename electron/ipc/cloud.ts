@@ -747,6 +747,33 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true, docs: Array.isArray(res.data.docs) ? res.data.docs : [] }
   })
 
+  handleIpc('cloud:knowledge:read', async (_event, id: string) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest('GET', `/v1/knowledge/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      doc: res.data.doc,
+      content: typeof res.data.content === 'string' ? res.data.content : '',
+    }
+  })
+
+  handleIpc(
+    'cloud:knowledge:update',
+    async (_event, input: { id: string; title?: string; tags?: string[]; content?: string }) => {
+      const clean = String(input?.id ?? '').trim()
+      if (!clean) return { success: false, error: 'id is required' }
+      const payload: Record<string, unknown> = {}
+      if (input.title !== undefined) payload.title = input.title
+      if (input.tags !== undefined) payload.tags = input.tags
+      if (input.content !== undefined) payload.content = input.content
+      const res = await cloudRequest('PUT', `/v1/knowledge/${encodeURIComponent(clean)}`, payload)
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, doc: res.data.doc }
+    }
+  )
+
   handleIpc(
     'cloud:knowledge:addNote',
     async (_event, input: { title: string; content: string; tags?: string[] }) => {
@@ -878,6 +905,97 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     const res = await cloudRequest('POST', `/v1/subtasks/${encodeURIComponent(clean)}/cancel`, {})
     if (!res.ok) return { success: false, error: res.error }
     return { success: true }
+  })
+
+  // ------------------------------ 云端单会话控制（Phase 2） ------------------------------
+
+  handleIpc('cloud:session:status', async () => {
+    const res = await cloudRequest('GET', '/v1/session/status')
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, status: res.data }
+  })
+
+  handleIpc('cloud:session:compact', async () => {
+    const res = await cloudRequest('POST', '/v1/session/compact', {}, 60_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      tokensBefore:
+        typeof res.data.tokensBefore === 'number' ? res.data.tokensBefore : undefined,
+      estimatedTokensAfter:
+        typeof res.data.estimatedTokensAfter === 'number'
+          ? res.data.estimatedTokensAfter
+          : undefined,
+    }
+  })
+
+  handleIpc('cloud:session:setThinking', async (_event, level: string) => {
+    const clean = String(level ?? '').trim()
+    if (!clean) return { success: false, error: 'level is required' }
+    const res = await cloudRequest('PUT', '/v1/session/thinking', { level: clean })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      thinkingLevel: typeof res.data.thinkingLevel === 'string' ? res.data.thinkingLevel : clean,
+    }
+  })
+
+  handleIpc('cloud:session:export', async (_event, language?: 'zh' | 'en') => {
+    const lang = language === 'en' ? 'en' : 'zh'
+    const res = await cloudRequest('GET', `/v1/session/export?lang=${lang}`, undefined, 30_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      title: typeof res.data.title === 'string' ? res.data.title : undefined,
+      filename: typeof res.data.filename === 'string' ? res.data.filename : undefined,
+      content: typeof res.data.content === 'string' ? res.data.content : '',
+    }
+  })
+
+  // ------------------------------ 云端通知配置与测试推送（Phase 1） ------------------------------
+
+  handleIpc('cloud:notifications:get', async () => {
+    const res = await cloudRequest('GET', '/v1/notifications/config')
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      config: {
+        prefs: res.data.prefs,
+        vapidPublicKey: typeof res.data.vapidPublicKey === 'string' ? res.data.vapidPublicKey : '',
+        subscriptions: Array.isArray(res.data.subscriptions) ? res.data.subscriptions : [],
+      },
+    }
+  })
+
+  handleIpc(
+    'cloud:notifications:save',
+    async (_event, prefs: Record<string, unknown>) => {
+      const res = await cloudRequest('PUT', '/v1/notifications/config', prefs ?? {})
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, prefs: res.data.prefs }
+    }
+  )
+
+  handleIpc('cloud:notifications:deleteSub', async (_event, id: string) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest(
+      'DELETE',
+      `/v1/notifications/subscriptions/${encodeURIComponent(clean)}`
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  handleIpc('cloud:notifications:test', async (_event, subscriptionId?: string) => {
+    const res = await cloudRequest(
+      'POST',
+      '/v1/notifications/test',
+      subscriptionId ? { subscriptionId } : {},
+      20_000
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, result: res.data.result }
   })
 }
 

@@ -16,6 +16,7 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const CLOUD_RUNTIME_DEPS = [
+  '@block65/webcrypto-web-push',
   '@earendil-works/pi-ai',
   '@earendil-works/pi-coding-agent',
   '@modelcontextprotocol/sdk',

@@ -750,7 +750,11 @@ export default function App() {
   })
 
   useEffect(() => {
-    const off = piAgentAPI.onNotifyClick(({ workspaceDir, sessionId }) => {
+    const off = piAgentAPI.onNotifyClick(({ target, workspaceDir, sessionId }) => {
+      if (target === 'cloud') {
+        setView('cloud')
+        return
+      }
       void (async () => {
         if (workspaceDir) {
           await openWorkspaceRef.current(workspaceDir)

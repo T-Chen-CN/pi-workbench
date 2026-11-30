@@ -152,24 +152,25 @@ pi-workbench/
 │   ├── i18n/                     # 类型安全 i18next 词条与错误目录（@pi-workbench/i18n，供桌面端渲染层、主进程与云端 Web 共用）
 │   │   └── src/                  # resources / errors / index
 │   └── cloud-ui/                 # 桌面端与云端 Web 共享云端业务 UI（@pi-workbench/cloud-ui，基于 @pi-workbench/ui & @pi-workbench/i18n）
-│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudMcpManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel）
+│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudMcpManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings）
 │
 ├── apps/cloud/                   # 云端服务（npm workspace，不依赖 Electron）
 │   ├── src/
-│   │   ├── main.ts               # 装配：存储 / 云端会话 / 审批代理 / 后台 Sub-Agent / 调度器 / 附件与知识库 / 派活器 / 两条 WS / 静态客户端
+│   │   ├── main.ts               # 装配：存储 / 云端会话 / 审批代理 / 后台 Sub-Agent / 推送通知 / 调度器 / 附件与知识库 / 派活器 / 两条 WS / 静态客户端
 │   │   ├── config.ts             # 环境变量（PI_CLOUD_*），加密 key 与 cookie secret 必填
-│   │   ├── http/                 # Router、REST 控制面（含 /v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks）、Web 客户端静态托管
+│   │   ├── http/                 # Router、REST 控制面（含 /v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
 │   │   ├── mcp/                  # 云端 MCP 配置加密存储、脱敏、连接测试与输出脱敏
+│   │   ├── notifications/        # 自有客户端主动通知与 Web Push 分发服务（@block65/webcrypto-web-push + 加密 ES256 VAPID + 免打扰与 404/410 清理）
 │   │   ├── scheduler/            # croner 持久化定时任务与提醒调度器（宽限补跑 + 5 分钟下限护栏 + main/subagent 模式）
-│   │   ├── subagent/             # 后台轻量 Sub-Agent 运行器（SessionManager.inMemory 隔离、只读+Depth=1 护栏、长报告自动入库、subagent-event 唤醒）
-│   │   ├── knowledge/            # 多模态附件存储与魔数校验、文档分块、unpdf PDF 提取与 FTS5 知识库服务
+│   │   ├── subagent/             # 后台轻量 Sub-Agent 运行器（SessionManager.inMemory 隔离、多轮 StallWatchdog、partialReport 降级、长报告自动入库、subagent-event 防抖聚合唤醒）
+│   │   ├── knowledge/            # 多模态附件存储与定期孤儿清理、文档分块、unpdf PDF 提取与 FTS5 知识库读写服务
 │   │   ├── ws/hub.ts             # 客户端与设备两条通道、seq/ack/resume、outbox、回退后快照广播
 │   │   ├── tasks/                # 工单状态机、授权强制点、派活器
-│   │   ├── agent/                # 云端单会话（内置工具 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批）与 trace 投影
+│   │   ├── agent/                # 云端单会话（内置工具 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批 + 会话控制与导出）与 trace 投影
 │   │   ├── auth/                 # scrypt 口令、token 哈希、限速熔断、cookie
 │   │   ├── secure/               # AES-256-GCM 配置加密
-│   │   └── store/                # Node 24 node:sqlite (WAL Schema v6：含 task_diffs / mcp_servers / schedules / attachments / knowledge FTS5 / tool_approval_policies / subagent_runs + 自动迁移)
-│   ├── web-src/                  # Web 控制台源码（React + Tailwind + @pi-workbench/cloud-ui，本地 Vite 构建到 web-dist/）
+│   │   └── store/                # Node 24 node:sqlite (WAL Schema v8：含 task_diffs / mcp_servers / schedules / attachments / knowledge FTS5 / tool_approval_policies / subagent_runs / push_subscriptions + 自动迁移)
+│   ├── web-src/                  # Web 控制台与 PWA 源码（React + Tailwind + @pi-workbench/cloud-ui + manifest.webmanifest/sw.js/icons，本地 Vite 构建到 web-dist/）
 │   └── deploy/                   # systemd 单元、Caddy 片段（含 /v1/attachments* 与 /v1/knowledge* 25MB 路由）、每日备份、按需拉取更新脚本
 │
 ├── electron/cloud/               # 终端执行器（device agent），只跑在桌面端主进程
@@ -336,9 +337,11 @@ ChatPanel.handleSubmit
 | `cloud:webSearch:get` / `save` | invoke | 云端联网搜索配置读写（主进程代理，Key 不进渲染层） |
 | `cloud:schedules:list` / `create` / `update` / `delete` / `runNow` / `runs` | invoke | 云端定时任务与提醒管理与运行日志查询 |
 | `cloud:attachments:upload` | invoke | 上传云端对话附件（图片 / 文档，返回附件元信息） |
-| `cloud:knowledge:list` / `addNote` / `upload` / `delete` / `search` | invoke | 云端个人知识库条目管理、文件入库与 FTS5 检索 |
+| `cloud:knowledge:list` / `read` / `update` / `addNote` / `upload` / `delete` / `search` | invoke | 云端个人知识库条目管理、全文阅读与笔记编辑、文件入库与 FTS5 检索 |
 | `cloud:approvals:list` / `respond` / `setPolicy` / `deletePolicy` | invoke | 云端外部写操作审批队列查询、多端确认与逐工具权限覆盖管理 |
 | `cloud:subtasks:list` / `get` / `cancel` | invoke | 后台 Sub-Agent 任务列表、完整报告读取与运行中中止 |
+| `cloud:session:status` / `compact` / `setThinking` / `export` | invoke | 云端单会话上下文状态查询、手动压缩、思考档位切换与 Markdown 导出 |
+| `cloud:notifications:get` / `save` / `deleteSub` / `test` | invoke | 云端主动通知偏好、免打扰时段、推送设备管理与测试推送 |
 | `cloud:clientOpen` / `clientSend` / `clientClose` / `clientState` | invoke | 云端页的客户端通道（token 留在主进程） |
 | `cloud:state` / `cloud:client-frame` / `cloud:client-state` | main → renderer | 执行器状态、云端帧与通道状态 |
 

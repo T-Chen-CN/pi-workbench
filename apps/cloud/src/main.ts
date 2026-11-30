@@ -57,6 +57,7 @@ import { CloudScheduler } from './scheduler/scheduler.js'
 import { CloudSubagentRunner } from './subagent/runner.js'
 import { CloudAttachmentStore } from './knowledge/attachments.js'
 import { CloudKnowledgeService } from './knowledge/knowledge-service.js'
+import { CloudPushService } from './notifications/push-service.js'
 import {
   applyCloudWebSearchRuntime,
   createCloudWebGuardExtension,
@@ -96,6 +97,7 @@ export interface CloudServer {
   knowledge: CloudKnowledgeService
   approvalBroker: CloudApprovalBroker
   subagents: CloudSubagentRunner
+  pushService: CloudPushService
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -118,6 +120,12 @@ export interface CloudServerHooks {
   runEphemeralPrompt?: (options: EphemeralPromptOptions) => Promise<EphemeralPromptResult>
   /** 覆盖云端审批超时窗口（毫秒，测试可缩短） */
   approvalTimeoutMs?: number
+  /** 覆盖后台 Sub-Agent 完成事件防抖聚合窗口（毫秒，默认 2500；测试可设为 0 或更短） */
+  subagentEventThrottleMs?: number
+  /** 覆盖 Web Push HTTP 发送器（测试拦截请求，避免打公网推送网关） */
+  pushFetch?: typeof fetch
+  /** 覆盖 VAPID subject 标识 */
+  vapidSubject?: string
 }
 
 export async function createCloudServer(
@@ -144,6 +152,13 @@ export async function createCloudServer(
   await attachments.init()
   void attachments.pruneUnused().catch(() => undefined)
   const knowledge = new CloudKnowledgeService(store)
+  const pushService = new CloudPushService({
+    store,
+    encryptionKey: config.encryptionKey,
+    ...(hooks.vapidSubject ? { vapidSubject: hooks.vapidSubject } : {}),
+    ...(hooks.pushFetch ? { fetchImpl: hooks.pushFetch } : {}),
+    logger,
+  })
 
   // D9：生产环境若尚无管理员账号且未显式提供 PI_CLOUD_SETUP_TOKEN，
   // 启动时自动生成一次性 32 字符随机口令驻留内存并打印一次日志，彻底杜绝公网首启抢注。
@@ -165,6 +180,7 @@ export async function createCloudServer(
   })
 
   const agent = new AgentManager()
+  let subagentsRef: CloudSubagentRunner | null = null
   const session = new CloudSession({
     agent,
     store,
@@ -172,6 +188,10 @@ export async function createCloudServer(
     dispatcher: null as unknown as TaskDispatcher,
     attachments,
     logger,
+    getActiveSubagentCount: () => subagentsRef?.activeCount ?? 0,
+    ...(hooks.subagentEventThrottleMs !== undefined
+      ? { subagentEventThrottleMs: hooks.subagentEventThrottleMs }
+      : {}),
     // 入口屏障：重建窗口里运行时与 sessionId 都不可用（F-13）
     ready: () => ensureAgent(),
   })
@@ -208,6 +228,7 @@ export async function createCloudServer(
 
   const unreadEventSeqs: number[] = []
   const seenTaskUnreadKeys = new Set<string>()
+  const pushedTaskKeys = new Set<string>()
   const initialReadState = store.getReadState()
   /** 重启后尚未有新事件前，基于 lastReadAt 估算历史未读数；首次 markRead 清零 */
   let persistedUnreadAtBaseline = initialReadState.lastReadAt
@@ -225,8 +246,46 @@ export async function createCloudServer(
       seenTaskUnreadKeys.add(key)
       if (seenTaskUnreadKeys.size > 500) seenTaskUnreadKeys.clear()
       unreadEventSeqs.push(seq)
+      if (status === 'waiting_human' || status === 'done' || status === 'failed') {
+        const pushKey = `${event.task.id}:${status}`
+        if (!pushedTaskKeys.has(pushKey)) {
+          pushedTaskKeys.add(pushKey)
+          if (pushedTaskKeys.size > 500) pushedTaskKeys.clear()
+          const taskTitle = event.task.spec.title || event.task.id
+          const title =
+            status === 'waiting_human'
+              ? 'Pi Cloud · 工单等待你的决定'
+              : status === 'done'
+                ? 'Pi Cloud · 工单已完成'
+                : 'Pi Cloud · 工单执行失败'
+          void pushService
+            .notify({
+              category: 'taskAttention',
+              title,
+              body: `${event.task.id} · ${taskTitle}`,
+              url: '/',
+              tag: `task-${event.task.id}`,
+              urgent: status === 'waiting_human' || status === 'failed',
+            })
+            .catch(() => undefined)
+        }
+      }
     } else if (event.type === 'approval_request') {
       unreadEventSeqs.push(seq)
+      const approval = event.approval
+      const label = approval.serverName
+        ? `${approval.serverName} · ${approval.rawToolName || approval.toolName}`
+        : approval.rawToolName || approval.toolName
+      void pushService
+        .notify({
+          category: 'approvalRequired',
+          title: 'Pi Cloud · 需要确认外部操作',
+          body: approval.summary ? `${label}：${approval.summary}` : label,
+          url: '/',
+          tag: `approval-${approval.requestId}`,
+          urgent: true,
+        })
+        .catch(() => undefined)
     } else if (
       event.type === 'subagent_run' &&
       (event.run.status === 'completed' || event.run.status === 'failed')
@@ -366,6 +425,20 @@ export async function createCloudServer(
       createCloudKnowledgeToolsExtension(knowledge),
     ],
     onCompleted: async (run) => {
+      if (run.status === 'completed' || run.status === 'failed') {
+        void pushService
+          .notify({
+            category: 'subagentFinished',
+            title:
+              run.status === 'completed'
+                ? 'Pi Cloud · 后台调研已完成'
+                : 'Pi Cloud · 后台调研未完成',
+            body: run.summary ? `${run.title}：${run.summary}` : run.title,
+            url: '/#subtasks',
+            tag: `subagent-${run.id}`,
+          })
+          .catch(() => undefined)
+      }
       await session.triggerSubagentEvent(run)
     },
     onAllIdle: () => {
@@ -381,6 +454,7 @@ export async function createCloudServer(
       }
     },
   })
+  subagentsRef = subagents
   subagents.recoverStaleRuns()
 
   const scheduler = new CloudScheduler({
@@ -402,7 +476,7 @@ export async function createCloudServer(
           summary: `Started background subtask ${spawned.run.id} for schedule "${schedule.title}"`,
         }
       }
-      return session.triggerScheduleEvent({
+      const outcome = await session.triggerScheduleEvent({
         scheduleId: schedule.id,
         title: schedule.title,
         kind: schedule.kind,
@@ -411,6 +485,18 @@ export async function createCloudServer(
         firedAt: ctx.firedAt,
         trigger: ctx.trigger,
       })
+      if (outcome.ok) {
+        void pushService
+          .notify({
+            category: 'scheduleFired',
+            title: `Pi Cloud · 定时提醒：${schedule.title}`,
+            body: schedule.prompt,
+            url: '/',
+            tag: `schedule-${schedule.id}`,
+          })
+          .catch(() => undefined)
+      }
+      return outcome
     },
     onNotice: (level, text, key) => {
       hub.publish({ type: 'notice', level, text, at: Date.now(), key })
@@ -479,6 +565,7 @@ export async function createCloudServer(
     knowledge,
     approvalBroker,
     subagents,
+    pushService,
     isProduction,
     logger,
   })
@@ -1339,12 +1426,21 @@ export async function createCloudServer(
     }
   }
 
+  const ATTACHMENT_PRUNE_INTERVAL_MS = 6 * 60 * 60_000
+  let lastAttachmentPruneAt = Date.now()
+
   const sweeper = setInterval(() => {
     void dispatcher.sweepTimeouts().catch((error) => logger.warn('[cloud] sweeper failed:', error))
     loginLimiter.prune()
     pairLimiter.prune()
     // F-41：无活跃工单且空闲 ≥30 分钟、且自上次整理以来有新活动或自动记忆可整理时，触发梦境整理
     const now = Date.now()
+    if (now - lastAttachmentPruneAt >= ATTACHMENT_PRUNE_INTERVAL_MS) {
+      lastAttachmentPruneAt = now
+      void attachments
+        .pruneUnused()
+        .catch((error) => logger.warn('[cloud] periodic attachment prune failed:', error))
+    }
     if (
       agentReady &&
       !dreamRunning &&
@@ -1371,6 +1467,7 @@ export async function createCloudServer(
     knowledge,
     approvalBroker,
     subagents,
+    pushService,
     hub,
     dispatcher,
     session,
@@ -1433,6 +1530,7 @@ export async function createCloudServer(
         await serverClosed
         await Promise.allSettled([...deviceFrameChains.values()])
         // 3. 停止并释放云端 Agent（先等在途初始化/重载收尾，确保 McpClientHost 全部子进程与传输被完整关闭）
+        session.dispose()
         if (applyingConfig) await applyingConfig.catch(() => undefined)
         if (agentInitializing) await agentInitializing.catch(() => undefined)
         await session.stopReply().catch(() => undefined)

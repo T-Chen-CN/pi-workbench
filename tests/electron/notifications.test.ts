@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_NOTIFICATION_PREFS,
   NotificationRouter,
+  extractCloudFrameNotification,
   normalizeNotificationPrefs,
   notificationCopy,
   notificationSummary,
+  type CloudNotificationTrackers,
 } from '../../electron/notifications'
 
 const event = {
@@ -141,5 +143,143 @@ describe('NotificationRouter 退出中静默', () => {
     const deliver = vi.fn()
     const router = new NotificationRouter(deliver, () => undefined, () => false)
     expect(router.notify(event)).toBe(true)
+  })
+})
+
+describe('extractCloudFrameNotification (Desktop Cloud OS notifications)', () => {
+  function makeTrackers(): CloudNotificationTrackers {
+    return {
+      taskStatuses: new Map<string, string>(),
+      subagentStatuses: new Map<string, string>(),
+    }
+  }
+
+  it('seeds baseline from snapshot without emitting notifications', () => {
+    const trackers = makeTrackers()
+    const snapFrame = {
+      type: 'snapshot',
+      snapshot: {
+        tasks: [{ id: 't-1', status: 'done', spec: { title: 'Old task' } }],
+        subagentRuns: [{ id: 'sub-1', status: 'completed', title: 'Old research' }],
+      },
+    }
+    expect(extractCloudFrameNotification(snapFrame, trackers, 'zh')).toBeNull()
+    expect(trackers.taskStatuses.get('t-1')).toBe('done')
+    expect(trackers.subagentStatuses.get('sub-1')).toBe('completed')
+
+    // Re-receiving the same terminal status does not re-notify
+    expect(
+      extractCloudFrameNotification(
+        { type: 'event', event: { type: 'subagent_run', run: { id: 'sub-1', status: 'completed', title: 'Old research' } } },
+        trackers,
+        'zh'
+      )
+    ).toBeNull()
+  })
+
+  it('extracts approval_request, subagent terminal, task transitions, and suppresses immediate duplicate message_end', () => {
+    const trackers = makeTrackers()
+    const now = 1_700_000_000_000
+
+    const appr = extractCloudFrameNotification(
+      {
+        type: 'event',
+        event: {
+          type: 'approval_request',
+          approval: {
+            requestId: 'cappr-1',
+            toolName: 'mcp__gcal__delete_event',
+            serverName: 'Google Calendar',
+            rawToolName: 'delete_event',
+            summary: 'Delete standup',
+          },
+        },
+      },
+      trackers,
+      'zh',
+      now
+    )
+    expect(appr).toMatchObject({
+      kind: 'approval',
+      target: 'cloud',
+      workspaceDir: null,
+      sessionId: 'cloud',
+    })
+    expect(appr?.body).toContain('Google Calendar')
+    expect(appr?.body).toContain('delete_event')
+
+    // Running subagent does not notify
+    expect(
+      extractCloudFrameNotification(
+        {
+          type: 'event',
+          event: { type: 'subagent_run', run: { id: 'sub-2', status: 'running', title: 'AI News' } },
+        },
+        trackers,
+        'en',
+        now + 100
+      )
+    ).toBeNull()
+
+    // Subagent transitions to completed -> emits notification and records cooldown timestamp
+    const subDone = extractCloudFrameNotification(
+      {
+        type: 'event',
+        event: {
+          type: 'subagent_run',
+          run: { id: 'sub-2', status: 'completed', title: 'AI News', summary: '3 highlights ready' },
+        },
+      },
+      trackers,
+      'en',
+      now + 200
+    )
+    expect(subDone).toMatchObject({
+      kind: 'complete',
+      target: 'cloud',
+      title: 'Pi Cloud · Background research finished',
+    })
+
+    // Immediate follow-up assistant summary within 10s is suppressed to avoid double OS buzz
+    expect(
+      extractCloudFrameNotification(
+        { type: 'event', event: { type: 'message_end', messageId: 'a-1', text: 'Here is the summary' } },
+        trackers,
+        'en',
+        now + 3_000
+      )
+    ).toBeNull()
+
+    // Later assistant reply (e.g., scheduled reminder) after cooldown notifies cleanly
+    const reply = extractCloudFrameNotification(
+      { type: 'event', event: { type: 'message_end', messageId: 'a-2', text: 'Morning briefing ready' } },
+      trackers,
+      'zh',
+      now + 20_000
+    )
+    expect(reply).toMatchObject({
+      kind: 'complete',
+      target: 'cloud',
+      title: 'Pi Cloud · 收到新回复',
+      body: 'Morning briefing ready',
+    })
+
+    // User message echo never notifies
+    expect(
+      extractCloudFrameNotification(
+        { type: 'event', event: { type: 'message_end', messageId: 'u-1', text: 'hello' } },
+        trackers,
+        'zh',
+        now + 25_000
+      )
+    ).toBeNull()
+
+    // NotificationRouter forwards target: 'cloud' to deliver
+    const deliver = vi.fn()
+    const router = new NotificationRouter(deliver, () => undefined, () => false)
+    expect(router.notify(appr!)).toBe(true)
+    expect(deliver).toHaveBeenCalledWith(
+      expect.objectContaining({ target: 'cloud', workspaceDir: null, sessionId: 'cloud' })
+    )
   })
 })

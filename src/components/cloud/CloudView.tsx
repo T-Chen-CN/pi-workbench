@@ -30,7 +30,9 @@ import {
   CloudMcpManager,
   CloudMemoryManager,
   CloudNoticeCard,
+  CloudNotificationSettings,
   CloudScheduleManager,
+  CloudSessionControls,
   CloudSubtaskManager,
   CloudSubtaskStrip,
   CloudTaskCard,
@@ -42,8 +44,10 @@ import {
   formatCloudTime,
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
+  type CloudNotificationConfigView,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSessionStatusView,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
 } from '@pi-workbench/cloud-ui'
@@ -84,6 +88,19 @@ async function fileToBase64(file: File): Promise<string> {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
   }
   return btoa(binary)
+}
+
+function downloadMarkdownText(filename: string, content: string): void {
+  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = safeName
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 const CloudMessageItem = React.memo(function CloudMessageItem({
@@ -281,15 +298,44 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const [memoryOpen, setMemoryOpen] = useState(false)
   const [configOpen, setConfigOpen] = useState(false)
   const [asideCollapsed, setAsideCollapsed] = useState(false)
+  const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
+  const [sessionStatusLoading, setSessionStatusLoading] = useState(false)
   const [answerDraft, setAnswerDraft] = useState<Record<string, string>>({})
   const [instructionDraft, setInstructionDraft] = useState<Record<string, string>>({})
   const transcriptHandleRef = useRef<StreamingTranscriptHandle | null>(null)
   const collapseRailRef = useRef<HTMLButtonElement | null>(null)
   const expandRailRef = useRef<HTMLButtonElement | null>(null)
+  const prevCanStopReplyRef = useRef(false)
 
   useEffect(() => {
     void init()
   }, [init])
+
+  const loadSessionStatus = useCallback(async () => {
+    if (typeof api.cloudSessionStatus !== 'function') return
+    setSessionStatusLoading(true)
+    try {
+      const res = await api.cloudSessionStatus()
+      if (res.success && res.status) {
+        setSessionStatus(res.status)
+      }
+    } finally {
+      setSessionStatusLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (linked && clientState.status === 'open') {
+      void loadSessionStatus()
+    }
+  }, [linked, clientState.status, loadSessionStatus])
+
+  useEffect(() => {
+    if (linked && prevCanStopReplyRef.current && !canStopReply) {
+      void loadSessionStatus()
+    }
+    prevCanStopReplyRef.current = canStopReply
+  }, [linked, canStopReply, loadSessionStatus])
 
   // 云端页处于可见态且确实存在未读时上报已读：绝不能用 lastSeq > lastReadSeq 触发，否则 read_state 广播自身递增 seq 会引发无限风暴
   useEffect(() => {
@@ -512,6 +558,45 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
         <section className="flex min-h-0 min-w-0 flex-1 flex-col">
           {linked ? (
             <>
+              <CloudSessionControls
+                status={sessionStatus}
+                loading={sessionStatusLoading}
+                busy={canStopReply}
+                language={language}
+                onRefresh={loadSessionStatus}
+                onCompact={async () => {
+                  const res = await api.cloudSessionCompact()
+                  if (!res.success) {
+                    toast.error(res.error ?? t('unknownError'))
+                    return { ok: false, error: res.error }
+                  }
+                  toast.success(t('cloudSessionCompacted'))
+                  await loadSessionStatus()
+                  return { ok: true }
+                }}
+                onChangeThinking={async (level) => {
+                  const res = await api.cloudSessionSetThinking(level)
+                  if (!res.success) {
+                    toast.error(res.error ?? t('unknownError'))
+                    return { ok: false, error: res.error }
+                  }
+                  setSessionStatus((prev) =>
+                    prev ? { ...prev, thinkingLevel: res.thinkingLevel ?? level } : prev
+                  )
+                  toast.success(t('cloudSessionThinkingUpdated'))
+                  return { ok: true }
+                }}
+                onExportMarkdown={async () => {
+                  const res = await api.cloudSessionExport(language)
+                  if (!res.success || typeof res.content !== 'string') {
+                    toast.error(res.error ?? t('unknownError'))
+                    return { ok: false, error: res.error }
+                  }
+                  downloadMarkdownText(res.filename || 'pi-cloud-session.md', res.content)
+                  toast.success(t('cloudSessionExported'))
+                  return { ok: true }
+                }}
+              />
               <StreamingTranscript
                 ref={transcriptHandleRef}
                 messageCount={messages.length}
@@ -806,7 +891,9 @@ const PairingPane: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) => {
 const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
-  const [settingsTab, setSettingsTab] = useState<'model' | 'web-search' | 'mcp'>('model')
+  const [settingsTab, setSettingsTab] = useState<'model' | 'notifications' | 'web-search' | 'mcp'>(
+    'model'
+  )
   const [providerId, setProviderId] = useState('deepseek')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -815,6 +902,10 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [fetching, setFetching] = useState(false)
   const [saving, setSaving] = useState(false)
   const catalogReqRef = useRef(0)
+
+  const [notifyConfig, setNotifyConfig] = useState<CloudNotificationConfigView | null>(null)
+  const [notifyLoading, setNotifyLoading] = useState(false)
+  const [notifyLoaded, setNotifyLoaded] = useState(false)
 
   const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigView | null>(null)
   const [webSearchLoading, setWebSearchLoading] = useState(false)
@@ -825,6 +916,22 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null)
   const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
+
+  const loadNotifyConfig = useCallback(async () => {
+    if (typeof api.cloudNotificationsGet !== 'function') return
+    setNotifyLoading(true)
+    try {
+      const res = await api.cloudNotificationsGet()
+      if (res.success && res.config) {
+        setNotifyConfig(res.config)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+      setNotifyLoaded(true)
+    } finally {
+      setNotifyLoading(false)
+    }
+  }, [])
 
   const loadWebSearchConfig = useCallback(async () => {
     if (typeof api.cloudWebSearchGet !== 'function') return
@@ -904,6 +1011,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
     if (!open) {
       catalogReqRef.current += 1
       setSettingsTab('model')
+      setNotifyLoaded(false)
       setWebSearchLoaded(false)
       setMcpLoaded(false)
       return
@@ -932,6 +1040,12 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       catalogReqRef.current += 1
     }
   }, [open, loadCatalog])
+
+  useEffect(() => {
+    if (open && settingsTab === 'notifications' && !notifyLoaded && !notifyLoading) {
+      void loadNotifyConfig()
+    }
+  }, [open, settingsTab, notifyLoaded, notifyLoading, loadNotifyConfig])
 
   useEffect(() => {
     if (open && settingsTab === 'web-search' && !webSearchLoaded && !webSearchLoading) {
@@ -1029,6 +1143,11 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           onSelect={() => setSettingsTab('model')}
         />
         <Tab
+          active={settingsTab === 'notifications'}
+          label={t('cloudNotificationsSection')}
+          onSelect={() => setSettingsTab('notifications')}
+        />
+        <Tab
           active={settingsTab === 'web-search'}
           label={t('cloudWebSearchSection')}
           onSelect={() => setSettingsTab('web-search')}
@@ -1060,6 +1179,46 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           }}
           onModelChange={setModel}
           onApiKeyChange={setApiKey}
+        />
+      ) : settingsTab === 'notifications' ? (
+        <CloudNotificationSettings
+          className="px-5 py-4"
+          framed={false}
+          mode="desktop"
+          language={language}
+          config={notifyConfig}
+          loading={notifyLoading}
+          onRefresh={loadNotifyConfig}
+          onSavePrefs={async (prefs) => {
+            const res = await api.cloudNotificationsSave(prefs)
+            if (!res.success) {
+              toast.error(res.error ?? t('unknownError'))
+              return { ok: false, error: res.error }
+            }
+            if (res.prefs) {
+              setNotifyConfig((prev) => (prev ? { ...prev, prefs: res.prefs! } : prev))
+            }
+            toast.success(t('cloudNotificationsSaved'))
+            return { ok: true, prefs: res.prefs }
+          }}
+          onDeleteSubscription={async (id) => {
+            const res = await api.cloudNotificationsDeleteSub(id)
+            if (!res.success) {
+              toast.error(res.error ?? t('unknownError'))
+              return { ok: false, error: res.error }
+            }
+            await loadNotifyConfig()
+            return { ok: true }
+          }}
+          onSendTest={async (subscriptionId) => {
+            const res = await api.cloudNotificationsTest(subscriptionId)
+            if (!res.success) {
+              toast.error(res.error ?? t('unknownError'))
+              return { ok: false, error: res.error }
+            }
+            await loadNotifyConfig()
+            return { ok: true, result: res.result }
+          }}
         />
       ) : settingsTab === 'web-search' ? (
         <CloudWebSearchForm
@@ -1490,6 +1649,21 @@ const CloudKnowledgeModal: React.FC<{ open: boolean; onClose: () => void }> = ({
               toast.success(t('cloudKnowledgeSaved'))
               await refresh()
               return { ok: true }
+            }}
+            onReadDoc={async (docId) => {
+              const res = await api.cloudKnowledgeRead(docId)
+              if (!res.success || !res.doc) return null
+              return { doc: res.doc, content: res.content ?? '' }
+            }}
+            onUpdateDoc={async (docId, input) => {
+              const res = await api.cloudKnowledgeUpdate({ id: docId, ...input })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudKnowledgeUpdated'))
+              await refresh()
+              return { ok: true, doc: res.doc }
             }}
             onDelete={async (docId) => {
               const res = await api.cloudKnowledgeDelete(docId)

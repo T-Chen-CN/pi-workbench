@@ -526,6 +526,84 @@ export interface CloudKnowledgeUploadInputContract {
   tags?: string[]
 }
 
+export interface CloudKnowledgeUpdateInputContract {
+  id: string
+  title?: string
+  tags?: string[]
+  content?: string
+}
+
+/** 云端单会话控制状态契约（Personal Agent Phase 2） */
+export interface CloudSessionStatusContract {
+  ready: boolean
+  sessionId: string | null
+  busy: boolean
+  status: 'idle' | 'thinking' | 'replying' | 'error'
+  providerId?: string
+  model?: string
+  thinkingLevel?: string
+  contextUsage?: {
+    tokens: number | null
+    contextWindow: number
+    percent: number | null
+    autoCompactPercent?: number
+  }
+}
+
+/** 云端自有客户端通知与推送订阅契约（Personal Agent Phase 1） */
+export type CloudPushSubscriptionKindContract = 'web_push' | 'apns' | 'fcm'
+
+export interface CloudNotificationPrefsContract {
+  enabled: boolean
+  approvalRequired: boolean
+  subagentFinished: boolean
+  scheduleFired: boolean
+  taskAttention: boolean
+  quietHoursEnabled: boolean
+  quietStartHour: number
+  quietEndHour: number
+  quietTimezone: string
+  approvalBypassQuiet: boolean
+  updatedAt: number
+}
+
+export interface CloudNotificationPrefsInputContract {
+  enabled?: boolean
+  approvalRequired?: boolean
+  subagentFinished?: boolean
+  scheduleFired?: boolean
+  taskAttention?: boolean
+  quietHoursEnabled?: boolean
+  quietStartHour?: number
+  quietEndHour?: number
+  quietTimezone?: string
+  approvalBypassQuiet?: boolean
+}
+
+export interface CloudPushSubscriptionItemContract {
+  id: string
+  kind: CloudPushSubscriptionKindContract
+  deviceLabel: string
+  endpointHost: string
+  userAgent: string | null
+  createdAt: number
+  lastOkAt: number | null
+}
+
+export interface CloudNotificationConfigContract {
+  prefs: CloudNotificationPrefsContract
+  vapidPublicKey: string
+  subscriptions: CloudPushSubscriptionItemContract[]
+}
+
+export interface CloudNotificationTestResultContract {
+  attempted: number
+  delivered: number
+  removed: number
+  skippedReason?: string
+  errors: Array<{ id: string; status?: number; message: string }>
+}
+
 /** 云端分级审批与后台 Sub-Agent 契约（Personal Agent P0） */
 export type CloudToolApprovalPolicyContract = 'allow' | 'ask' | 'deny'
 export type CloudToolApprovalActionContract = 'allow-once' | 'allow-tool' | 'deny'
@@ -1666,6 +1744,8 @@ export interface AppActiveWorkResult {
 }
 
 export interface NotifyClickPayload {
+  /** 通知目标视图；缺省为本地工作区，`'cloud'` 点击后切到云端视图 */
+  target?: 'cloud'
   /** 本地工作区会话才有 */
   workspaceDir: string | null
   sessionId: string
@@ -1852,6 +1932,8 @@ export const IPC_INVOKE_CHANNELS = {
   cloudSchedulesRuns: 'cloud:schedules:runs',
   cloudAttachmentsUpload: 'cloud:attachments:upload',
   cloudKnowledgeList: 'cloud:knowledge:list',
+  cloudKnowledgeRead: 'cloud:knowledge:read',
+  cloudKnowledgeUpdate: 'cloud:knowledge:update',
   cloudKnowledgeAddNote: 'cloud:knowledge:addNote',
   cloudKnowledgeUpload: 'cloud:knowledge:upload',
   cloudKnowledgeDelete: 'cloud:knowledge:delete',
@@ -1863,6 +1945,14 @@ export const IPC_INVOKE_CHANNELS = {
   cloudSubtasksList: 'cloud:subtasks:list',
   cloudSubtasksGet: 'cloud:subtasks:get',
   cloudSubtasksCancel: 'cloud:subtasks:cancel',
+  cloudSessionStatus: 'cloud:session:status',
+  cloudSessionCompact: 'cloud:session:compact',
+  cloudSessionSetThinking: 'cloud:session:setThinking',
+  cloudSessionExport: 'cloud:session:export',
+  cloudNotificationsGet: 'cloud:notifications:get',
+  cloudNotificationsSave: 'cloud:notifications:save',
+  cloudNotificationsDeleteSub: 'cloud:notifications:deleteSub',
+  cloudNotificationsTest: 'cloud:notifications:test',
 
   // 工作台插件
   pluginsList: 'plugins:list',
@@ -2396,6 +2486,19 @@ export interface IpcInvokeContract {
     args: []
     result: { success: boolean; docs: CloudKnowledgeDocItemContract[]; error?: string }
   }
+  'cloud:knowledge:read': {
+    args: [id: string]
+    result: {
+      success: boolean
+      doc?: CloudKnowledgeDocItemContract
+      content?: string
+      error?: string
+    }
+  }
+  'cloud:knowledge:update': {
+    args: [input: CloudKnowledgeUpdateInputContract]
+    result: { success: boolean; doc?: CloudKnowledgeDocItemContract; error?: string }
+  }
   'cloud:knowledge:addNote': {
     args: [input: CloudKnowledgeAddNoteInputContract]
     result: {
@@ -2451,6 +2554,49 @@ export interface IpcInvokeContract {
   'cloud:subtasks:cancel': {
     args: [runId: string]
     result: { success: boolean; error?: string }
+  }
+  'cloud:session:status': {
+    args: []
+    result: { success: boolean; status?: CloudSessionStatusContract; error?: string }
+  }
+  'cloud:session:compact': {
+    args: []
+    result: {
+      success: boolean
+      tokensBefore?: number
+      estimatedTokensAfter?: number
+      error?: string
+    }
+  }
+  'cloud:session:setThinking': {
+    args: [level: string]
+    result: { success: boolean; thinkingLevel?: string; error?: string }
+  }
+  'cloud:session:export': {
+    args: [language?: 'zh' | 'en']
+    result: {
+      success: boolean
+      title?: string
+      filename?: string
+      content?: string
+      error?: string
+    }
+  }
+  'cloud:notifications:get': {
+    args: []
+    result: { success: boolean; config?: CloudNotificationConfigContract; error?: string }
+  }
+  'cloud:notifications:save': {
+    args: [prefs: CloudNotificationPrefsInputContract]
+    result: { success: boolean; prefs?: CloudNotificationPrefsContract; error?: string }
+  }
+  'cloud:notifications:deleteSub': {
+    args: [id: string]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:notifications:test': {
+    args: [subscriptionId?: string]
+    result: { success: boolean; result?: CloudNotificationTestResultContract; error?: string }
   }
 
   // 工作台插件
@@ -2920,6 +3066,15 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         tags: z.array(z.string().max(32)).max(12).optional(),
       }),
     ]),
+    'cloud:knowledge:read': z.tuple([z.string().min(1).max(64)]),
+    'cloud:knowledge:update': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64),
+        title: z.string().min(1).max(120).optional(),
+        tags: z.array(z.string().max(32)).max(12).optional(),
+        content: z.string().min(1).max(300_000).optional(),
+      }),
+    ]),
     'cloud:knowledge:delete': z.tuple([z.string().min(1).max(64)]),
     'cloud:approvals:respond': z.tuple([
       z.object({
@@ -2937,6 +3092,24 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:approvals:deletePolicy': z.tuple([z.string().min(1).max(256)]),
     'cloud:subtasks:get': z.tuple([z.string().min(1).max(64)]),
     'cloud:subtasks:cancel': z.tuple([z.string().min(1).max(64)]),
+    'cloud:session:setThinking': z.tuple([
+      z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+    ]),
+    'cloud:notifications:save': z.tuple([
+      z.object({
+        enabled: z.boolean().optional(),
+        approvalRequired: z.boolean().optional(),
+        subagentFinished: z.boolean().optional(),
+        scheduleFired: z.boolean().optional(),
+        taskAttention: z.boolean().optional(),
+        quietHoursEnabled: z.boolean().optional(),
+        quietStartHour: z.number().int().min(0).max(23).optional(),
+        quietEndHour: z.number().int().min(0).max(23).optional(),
+        quietTimezone: z.string().min(1).max(64).optional(),
+        approvalBypassQuiet: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:notifications:deleteSub': z.tuple([z.string().min(1).max(64)]),
   }
 }
 

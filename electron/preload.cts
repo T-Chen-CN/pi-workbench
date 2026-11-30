@@ -10,8 +10,10 @@ import {
   type CloudConfigInput,
   type CloudDeviceState,
   type CloudKnowledgeAddNoteInputContract,
+  type CloudKnowledgeUpdateInputContract,
   type CloudKnowledgeUploadInputContract,
   type CloudMcpTestInput,
+  type CloudNotificationPrefsInputContract,
   type CloudPairInput,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
@@ -167,6 +169,9 @@ const electronAPI: ElectronAPIContract = {
   cloudAttachmentsUpload: (input: CloudAttachmentUploadInputContract) =>
     invoke('cloud:attachments:upload', input),
   cloudKnowledgeList: () => invoke('cloud:knowledge:list'),
+  cloudKnowledgeRead: (id: string) => invoke('cloud:knowledge:read', id),
+  cloudKnowledgeUpdate: (input: CloudKnowledgeUpdateInputContract) =>
+    invoke('cloud:knowledge:update', input),
   cloudKnowledgeAddNote: (input: CloudKnowledgeAddNoteInputContract) =>
     invoke('cloud:knowledge:addNote', input),
   cloudKnowledgeUpload: (input: CloudKnowledgeUploadInputContract) =>
@@ -189,6 +194,16 @@ const electronAPI: ElectronAPIContract = {
   cloudSubtasksList: (limit?: number) => invoke('cloud:subtasks:list', limit),
   cloudSubtasksGet: (runId: string) => invoke('cloud:subtasks:get', runId),
   cloudSubtasksCancel: (runId: string) => invoke('cloud:subtasks:cancel', runId),
+  cloudSessionStatus: () => invoke('cloud:session:status'),
+  cloudSessionCompact: () => invoke('cloud:session:compact'),
+  cloudSessionSetThinking: (level: string) => invoke('cloud:session:setThinking', level),
+  cloudSessionExport: (language?: 'zh' | 'en') => invoke('cloud:session:export', language),
+  cloudNotificationsGet: () => invoke('cloud:notifications:get'),
+  cloudNotificationsSave: (prefs: CloudNotificationPrefsInputContract) =>
+    invoke('cloud:notifications:save', prefs),
+  cloudNotificationsDeleteSub: (id: string) => invoke('cloud:notifications:deleteSub', id),
+  cloudNotificationsTest: (subscriptionId?: string) =>
+    invoke('cloud:notifications:test', subscriptionId),
   onCloudState: (callback: (state: CloudDeviceState) => void) => {
     const listener = (_event: IpcRendererEvent, state: CloudDeviceState) => callback(state)
     ipcRenderer.on('cloud:state', listener)

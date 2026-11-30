@@ -99,6 +99,11 @@ import {
   type CloudApprovalBroker,
 } from '../agent/approval-broker.js'
 import type { CloudSubagentRunner } from '../subagent/runner.js'
+import type {
+  CloudPushService,
+  RegisterPushSubscriptionInput,
+  SaveNotificationPrefsInput,
+} from '../notifications/push-service.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 
 export interface RouteDeps {
@@ -141,6 +146,8 @@ export interface RouteDeps {
   approvalBroker?: CloudApprovalBroker
   /** 后台轻量 Sub-Agent 运行器（Personal Agent P0-2） */
   subagents?: CloudSubagentRunner
+  /** 云端自有客户端通知与 Web Push 分发服务（Personal Agent Phase 1） */
+  pushService?: CloudPushService
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
   modelsStore?: TrackedModelsStore
   /** 隔离测试单台 MCP 服务器（默认走 McpClientHost.testServer；测试可注入替身） */
@@ -1127,6 +1134,34 @@ export function buildRouter(deps: RouteDeps): Router {
     }
   })
 
+  router.get('/v1/knowledge/:id', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Knowledge document id is required')
+    const full = requireKnowledge().readFullDocument(id)
+    if (!full) throw new HttpError(404, 'Knowledge document not found')
+    return full
+  })
+
+  router.put('/v1/knowledge/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Knowledge document id is required')
+    const body = await ctx.json<{
+      title?: string
+      tags?: string[]
+      content?: string
+    }>(400 * 1024)
+    try {
+      const updated = requireKnowledge().updateDocument(id, body ?? {})
+      if (!updated) throw new HttpError(404, 'Knowledge document not found')
+      return updated
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(400, error instanceof Error ? error.message : 'Failed to update knowledge document')
+    }
+  })
+
   router.delete('/v1/knowledge/:id', (ctx) => {
     requireUser(ctx)
     const id = ctx.params.id ?? ''
@@ -1134,6 +1169,138 @@ export function buildRouter(deps: RouteDeps): Router {
     const deleted = requireKnowledge().delete(id)
     if (!deleted) throw new HttpError(404, 'Knowledge document not found')
     return { ok: true }
+  })
+
+  // ------------------------------ 云端单会话控制（压缩 / 思考档位 / 导出 · Phase 2） ------------------------------
+
+  const ALLOWED_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+  router.get('/v1/session/status', async (ctx) => {
+    requireUser(ctx)
+    return deps.session.getSessionStatus()
+  })
+
+  router.post('/v1/session/compact', async (ctx) => {
+    requireUser(ctx)
+    const result = await deps.session.compactSession()
+    if (!result.ok) {
+      throw new HttpError(result.busy ? 409 : 400, result.error ?? 'Context compaction failed')
+    }
+    return {
+      ok: true,
+      tokensBefore: result.tokensBefore,
+      estimatedTokensAfter: result.estimatedTokensAfter,
+    }
+  })
+
+  router.put('/v1/session/thinking', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{ level?: unknown }>(4 * 1024)
+    const level = typeof body?.level === 'string' ? body.level.trim().toLowerCase() : ''
+    if (!ALLOWED_THINKING_LEVELS.has(level)) {
+      throw new HttpError(
+        400,
+        'level must be one of: off, minimal, low, medium, high, xhigh, max'
+      )
+    }
+    const result = await deps.session.setThinkingLevel(level)
+    if (!result.ok) {
+      throw new HttpError(400, result.error ?? 'Failed to update thinking level')
+    }
+    return { ok: true, thinkingLevel: result.thinkingLevel ?? level }
+  })
+
+  router.get('/v1/session/export', async (ctx) => {
+    requireUser(ctx)
+    const rawLang = ctx.url.searchParams.get('lang')
+    const language: 'zh' | 'en' = rawLang === 'en' ? 'en' : 'zh'
+    const exported = await deps.session.exportMarkdown(language)
+    if (!exported.ok || typeof exported.content !== 'string') {
+      throw new HttpError(400, exported.error ?? 'Failed to export cloud session')
+    }
+    if (ctx.url.searchParams.get('download') === '1') {
+      const bytes = Buffer.from(exported.content, 'utf8')
+      const encodedName = encodeURIComponent(exported.filename || 'pi-cloud-session.md')
+      ctx.res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Length': bytes.length,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodedName}`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      ctx.res.end(bytes)
+      return
+    }
+    return {
+      ok: true,
+      title: exported.title,
+      filename: exported.filename,
+      content: exported.content,
+    }
+  })
+
+  // ------------------------------ 自有客户端主动通知与 Web Push（Phase 1） ------------------------------
+
+  const requirePush = (): CloudPushService => {
+    if (!deps.pushService) throw new HttpError(503, 'Push notification service not initialized')
+    return deps.pushService
+  }
+
+  router.get('/v1/notifications/config', async (ctx) => {
+    requireUser(ctx)
+    return requirePush().getConfigView()
+  })
+
+  router.put('/v1/notifications/config', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<SaveNotificationPrefsInput>(8 * 1024)
+    const prefs = requirePush().savePrefs(body ?? {})
+    return { ok: true, prefs }
+  })
+
+  router.post('/v1/notifications/subscriptions', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<RegisterPushSubscriptionInput>(16 * 1024)
+    const rawUa = ctx.req.headers['user-agent']
+    const userAgent = Array.isArray(rawUa) ? rawUa[0] : rawUa
+    try {
+      const subscription = requirePush().registerSubscription({
+        ...(body ?? {}),
+        userAgent: body?.userAgent ?? userAgent,
+      })
+      return { ok: true, subscription }
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Invalid push subscription')
+    }
+  })
+
+  router.delete('/v1/notifications/subscriptions/:id', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Subscription id is required')
+    const deleted = requirePush().deleteSubscription(id)
+    if (!deleted) throw new HttpError(404, 'Push subscription not found')
+    return { ok: true }
+  })
+
+  router.post('/v1/notifications/unsubscribe', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{ endpoint?: unknown }>(8 * 1024)
+    const endpoint = typeof body?.endpoint === 'string' ? body.endpoint.trim() : ''
+    if (!endpoint) throw new HttpError(400, 'endpoint is required')
+    const deleted = requirePush().deleteSubscriptionByEndpoint(endpoint)
+    return { ok: true, deleted }
+  })
+
+  router.post('/v1/notifications/test', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{ subscriptionId?: unknown }>(4 * 1024).catch(() => ({}) as { subscriptionId?: unknown })
+    const subscriptionId =
+      typeof body?.subscriptionId === 'string' && body.subscriptionId.trim()
+        ? body.subscriptionId.trim()
+        : undefined
+    const result = await requirePush().sendTest(subscriptionId)
+    return { ok: true, result }
   })
 
   // ------------------------------ 云端分级审批闸门（Personal Agent P0-1） ------------------------------

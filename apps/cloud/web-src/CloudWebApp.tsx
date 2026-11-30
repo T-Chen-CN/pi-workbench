@@ -25,7 +25,9 @@ import {
   CloudChatComposer,
   CloudKnowledgeManager,
   CloudMcpManager,
+  CloudNotificationSettings,
   CloudScheduleManager,
+  CloudSessionControls,
   CloudSubtaskManager,
   CloudSubtaskStrip,
   CloudWebSearchForm,
@@ -40,8 +42,12 @@ import {
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudKnowledgeSearchHitItem,
+  type CloudNotificationConfigView,
+  type CloudNotificationPrefs,
+  type CloudNotificationTestResult,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSessionStatusView,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
 } from '@pi-workbench/cloud-ui'
@@ -90,6 +96,56 @@ const FALLBACK_WEB_VERSION =
   typeof __PI_CLOUD_WEB_VERSION__ === 'string' && __PI_CLOUD_WEB_VERSION__
     ? __PI_CLOUD_WEB_VERSION__
     : '0.12.3'
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/')
+  const raw = window.atob(base64)
+  const buffer = new ArrayBuffer(raw.length)
+  const output = new Uint8Array(buffer)
+  for (let i = 0; i < raw.length; i += 1) {
+    output[i] = raw.charCodeAt(i)
+  }
+  return output
+}
+
+function inferBrowserPushLabel(): string {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+  const os = /iPhone|iPad|iPod/i.test(ua)
+    ? 'iOS'
+    : /Android/i.test(ua)
+      ? 'Android'
+      : /Mac OS X/i.test(ua)
+        ? 'macOS'
+        : /Windows/i.test(ua)
+          ? 'Windows'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : 'Web'
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : /Safari\//i.test(ua)
+          ? 'Safari'
+          : 'Browser'
+  return `${os} · ${browser}`
+}
+
+function triggerWebMarkdownDownload(filename: string, content: string): void {
+  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = safeName
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'chat', labelKey: 'cloudWebTabChat' },
@@ -530,6 +586,27 @@ export const CloudWebApp: React.FC = () => {
   const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
   const [subtasksBusy, setSubtasksBusy] = useState(false)
 
+  const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
+  const [sessionStatusBusy, setSessionStatusBusy] = useState(false)
+
+  const [notifyConfig, setNotifyConfig] = useState<CloudNotificationConfigView | null>(null)
+  const [notifyBusy, setNotifyBusy] = useState(false)
+  const [notifyLoaded, setNotifyLoaded] = useState(false)
+  const [browserPushSubscribed, setBrowserPushSubscribed] = useState(false)
+  const [browserPushBusy, setBrowserPushBusy] = useState(false)
+  const [browserPushError, setBrowserPushError] = useState('')
+  const [browserPushPermission, setBrowserPushPermission] = useState<
+    'default' | 'granted' | 'denied' | 'unsupported'
+  >(() => {
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') return 'unsupported'
+    return Notification.permission
+  })
+  const browserPushSupported =
+    typeof window !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectDelayRef = useRef(1000)
@@ -748,6 +825,129 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [request])
 
+  const loadSessionStatus = useCallback(async () => {
+    setSessionStatusBusy(true)
+    try {
+      const res = await request<CloudSessionStatusView>('GET', '/v1/session/status')
+      if (res.ok && res.payload) {
+        setSessionStatus(res.payload)
+      }
+    } finally {
+      setSessionStatusBusy(false)
+    }
+  }, [request])
+
+  const refreshBrowserPushState = useCallback(async () => {
+    if (!browserPushSupported) return
+    try {
+      setBrowserPushPermission(Notification.permission)
+      const reg = await navigator.serviceWorker.getRegistration('/')
+      if (!reg) {
+        setBrowserPushSubscribed(false)
+        return
+      }
+      const sub = await reg.pushManager.getSubscription()
+      setBrowserPushSubscribed(Boolean(sub))
+    } catch {
+      setBrowserPushSubscribed(false)
+    }
+  }, [browserPushSupported])
+
+  const loadNotifyConfig = useCallback(async () => {
+    setNotifyBusy(true)
+    try {
+      const res = await request<CloudNotificationConfigView>('GET', '/v1/notifications/config')
+      if (res.ok && res.payload) {
+        setNotifyConfig(res.payload)
+      }
+      await refreshBrowserPushState()
+      setNotifyLoaded(true)
+    } finally {
+      setNotifyBusy(false)
+    }
+  }, [request, refreshBrowserPushState])
+
+  const subscribeBrowserPush = useCallback(async () => {
+    if (!browserPushSupported) return
+    setBrowserPushBusy(true)
+    setBrowserPushError('')
+    try {
+      let vapidKey = notifyConfig?.vapidPublicKey ?? ''
+      if (!vapidKey) {
+        const cfgRes = await request<CloudNotificationConfigView>('GET', '/v1/notifications/config')
+        if (cfgRes.ok && cfgRes.payload) {
+          setNotifyConfig(cfgRes.payload)
+          vapidKey = cfgRes.payload.vapidPublicKey
+        }
+      }
+      if (!vapidKey) {
+        setBrowserPushError('Missing server VAPID public key')
+        return
+      }
+      const perm = await Notification.requestPermission()
+      setBrowserPushPermission(perm)
+      if (perm !== 'granted') {
+        return
+      }
+      const reg =
+        (await navigator.serviceWorker.getRegistration('/')) ??
+        (await navigator.serviceWorker.register('/sw.js', { scope: '/' }))
+      await navigator.serviceWorker.ready
+      let sub = await reg.pushManager.getSubscription()
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidKey),
+        })
+      }
+      const json = sub.toJSON()
+      const res = await request<{ ok?: boolean; error?: string }>(
+        'POST',
+        '/v1/notifications/subscriptions',
+        {
+          kind: 'web_push',
+          endpoint: sub.endpoint,
+          keys: {
+            p256dh: json.keys?.p256dh ?? '',
+            auth: json.keys?.auth ?? '',
+          },
+          deviceLabel: inferBrowserPushLabel(),
+        }
+      )
+      if (!res.ok) {
+        setBrowserPushError(res.payload?.error || `HTTP ${res.status}`)
+        return
+      }
+      setBrowserPushSubscribed(true)
+      await loadNotifyConfig()
+    } catch (error) {
+      setBrowserPushError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBrowserPushBusy(false)
+    }
+  }, [browserPushSupported, notifyConfig?.vapidPublicKey, request, loadNotifyConfig])
+
+  const unsubscribeBrowserPush = useCallback(async () => {
+    if (!browserPushSupported) return
+    setBrowserPushBusy(true)
+    setBrowserPushError('')
+    try {
+      const reg = await navigator.serviceWorker.getRegistration('/')
+      const sub = reg ? await reg.pushManager.getSubscription() : null
+      if (sub) {
+        const endpoint = sub.endpoint
+        await sub.unsubscribe().catch(() => undefined)
+        await request('POST', '/v1/notifications/unsubscribe', { endpoint })
+      }
+      setBrowserPushSubscribed(false)
+      await loadNotifyConfig()
+    } catch (error) {
+      setBrowserPushError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBrowserPushBusy(false)
+    }
+  }, [browserPushSupported, request, loadNotifyConfig])
+
   const connectSocket = useCallback(() => {
     clearReconnectTimer()
     const prev = wsRef.current
@@ -881,13 +1081,37 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [])
 
-  // 进入主界面后建连并拉辅助数据
+  // 进入主界面后建连并拉辅助数据与会话控制状态
   useEffect(() => {
     if (view !== 'app') return
     connectSocket()
     void loadAuxiliary()
+    void loadSessionStatus()
     return () => closeSocket()
-  }, [view, connectSocket, loadAuxiliary, closeSocket])
+  }, [view, connectSocket, loadAuxiliary, loadSessionStatus, closeSocket])
+
+  // 响应推送点击哈希定位（例如 `/#subtasks` 直达后台任务页）
+  useEffect(() => {
+    if (view !== 'app') return
+    const syncHashTab = () => {
+      if (window.location.hash === '#subtasks') {
+        setTab('subtasks')
+        void loadSubtasks()
+      }
+    }
+    syncHashTab()
+    window.addEventListener('hashchange', syncHashTab)
+    return () => window.removeEventListener('hashchange', syncHashTab)
+  }, [view, loadSubtasks])
+
+  // 助手回复结束时刷新上下文占用与思考档位状态
+  const prevCanStopReplyRef = useRef(false)
+  useEffect(() => {
+    if (view === 'app' && prevCanStopReplyRef.current && !session.canStopReply) {
+      void loadSessionStatus()
+    }
+    prevCanStopReplyRef.current = session.canStopReply
+  }, [view, session.canStopReply, loadSessionStatus])
 
   // 切到定时任务页按需加载
   useEffect(() => {
@@ -922,6 +1146,12 @@ export const CloudWebApp: React.FC = () => {
       void loadMcpServers()
     }
   }, [view, tab, mcpLoaded, mcpBusy, loadMcpServers])
+
+  useEffect(() => {
+    if (view === 'app' && tab === 'settings' && !notifyLoaded && !notifyBusy) {
+      void loadNotifyConfig()
+    }
+  }, [view, tab, notifyLoaded, notifyBusy, loadNotifyConfig])
 
   // 浏览器标题未读角标与可见性已读上报
   useEffect(() => {
@@ -1188,6 +1418,58 @@ export const CloudWebApp: React.FC = () => {
         {tab === 'chat' ? (
           <>
             <section className="chat flex min-h-0 min-w-0 flex-1 flex-col">
+              <CloudSessionControls
+                status={sessionStatus}
+                loading={sessionStatusBusy}
+                busy={session.canStopReply}
+                language={language}
+                onRefresh={loadSessionStatus}
+                onCompact={async () => {
+                  const res = await request<{ ok?: boolean; error?: string }>(
+                    'POST',
+                    '/v1/session/compact',
+                    {}
+                  )
+                  if (!res.ok) {
+                    return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                  }
+                  pushLocalNotice('info', t('cloudSessionCompacted'))
+                  await loadSessionStatus()
+                  return { ok: true }
+                }}
+                onChangeThinking={async (level) => {
+                  const res = await request<{
+                    ok?: boolean
+                    thinkingLevel?: string
+                    error?: string
+                  }>('PUT', '/v1/session/thinking', { level })
+                  if (!res.ok) {
+                    return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                  }
+                  setSessionStatus((prev) =>
+                    prev ? { ...prev, thinkingLevel: res.payload?.thinkingLevel ?? level } : prev
+                  )
+                  pushLocalNotice('info', t('cloudSessionThinkingUpdated'))
+                  return { ok: true }
+                }}
+                onExportMarkdown={async () => {
+                  const res = await request<{
+                    ok?: boolean
+                    filename?: string
+                    content?: string
+                    error?: string
+                  }>('GET', `/v1/session/export?lang=${language}`)
+                  if (!res.ok || typeof res.payload?.content !== 'string') {
+                    return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                  }
+                  triggerWebMarkdownDownload(
+                    res.payload.filename || 'pi-cloud-session.md',
+                    res.payload.content
+                  )
+                  pushLocalNotice('info', t('cloudSessionExported'))
+                  return { ok: true }
+                }}
+              />
               <StreamingTranscript
                 ref={transcriptRef}
                 messageCount={session.messages.length}
@@ -1578,6 +1860,30 @@ export const CloudWebApp: React.FC = () => {
                     await loadKnowledgeDocs()
                     return { ok: true }
                   }}
+                  onReadDoc={async (docId) => {
+                    const res = await request<{
+                      doc?: CloudKnowledgeDocItem
+                      content?: string
+                    }>('GET', `/v1/knowledge/${encodeURIComponent(docId)}`)
+                    if (!res.ok || !res.payload?.doc) return null
+                    return {
+                      doc: res.payload.doc,
+                      content: typeof res.payload.content === 'string' ? res.payload.content : '',
+                    }
+                  }}
+                  onUpdateDoc={async (docId, input) => {
+                    const res = await request<{ doc?: CloudKnowledgeDocItem; error?: string }>(
+                      'PUT',
+                      `/v1/knowledge/${encodeURIComponent(docId)}`,
+                      input
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    pushLocalNotice('info', t('cloudKnowledgeUpdated'))
+                    await loadKnowledgeDocs()
+                    return { ok: true, doc: res.payload?.doc }
+                  }}
                   onDelete={async (docId) => {
                     const res = await request<{ ok?: boolean; error?: string }>(
                       'DELETE',
@@ -1654,6 +1960,65 @@ export const CloudWebApp: React.FC = () => {
                     onFeedbackChange={(text, tone = 'info') => setConfigFeedback({ text, tone })}
                     onReloadAuxiliary={loadAuxiliary}
                     request={request}
+                  />
+                  <CloudNotificationSettings
+                    mode="web"
+                    language={language}
+                    config={notifyConfig}
+                    loading={notifyBusy}
+                    browserPush={{
+                      supported: browserPushSupported,
+                      permission: browserPushPermission,
+                      subscribed: browserPushSubscribed,
+                      busy: browserPushBusy,
+                      error: browserPushError || undefined,
+                      onSubscribe: subscribeBrowserPush,
+                      onUnsubscribe: unsubscribeBrowserPush,
+                    }}
+                    onRefresh={loadNotifyConfig}
+                    onSavePrefs={async (prefs) => {
+                      const res = await request<{
+                        ok?: boolean
+                        prefs?: CloudNotificationPrefs
+                        error?: string
+                      }>('PUT', '/v1/notifications/config', prefs)
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.prefs) {
+                        setNotifyConfig((prev) =>
+                          prev ? { ...prev, prefs: res.payload!.prefs! } : prev
+                        )
+                      }
+                      return { ok: true, prefs: res.payload?.prefs }
+                    }}
+                    onDeleteSubscription={async (id) => {
+                      const res = await request<{ ok?: boolean; error?: string }>(
+                        'DELETE',
+                        `/v1/notifications/subscriptions/${encodeURIComponent(id)}`
+                      )
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      await loadNotifyConfig()
+                      return { ok: true }
+                    }}
+                    onSendTest={async (subscriptionId) => {
+                      const res = await request<{
+                        ok?: boolean
+                        result?: CloudNotificationTestResult
+                        error?: string
+                      }>(
+                        'POST',
+                        '/v1/notifications/test',
+                        subscriptionId ? { subscriptionId } : {}
+                      )
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      await loadNotifyConfig()
+                      return { ok: true, result: res.payload?.result }
+                    }}
                   />
                   <CloudWebSearchForm
                     idPrefix="cloud-web-search"

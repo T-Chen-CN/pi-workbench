@@ -10,6 +10,12 @@ import { applyTheme, resolveInitialTheme } from './cloudWebClient'
 
 applyTheme(resolveInitialTheme())
 
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined)
+  })
+}
+
 const root = document.getElementById('root')
 if (root) {
   ReactDOM.createRoot(root).render(

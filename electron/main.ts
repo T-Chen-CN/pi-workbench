@@ -16,7 +16,13 @@ import { TerminalManager, sanitizeTerminalEnv } from './terminal-manager.js'
 import { PluginManager } from './plugin-manager.js'
 import { DraftStore } from './draft-store.js'
 import { ApprovalBroker } from './approval-broker.js'
-import { NotificationRouter, notificationCopy, notificationSummary } from './notifications.js'
+import {
+  extractCloudFrameNotification,
+  NotificationRouter,
+  notificationCopy,
+  notificationSummary,
+  type CloudNotificationTrackers
+} from './notifications.js'
 import { createWorkspaceStore, importRecentWorkspaces } from './workspace-store.js'
 import { canonicalizePath, trustWorkspace } from './workspace-trust.js'
 import { configureIpcWindow } from './ipc/register.js'
@@ -341,6 +347,7 @@ const notificationRouter = new NotificationRouter(
         mainWindow.focus()
       }
       mainWindow.webContents.send('app:notify-click', {
+        ...(payload.target ? { target: payload.target } : {}),
         workspaceDir: payload.workspaceDir,
         sessionId: payload.sessionId
       })
@@ -671,6 +678,11 @@ function updateCloudTrayFromFrame(raw: unknown): void {
   }
 }
 
+const cloudNotificationTrackers: CloudNotificationTrackers = {
+  taskStatuses: new Map<string, string>(),
+  subagentStatuses: new Map<string, string>(),
+}
+
 const cloudIpcContext: CloudIpcContext = {
   logger: agentLogger,
   listWorkspacePaths: () => workspaceStore.list().map((record) => record.path),
@@ -678,6 +690,9 @@ const cloudIpcContext: CloudIpcContext = {
     if (state.status === 'unlinked') {
       cloudTrayTaskStatuses.clear()
       cloudTrayUnreadCount = 0
+      cloudNotificationTrackers.taskStatuses.clear()
+      cloudNotificationTrackers.subagentStatuses.clear()
+      cloudNotificationTrackers.lastStructuredCompleteAt = undefined
       syncCloudTrayBadge()
     }
     for (const win of BrowserWindow.getAllWindows()) {
@@ -686,6 +701,14 @@ const cloudIpcContext: CloudIpcContext = {
   },
   onClientFrame: (frame) => {
     updateCloudTrayFromFrame(frame)
+    const cloudNotice = extractCloudFrameNotification(
+      frame,
+      cloudNotificationTrackers,
+      getAppSettingsCache().language
+    )
+    if (cloudNotice) {
+      notificationRouter.notify(cloudNotice)
+    }
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send('cloud:client-frame', frame)
     }

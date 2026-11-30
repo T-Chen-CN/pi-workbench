@@ -1320,6 +1320,71 @@ const zh = {
     cloudSubtasksStatusFailed: '失败',
     cloudSubtasksStatusCancelled: '已取消',
     cloudSubtasksStatusInterrupted: '已中断',
+
+    // 知识库阅读器 / 编辑 / 导出（Phase 2）
+    cloudKnowledgeRead: '阅读',
+    cloudKnowledgeEdit: '编辑',
+    cloudKnowledgeExportMd: '导出 .md',
+    cloudKnowledgeUpdated: '知识库文档已更新',
+    cloudKnowledgeEditUploadHint: '上传文件仅支持修改标题与标签；正文为自动提取内容。',
+    cloudKnowledgeLoadingContent: '正在加载文档内容…',
+
+    // 云端单会话控制（压缩 / 思考档位 / 导出 · Phase 2）
+    cloudSessionControlsAria: '云端会话控制',
+    cloudSessionContextLabel: '上下文',
+    cloudSessionContextUnknown: '未就绪',
+    cloudSessionThinkingLabel: '思考档位',
+    cloudSessionThinkingOff: '关闭',
+    cloudSessionThinkingMinimal: '极简',
+    cloudSessionThinkingLow: '低',
+    cloudSessionThinkingMedium: '中',
+    cloudSessionThinkingHigh: '高',
+    cloudSessionThinkingXhigh: '极高',
+    cloudSessionThinkingMax: '最大',
+    cloudSessionCompact: '压缩上下文',
+    cloudSessionCompacting: '压缩中…',
+    cloudSessionCompacted: '已完成上下文压缩',
+    cloudSessionExport: '导出 .md',
+    cloudSessionExported: '会话已导出为 Markdown',
+    cloudSessionThinkingUpdated: '思考档位已更新',
+
+    // 云端自有客户端主动通知与 Web Push（Phase 1）
+    cloudNotificationsSection: '主动通知',
+    cloudNotificationsDesc:
+      '云端主动推送审批确认、后台调研完成、定时提醒与工单状态到你的自有客户端（Web PWA 与桌面端）。',
+    cloudNotificationsEnabled: '启用云端主动推送',
+    cloudNotificationsEventsHeading: '推送事件',
+    cloudNotificationsEventApproval: '高危外部操作需要确认',
+    cloudNotificationsEventSubagent: '后台研究任务完成或失败',
+    cloudNotificationsEventSchedule: '定时任务 / 提醒触发',
+    cloudNotificationsEventTask: '终端工单等待决定、完成或失败',
+    cloudNotificationsQuietHeading: '免打扰时段',
+    cloudNotificationsQuietEnabled: '开启免打扰时段',
+    cloudNotificationsQuietStart: '开始小时',
+    cloudNotificationsQuietEnd: '结束小时',
+    cloudNotificationsQuietTimezone: '时区',
+    cloudNotificationsApprovalBypass: '审批确认穿透免打扰（推荐）',
+    cloudNotificationsBrowserHeading: '当前浏览器 / PWA 推送',
+    cloudNotificationsBrowserEnable: '在此设备开启推送',
+    cloudNotificationsBrowserDisable: '取消此设备推送',
+    cloudNotificationsBrowserEnabled: '当前浏览器已开启 Web Push 推送',
+    cloudNotificationsBrowserDenied: '浏览器已拒绝通知权限，请在系统或站点设置中允许通知。',
+    cloudNotificationsBrowserUnsupported: '当前浏览器不支持 Web Push。',
+    cloudNotificationsIosHint:
+      'iPhone / iPad 请先在 Safari 点「分享 → 添加到主屏幕」，再从主屏幕图标打开即可开启推送。',
+    cloudNotificationsDesktopHint:
+      '桌面端已内置系统原生通知（窗口在后台或托盘时自动弹出），可在桌面「设置 → 通知」中控制本机弹窗开关。',
+    cloudNotificationsDevicesHeading: '已订阅设备（{count}）',
+    cloudNotificationsDevicesEmpty:
+      '暂无已订阅的推送设备。请在手机或桌面浏览器打开 Web 控制台并开启推送。',
+    cloudNotificationsDeviceRemove: '移除设备',
+    cloudNotificationsLastDelivered: '最近送达：{time}',
+    cloudNotificationsNeverDelivered: '尚未投递',
+    cloudNotificationsTest: '发送测试推送',
+    cloudNotificationsTestSent: '测试推送已送达 {delivered}/{attempted} 台设备',
+    cloudNotificationsTestNoSubs: '没有可投递的已订阅设备，请先在浏览器中开启推送',
+    cloudNotificationsSave: '保存通知设置',
+    cloudNotificationsSaved: '通知偏好已保存',
 }
 
 export type TranslationKey = keyof typeof zh
@@ -2670,6 +2735,73 @@ const en: Record<TranslationKey, string> = {
     cloudSubtasksStatusFailed: 'Failed',
     cloudSubtasksStatusCancelled: 'Cancelled',
     cloudSubtasksStatusInterrupted: 'Interrupted',
+
+    // Knowledge reader / editor / export (Phase 2)
+    cloudKnowledgeRead: 'Read',
+    cloudKnowledgeEdit: 'Edit',
+    cloudKnowledgeExportMd: 'Export .md',
+    cloudKnowledgeUpdated: 'Knowledge document updated',
+    cloudKnowledgeEditUploadHint:
+      'Uploaded files support editing title and tags only; extracted text is read-only.',
+    cloudKnowledgeLoadingContent: 'Loading document content…',
+
+    // Cloud session controls (compact / thinking / export · Phase 2)
+    cloudSessionControlsAria: 'Cloud session controls',
+    cloudSessionContextLabel: 'Context',
+    cloudSessionContextUnknown: 'Not ready',
+    cloudSessionThinkingLabel: 'Thinking',
+    cloudSessionThinkingOff: 'Off',
+    cloudSessionThinkingMinimal: 'Minimal',
+    cloudSessionThinkingLow: 'Low',
+    cloudSessionThinkingMedium: 'Medium',
+    cloudSessionThinkingHigh: 'High',
+    cloudSessionThinkingXhigh: 'Extra high',
+    cloudSessionThinkingMax: 'Max',
+    cloudSessionCompact: 'Compact',
+    cloudSessionCompacting: 'Compacting…',
+    cloudSessionCompacted: 'Context compacted',
+    cloudSessionExport: 'Export .md',
+    cloudSessionExported: 'Session exported to Markdown',
+    cloudSessionThinkingUpdated: 'Thinking level updated',
+
+    // Cloud first-party notifications & Web Push (Phase 1)
+    cloudNotificationsSection: 'Notifications',
+    cloudNotificationsDesc:
+      'Push approvals, background research completions, scheduled reminders, and task alerts to your own clients (Web PWA & Desktop).',
+    cloudNotificationsEnabled: 'Enable cloud push notifications',
+    cloudNotificationsEventsHeading: 'Notification events',
+    cloudNotificationsEventApproval: 'External tool approval required',
+    cloudNotificationsEventSubagent: 'Background research finished or failed',
+    cloudNotificationsEventSchedule: 'Scheduled reminder fired',
+    cloudNotificationsEventTask: 'Task awaiting decision, completed, or failed',
+    cloudNotificationsQuietHeading: 'Quiet hours',
+    cloudNotificationsQuietEnabled: 'Enable quiet hours',
+    cloudNotificationsQuietStart: 'Start hour',
+    cloudNotificationsQuietEnd: 'End hour',
+    cloudNotificationsQuietTimezone: 'Timezone',
+    cloudNotificationsApprovalBypass: 'Allow approvals to bypass quiet hours',
+    cloudNotificationsBrowserHeading: 'This browser / PWA',
+    cloudNotificationsBrowserEnable: 'Enable push on this device',
+    cloudNotificationsBrowserDisable: 'Disable push on this device',
+    cloudNotificationsBrowserEnabled: 'Web Push is active on this browser',
+    cloudNotificationsBrowserDenied:
+      'Notification permission is blocked in browser or system settings.',
+    cloudNotificationsBrowserUnsupported: 'Web Push is not supported in this browser.',
+    cloudNotificationsIosHint:
+      'On iOS, tap Share → Add to Home Screen in Safari and open the installed app to enable Web Push.',
+    cloudNotificationsDesktopHint:
+      'Desktop native OS notifications are built-in when the window is in background or tray; manage local popups in Desktop Settings → Notifications.',
+    cloudNotificationsDevicesHeading: 'Subscribed devices ({count})',
+    cloudNotificationsDevicesEmpty:
+      'No push devices subscribed yet. Open the Web console on mobile or desktop and enable push.',
+    cloudNotificationsDeviceRemove: 'Remove device',
+    cloudNotificationsLastDelivered: 'Last delivered: {time}',
+    cloudNotificationsNeverDelivered: 'Not delivered yet',
+    cloudNotificationsTest: 'Send test push',
+    cloudNotificationsTestSent: 'Test push delivered to {delivered}/{attempted} device(s)',
+    cloudNotificationsTestNoSubs: 'No active push subscriptions to deliver to',
+    cloudNotificationsSave: 'Save notification settings',
+    cloudNotificationsSaved: 'Notification preferences saved',
 }
 
 export const translations = { zh, en } as const satisfies Record<Language, Record<TranslationKey, string>>

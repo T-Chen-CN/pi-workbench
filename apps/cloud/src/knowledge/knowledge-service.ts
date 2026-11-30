@@ -85,6 +85,79 @@ export class CloudKnowledgeService {
     return this.store.readKnowledgeChunks(docId, startIndex, count)
   }
 
+  /** 读取整篇文档元信息与按分块顺序拼装的完整正文（供双端知识库阅读器与导出使用） */
+  readFullDocument(docId: string): { doc: CloudKnowledgeDocRecord; content: string } | null {
+    const doc = this.store.getKnowledgeDoc(docId)
+    if (!doc) return null
+    const chunks = this.store.readKnowledgeChunks(docId, 0, Math.max(1, doc.chunkCount + 5))
+    const content = chunks.map((chunk) => chunk.content).join('\n\n')
+    return { doc, content }
+  }
+
+  /** 更新文档标题 / 标签；手工笔记（`source === 'note'`）同时支持修改正文并原子重建 FTS5 索引 */
+  updateDocument(
+    docId: string,
+    input: { title?: string; tags?: unknown; content?: string }
+  ): { doc: CloudKnowledgeDocRecord } | null {
+    const existing = this.store.getKnowledgeDoc(docId)
+    if (!existing) return null
+
+    const nextTitle =
+      input.title !== undefined
+        ? String(input.title).trim().slice(0, 120)
+        : existing.title
+    if (!nextTitle) throw new Error('title is required.')
+    const nextTags = input.tags !== undefined ? normalizeTags(input.tags) : existing.tags
+
+    const now = this.now()
+    if (input.content !== undefined) {
+      if (existing.source !== 'note') {
+        throw new Error('Only manual notes support editing content; uploaded files can update title and tags.')
+      }
+      const text = String(input.content).trim().slice(0, MAX_KNOWLEDGE_DOC_CHARS)
+      if (!text) throw new Error('content is required.')
+      const chunks = chunkDocumentText(text)
+      if (chunks.length === 0) {
+        throw new Error('Document content produced no indexable chunks.')
+      }
+      const updated: CloudKnowledgeDocRecord = {
+        ...existing,
+        title: nextTitle,
+        filename: `${nextTitle.replace(/[/\\:*?"<>|]/g, '_').slice(0, 80)}.md`,
+        sizeBytes: Buffer.byteLength(text, 'utf8'),
+        tags: nextTags,
+        chunkCount: chunks.length,
+        charCount: text.length,
+        contentHash: createHash('sha256').update(text, 'utf8').digest('hex'),
+        updatedAt: now,
+      }
+      this.store.saveKnowledgeDocWithChunks(updated, chunks)
+      return { doc: updated }
+    }
+
+    const existingChunks = this.store.readKnowledgeChunks(
+      docId,
+      0,
+      Math.max(1, existing.chunkCount + 5)
+    )
+    const updated: CloudKnowledgeDocRecord = {
+      ...existing,
+      title: nextTitle,
+      tags: nextTags,
+      updatedAt: now,
+    }
+    this.store.saveKnowledgeDocWithChunks(
+      updated,
+      existingChunks.map((c) => ({
+        chunkIndex: c.chunkIndex,
+        heading: c.heading,
+        content: c.content,
+        charCount: c.charCount,
+      }))
+    )
+    return { doc: updated }
+  }
+
   async addFromBuffer(input: {
     bytes: Buffer
     filename: string

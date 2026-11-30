@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力与 P0 底座收口：Node 24 `node:sqlite` (WAL) v6 关系化索引 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent 入库 + `pi-web-access` 云端/派活只读联网 + 外部写操作分级审批闸门 + 同进程 `inMemory` 后台只读 Sub-Agent（联动定时任务）+ `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力（P0 审批与多轮 Sub-Agent + Phase 1 自有客户端主动通知/PWA Web Push/桌面原生云端通知 + Phase 2 知识库阅读编辑/会话控制/孤儿清理/并行防抖聚合）：Node 24 `node:sqlite` (WAL) v8 关系化索引 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent/推送订阅入库 + `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Personal Agent Phase 1 & 2 · 自有客户端主动通知、可安装 PWA 与知识库/会话控制升级（2026-11-30）**：① 专注自有客户端（零第三方外部推送）：新增可安装 PWA（`manifest.webmanifest`、仅处理推送的 `sw.js` + `Service-Worker-Allowed: /` + 图标）、基于 `@block65/webcrypto-web-push` 的 RFC 8291/8292 Web Push 引擎（加密 ES256 VAPID、Node 24 原生 `fetch()` 代理兼容、SQLite Schema v8 `push_subscriptions` 表预留 `apns`/`fcm`、4 类事件开关、跨午夜免打扰与审批穿透、404/410 自动清理、120 字锁屏安全摘要）、桌面端 `NotificationRouter` 云端系统通知与点击直达云端页，以及双端共享 `CloudNotificationSettings`；② 新增知识库全文阅读器（`StreamdownView` + `.md` 导出）与笔记编辑重索引（`GET/PUT /v1/knowledge/:id`）、云端单会话控制栏 `CloudSessionControls`（`/v1/session/{status,compact,thinking,export}`）、`sweeper` 每 6 小时孤儿附件清理，以及 `CloudSession` 并行子任务完成 2.5 秒防抖聚合。
 
 - **Cloud Personal Agent P0 · 分级审批闸门与后台轻量 Sub-Agent（2026-11-30）**：零新增 npm 依赖，SQLite 升级至 Schema v6（`tool_approval_policies` / `subagent_runs` / `schedules.execution_mode`），WS v1 新增 `tool-approval` 与 `subagents` 能力——① 基于 `pi-bridge` MCP 注解（`readOnlyHint` + `destructiveHint`）与 `CloudApprovalBroker` 实现非只读外部 MCP 工具确认卡（5 分钟超时 fail-closed、多端同步消卡、精确到单工具持久化信任与 MCP 设置页逐工具覆盖、非交互定时/后台轮次零阻塞拒绝、`/v1/approvals*` REST 与共享 `CloudApprovalCard`）；② 基于 Pi SDK `SessionManager.inMemory()` 在 `AgentManager.runEphemeralPrompt` 与 `CloudSubagentRunner` 落地同进程纯内存隔离后台 Sub-Agent（纯只读 + Depth=1 防递归 + 3 并发上限 + 20 步/5 分钟护栏 + 长报告自动归档 FTS5 知识库 + `subagent-event` 异步唤醒主会话 + 定时任务 `executionMode: 'subagent'` 模式 + `/v1/subtasks*` REST 与共享 `CloudSubtaskStrip`/`CloudSubtaskManager`）。
 

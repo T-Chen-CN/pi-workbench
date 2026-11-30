@@ -1,5 +1,16 @@
 import React, { useRef, useState } from 'react'
-import { BookOpen, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
+import {
+  BookOpen,
+  Download,
+  Eye,
+  FileText,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import {
   Button,
@@ -13,6 +24,7 @@ import {
   Input,
   Modal,
   Spinner,
+  StreamdownView,
   Textarea,
 } from '@pi-workbench/ui'
 import { formatCloudTime, parseCloudTagsInput } from './format'
@@ -33,6 +45,13 @@ export interface CloudKnowledgeManagerProps {
     content: string
     tags: string[]
   }) => Promise<{ ok: boolean; error?: string }>
+  onReadDoc?: (
+    docId: string
+  ) => Promise<{ doc: CloudKnowledgeDocItem; content: string } | null>
+  onUpdateDoc?: (
+    docId: string,
+    input: { title?: string; tags?: string[]; content?: string }
+  ) => Promise<{ ok: boolean; doc?: CloudKnowledgeDocItem; error?: string }>
   onDelete: (docId: string) => Promise<{ ok: boolean; error?: string }>
   onSearch: (query: string) => Promise<CloudKnowledgeSearchHitItem[]>
   className?: string
@@ -44,8 +63,24 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function triggerMarkdownDownload(filename: string, content: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const safeName = filename.endsWith('.md')
+    ? filename
+    : `${filename.replace(/\.[^.]+$/, '') || 'document'}.md`
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = safeName
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 /**
- * 桌面端与云端 Web 共用的 SQLite FTS5 个人知识库管理面板（Personal Agent M3）。
+ * 桌面端与云端 Web 共用的 SQLite FTS5 个人知识库管理面板（Personal Agent M3 + Phase 2 全文阅读/编辑/导出）。
  */
 export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
   docs,
@@ -54,6 +89,8 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
   onRefresh,
   onUploadFile,
   onAddNote,
+  onReadDoc,
+  onUpdateDoc,
   onDelete,
   onSearch,
   className = '',
@@ -69,6 +106,19 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
   const [noteContent, setNoteContent] = useState('')
   const [noteSaving, setNoteSaving] = useState(false)
   const [noteError, setNoteError] = useState('')
+
+  const [readerDoc, setReaderDoc] = useState<CloudKnowledgeDocItem | null>(null)
+  const [readerContent, setReaderContent] = useState('')
+  const [readerLoading, setReaderLoading] = useState(false)
+  const [readerError, setReaderError] = useState('')
+
+  const [editingDoc, setEditingDoc] = useState<CloudKnowledgeDocItem | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editTags, setEditTags] = useState('')
+  const [editContent, setEditContent] = useState('')
+  const [editLoading, setEditLoading] = useState(false)
+  const [editSaving, setEditSaving] = useState(false)
+  const [editError, setEditError] = useState('')
 
   const [searchQuery, setSearchQuery] = useState('')
   const [searching, setSearching] = useState(false)
@@ -119,6 +169,82 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       setNoteContent('')
     } finally {
       setNoteSaving(false)
+    }
+  }
+
+  const openReader = async (doc: CloudKnowledgeDocItem) => {
+    if (!onReadDoc) return
+    setReaderDoc(doc)
+    setReaderContent('')
+    setReaderError('')
+    setReaderLoading(true)
+    try {
+      const full = await onReadDoc(doc.id)
+      if (!full) {
+        setReaderError(t('unknownError'))
+        return
+      }
+      setReaderDoc(full.doc)
+      setReaderContent(full.content)
+    } catch (error) {
+      setReaderError(error instanceof Error ? error.message : t('unknownError'))
+    } finally {
+      setReaderLoading(false)
+    }
+  }
+
+  const openEditor = async (doc: CloudKnowledgeDocItem, preloadedContent?: string) => {
+    if (!onUpdateDoc) return
+    setEditingDoc(doc)
+    setEditTitle(doc.title)
+    setEditTags(doc.tags.join(', '))
+    setEditContent(preloadedContent ?? '')
+    setEditError('')
+    if (doc.source === 'note' && preloadedContent === undefined && onReadDoc) {
+      setEditLoading(true)
+      try {
+        const full = await onReadDoc(doc.id)
+        if (full) {
+          setEditContent(full.content)
+        }
+      } catch (error) {
+        setEditError(error instanceof Error ? error.message : t('unknownError'))
+      } finally {
+        setEditLoading(false)
+      }
+    }
+  }
+
+  const submitEdit = async () => {
+    if (!editingDoc || !onUpdateDoc) return
+    const cleanTitle = editTitle.trim()
+    if (!cleanTitle) {
+      setEditError(language === 'zh' ? '请填写标题' : 'Title is required.')
+      return
+    }
+    if (editingDoc.source === 'note' && !editContent.trim()) {
+      setEditError(language === 'zh' ? '请填写正文内容' : 'Content is required.')
+      return
+    }
+    setEditSaving(true)
+    setEditError('')
+    try {
+      const res = await onUpdateDoc(editingDoc.id, {
+        title: cleanTitle,
+        tags: parseCloudTagsInput(editTags),
+        ...(editingDoc.source === 'note' ? { content: editContent.trim() } : {}),
+      })
+      if (!res.ok) {
+        setEditError(res.error || t('unknownError'))
+        return
+      }
+      if (readerDoc?.id === editingDoc.id) {
+        if (res.doc) setReaderDoc(res.doc)
+        if (editingDoc.source === 'note') setReaderContent(editContent.trim())
+      }
+      setEditingDoc(null)
+    } finally {
+      setEditSaving(false)
     }
   }
 
@@ -227,23 +353,39 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
         </div>
 
         {searchHits !== null && (
-          <div className="mb-3 rounded border border-rule-divide bg-surface p-2.5">
+          <div className="mb-3 rounded-sm border border-rule-divide bg-surface p-2.5">
             {searchHits.length === 0 ? (
               <Caption className="text-ink-muted">{t('cloudKnowledgeSearchEmpty')}</Caption>
             ) : (
               <div className="flex flex-col divide-y divide-rule-divide">
-                {searchHits.map((hit) => (
-                  <div key={`${hit.docId}-${hit.chunkIndex}`} className="py-2 first:pt-0 last:pb-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="type-label text-ink">{hit.title}</span>
-                      {hit.heading && <Caption className="text-ink-muted">· {hit.heading}</Caption>}
-                      <DataText className="text-ink-muted">#{hit.chunkIndex}</DataText>
+                {searchHits.map((hit) => {
+                  const matchedDoc = docs.find((d) => d.id === hit.docId)
+                  return (
+                    <div
+                      key={`${hit.docId}-${hit.chunkIndex}`}
+                      className="py-2 first:pt-0 last:pb-0"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onReadDoc && matchedDoc ? (
+                          <button
+                            type="button"
+                            className="type-label text-left text-accent hover:underline"
+                            onClick={() => void openReader(matchedDoc)}
+                          >
+                            {hit.title}
+                          </button>
+                        ) : (
+                          <span className="type-label text-ink">{hit.title}</span>
+                        )}
+                        {hit.heading && <Caption className="text-ink-muted">· {hit.heading}</Caption>}
+                        <DataText className="text-ink-muted">#{hit.chunkIndex}</DataText>
+                      </div>
+                      <p className="m-0 mt-1 whitespace-pre-wrap type-caption text-ink-muted">
+                        {hit.snippet}
+                      </p>
                     </div>
-                    <p className="m-0 mt-1 whitespace-pre-wrap type-caption text-ink-muted">
-                      {hit.snippet}
-                    </p>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>
@@ -262,7 +404,17 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <FileText size={13} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
-                    <span className="type-label text-ink">{doc.title}</span>
+                    {onReadDoc ? (
+                      <button
+                        type="button"
+                        className="type-label text-left text-ink transition-colors hover:text-accent"
+                        onClick={() => void openReader(doc)}
+                      >
+                        {doc.title}
+                      </button>
+                    ) : (
+                      <span className="type-label text-ink">{doc.title}</span>
+                    )}
                     <DataText className="text-ink-muted">
                       {t('cloudKnowledgeChunksCount', { count: doc.chunkCount })} ·{' '}
                       {formatBytes(doc.sizeBytes)}
@@ -274,26 +426,122 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
                     {doc.tags.map((tag) => (
                       <span
                         key={tag}
-                        className="rounded border border-rule-divide px-1.5 py-0.5 text-ink-muted"
+                        className="rounded-sm border border-rule-divide px-1.5 py-0.5 text-ink-muted"
                       >
                         {tag}
                       </span>
                     ))}
                   </div>
                 </div>
-                <IconButton
-                  size="sm"
-                  disabled={deletingId === doc.id}
-                  icon={Trash2}
-                  label={t('cloudKnowledgeDelete')}
-                  onClick={() => setPendingDelete(doc)}
-                />
+                <div className="flex flex-shrink-0 items-center gap-1">
+                  {onReadDoc && (
+                    <IconButton
+                      size="sm"
+                      icon={Eye}
+                      label={t('cloudKnowledgeRead')}
+                      onClick={() => void openReader(doc)}
+                    />
+                  )}
+                  {onUpdateDoc && (
+                    <IconButton
+                      size="sm"
+                      icon={Pencil}
+                      label={t('cloudKnowledgeEdit')}
+                      onClick={() => void openEditor(doc)}
+                    />
+                  )}
+                  <IconButton
+                    size="sm"
+                    disabled={deletingId === doc.id}
+                    icon={Trash2}
+                    label={t('cloudKnowledgeDelete')}
+                    onClick={() => setPendingDelete(doc)}
+                  />
+                </div>
               </div>
             ))}
           </div>
         )}
       </Card>
 
+      {/* 全文阅读器弹窗（Markdown 渲染 + .md 导出 + 一键编辑） */}
+      <Modal
+        open={Boolean(readerDoc)}
+        onClose={() => setReaderDoc(null)}
+        title={readerDoc?.title ?? t('cloudKnowledgeRead')}
+        size="lg"
+        closeLabel={t('close')}
+        footer={
+          <>
+            {readerDoc && !readerLoading && readerContent && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => triggerMarkdownDownload(readerDoc.filename || readerDoc.title, readerContent)}
+              >
+                <Download size={13} aria-hidden="true" />
+                {t('cloudKnowledgeExportMd')}
+              </Button>
+            )}
+            {readerDoc && onUpdateDoc && !readerLoading && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  const current = readerDoc
+                  const loaded = readerContent
+                  setReaderDoc(null)
+                  void openEditor(current, current.source === 'note' ? loaded : undefined)
+                }}
+              >
+                <Pencil size={13} aria-hidden="true" />
+                {t('cloudKnowledgeEdit')}
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={() => setReaderDoc(null)}>
+              {t('close')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto px-5 py-4">
+          {readerDoc && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-rule-divide pb-2 type-caption text-ink-muted">
+              <span>{readerDoc.filename}</span>
+              <span>· {t('cloudKnowledgeChunksCount', { count: readerDoc.chunkCount })}</span>
+              <span>· {formatBytes(readerDoc.sizeBytes)}</span>
+              {readerDoc.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-sm border border-rule-divide px-1.5 py-0.5 text-ink-muted"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+          {readerLoading ? (
+            <div className="flex items-center gap-2 py-8 type-caption text-ink-muted">
+              <Spinner size={14} />
+              <span>{t('cloudKnowledgeLoadingContent')}</span>
+            </div>
+          ) : readerError ? (
+            <Caption role="alert" className="text-danger">
+              {readerError}
+            </Caption>
+          ) : (
+            <div className="chat-markdown text-ink">
+              <StreamdownView
+                content={readerContent}
+                highlight={readerContent.length <= 40_000}
+                language={language}
+              />
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 新建笔记弹窗 */}
       <Modal
         open={noteOpen}
         onClose={() => setNoteOpen(false)}
@@ -345,6 +593,75 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           {noteError && (
             <Caption role="alert" className="text-danger">
               {noteError}
+            </Caption>
+          )}
+        </div>
+      </Modal>
+
+      {/* 编辑知识库文档弹窗 */}
+      <Modal
+        open={Boolean(editingDoc)}
+        onClose={() => setEditingDoc(null)}
+        title={t('cloudKnowledgeEdit')}
+        size="md"
+        closeLabel={t('close')}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setEditingDoc(null)}>
+              {t('cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={editSaving || editLoading}
+              onClick={() => void submitEdit()}
+            >
+              {editSaving ? <Spinner size={13} /> : null}
+              {t('cloudSave')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 px-5 py-4">
+          <Field label={t('cloudKnowledgeTitleLabel')} htmlFor="cloud-kb-edit-title">
+            <Input
+              id="cloud-kb-edit-title"
+              value={editTitle}
+              placeholder={t('cloudKnowledgeTitlePlaceholder')}
+              onChange={(event) => setEditTitle(event.target.value)}
+            />
+          </Field>
+          <Field label={t('cloudKnowledgeTagsLabel')} htmlFor="cloud-kb-edit-tags">
+            <Input
+              id="cloud-kb-edit-tags"
+              value={editTags}
+              placeholder={t('cloudKnowledgeTagsPlaceholder')}
+              onChange={(event) => setEditTags(event.target.value)}
+            />
+          </Field>
+          {editingDoc?.source === 'note' ? (
+            <Field label={t('cloudKnowledgeContentLabel')} htmlFor="cloud-kb-edit-content">
+              {editLoading ? (
+                <div className="flex items-center gap-2 py-4 type-caption text-ink-muted">
+                  <Spinner size={13} />
+                  <span>{t('cloudKnowledgeLoadingContent')}</span>
+                </div>
+              ) : (
+                <Textarea
+                  id="cloud-kb-edit-content"
+                  rows={8}
+                  value={editContent}
+                  placeholder={t('cloudKnowledgeContentPlaceholder')}
+                  onChange={(event) => setEditContent(event.target.value)}
+                />
+              )}
+            </Field>
+          ) : (
+            <Caption className="text-ink-muted">{t('cloudKnowledgeEditUploadHint')}</Caption>
+          )}
+          {editError && (
+            <Caption role="alert" className="text-danger">
+              {editError}
             </Caption>
           )}
         </div>

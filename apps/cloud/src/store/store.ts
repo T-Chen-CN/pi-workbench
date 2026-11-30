@@ -168,6 +168,46 @@ export interface CloudSubagentRunRecord {
   finishedAt: number | null
 }
 
+/** 客户端推送订阅类型：当前支持浏览器 PWA Web Push，同时预留自有原生 App 的 APNs / FCM */
+export type CloudPushSubscriptionKind = 'web_push' | 'apns' | 'fcm'
+
+/** 推送订阅记录（Schema v8） */
+export interface CloudPushSubscriptionRecord {
+  id: string
+  kind: CloudPushSubscriptionKind
+  endpoint: string
+  p256dh: string | null
+  auth: string | null
+  deviceToken: string | null
+  deviceLabel: string
+  userAgent: string | null
+  createdAt: number
+  lastOkAt: number | null
+}
+
+/** 云端通知事件偏好与免打扰设置（存 kv_state） */
+export interface CloudNotificationPrefsRecord {
+  enabled: boolean
+  approvalRequired: boolean
+  subagentFinished: boolean
+  scheduleFired: boolean
+  taskAttention: boolean
+  quietHoursEnabled: boolean
+  quietStartHour: number
+  quietEndHour: number
+  quietTimezone: string
+  approvalBypassQuiet: boolean
+  updatedAt: number
+}
+
+/** 自动生成的 ES256 VAPID 密钥对（私钥经 AES-256-GCM 加密后存 kv_state） */
+export interface CloudVapidKeysRecord {
+  subject: string
+  publicKey: string
+  privateKeyCipher: string
+  createdAt: number
+}
+
 /** 定时任务触发记录 / 结构化提醒流（面向 Web、桌面与未来手机 App） */
 export interface CloudScheduleRunRecord {
   id: string
@@ -293,7 +333,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 7
+export const CLOUD_DB_SCHEMA_VERSION = 8
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -305,6 +345,8 @@ const MAX_STORED_DREAMS = 50
 const KV_ACCOUNT = 'account'
 const KV_CONFIG = 'cloud_config'
 const KV_WEB_SEARCH = 'web_search_config'
+const KV_NOTIFICATION_PREFS = 'notifications_prefs'
+const KV_VAPID_KEYS = 'vapid_keys'
 const KV_CLIENT_STATE = 'client_state'
 const KV_MIGRATED = 'legacy_json_migrated'
 const KV_TASK_SEQ = 'task_seq'
@@ -422,6 +464,36 @@ interface SubagentRunDbRow {
   created_at: number
   started_at: number | null
   finished_at: number | null
+}
+
+interface PushSubscriptionDbRow {
+  id: string
+  kind: string
+  endpoint: string
+  p256dh: string | null
+  auth: string | null
+  device_token: string | null
+  device_label: string
+  user_agent: string | null
+  created_at: number
+  last_ok_at: number | null
+}
+
+function rowToPushSubscriptionRecord(row: PushSubscriptionDbRow): CloudPushSubscriptionRecord {
+  const kind: CloudPushSubscriptionKind =
+    row.kind === 'apns' || row.kind === 'fcm' ? row.kind : 'web_push'
+  return {
+    id: row.id,
+    kind,
+    endpoint: row.endpoint,
+    p256dh: row.p256dh,
+    auth: row.auth,
+    deviceToken: row.device_token,
+    deviceLabel: row.device_label || '',
+    userAgent: row.user_agent,
+    createdAt: row.created_at,
+    lastOkAt: row.last_ok_at,
+  }
 }
 
 interface ScheduleRunDbRow {
@@ -745,6 +817,13 @@ interface PreparedStatements {
   upsertSubagentRun: SqliteStatementSync
   markRunningSubagentRunsInterrupted: SqliteStatementSync
   pruneSubagentRuns: SqliteStatementSync
+
+  listPushSubscriptions: SqliteStatementSync
+  getPushSubscription: SqliteStatementSync
+  upsertPushSubscription: SqliteStatementSync
+  markPushSubscriptionDelivered: SqliteStatementSync
+  deletePushSubscription: SqliteStatementSync
+  deletePushSubscriptionByEndpoint: SqliteStatementSync
 }
 
 function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
@@ -992,6 +1071,21 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     pruneSubagentRuns: db.prepare(
       'DELETE FROM subagent_runs WHERE id IN (SELECT id FROM subagent_runs ORDER BY created_at DESC LIMIT -1 OFFSET ?)'
     ),
+
+    listPushSubscriptions: db.prepare(
+      'SELECT id, kind, endpoint, p256dh, auth, device_token, device_label, user_agent, created_at, last_ok_at FROM push_subscriptions ORDER BY created_at DESC LIMIT 50'
+    ),
+    getPushSubscription: db.prepare(
+      'SELECT id, kind, endpoint, p256dh, auth, device_token, device_label, user_agent, created_at, last_ok_at FROM push_subscriptions WHERE id = ?'
+    ),
+    upsertPushSubscription: db.prepare(
+      'INSERT INTO push_subscriptions (id, kind, endpoint, p256dh, auth, device_token, device_label, user_agent, created_at, last_ok_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET kind = excluded.kind, p256dh = excluded.p256dh, auth = excluded.auth, device_token = excluded.device_token, device_label = excluded.device_label, user_agent = excluded.user_agent'
+    ),
+    markPushSubscriptionDelivered: db.prepare(
+      'UPDATE push_subscriptions SET last_ok_at = ? WHERE id = ?'
+    ),
+    deletePushSubscription: db.prepare('DELETE FROM push_subscriptions WHERE id = ?'),
+    deletePushSubscriptionByEndpoint: db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?'),
   }
 }
 
@@ -1046,6 +1140,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 7) {
         CloudStore.applyMigrationV7(db)
+      }
+
+      if (readSchemaVersion(db) < 8) {
+        CloudStore.applyMigrationV8(db)
       }
 
       return new CloudStore(db)
@@ -1467,6 +1565,40 @@ export class CloudStore {
         db.exec('ALTER TABLE subagent_runs ADD COLUMN steps_json TEXT')
       }
       db.exec('PRAGMA user_version = 7;')
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v7 → v8：自有客户端推送订阅表（Web Push + 预留原生 Mobile App APNs/FCM） */
+  private static applyMigrationV8(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL DEFAULT 'web_push',
+          endpoint TEXT NOT NULL UNIQUE,
+          p256dh TEXT,
+          auth TEXT,
+          device_token TEXT,
+          device_label TEXT NOT NULL DEFAULT '',
+          user_agent TEXT,
+          created_at INTEGER NOT NULL,
+          last_ok_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_push_subscriptions_created
+          ON push_subscriptions(created_at DESC);
+
+        PRAGMA user_version = 8;
+      `)
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -2831,6 +2963,82 @@ export class CloudStore {
     return this.runTransaction(() => {
       const info = this.stmts.markRunningSubagentRunsInterrupted.run(reason, finishedAt)
       return Number(info.changes)
+    })
+  }
+
+  // ------------------------------ 自有客户端推送订阅与通知偏好（Schema v8） ------------------------------
+
+  listPushSubscriptions(): CloudPushSubscriptionRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listPushSubscriptions.all() as unknown as PushSubscriptionDbRow[]
+    return rows.map(rowToPushSubscriptionRecord)
+  }
+
+  getPushSubscription(id: string): CloudPushSubscriptionRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getPushSubscription.get(id) as unknown as PushSubscriptionDbRow | undefined
+    return row ? rowToPushSubscriptionRecord(row) : null
+  }
+
+  upsertPushSubscription(record: CloudPushSubscriptionRecord): CloudPushSubscriptionRecord {
+    return this.runTransaction(() => {
+      this.stmts.upsertPushSubscription.run(
+        record.id,
+        record.kind,
+        record.endpoint,
+        record.p256dh ?? null,
+        record.auth ?? null,
+        record.deviceToken ?? null,
+        record.deviceLabel,
+        record.userAgent ?? null,
+        record.createdAt,
+        record.lastOkAt ?? null
+      )
+      const all = this.listPushSubscriptions()
+      return all.find((item) => item.endpoint === record.endpoint) ?? record
+    })
+  }
+
+  markPushSubscriptionDelivered(id: string, at = Date.now()): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.markPushSubscriptionDelivered.run(at, id)
+    })
+  }
+
+  deletePushSubscription(id: string): boolean {
+    if (this.closed) return false
+    return this.runTransaction(() => {
+      const info = this.stmts.deletePushSubscription.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  deletePushSubscriptionByEndpoint(endpoint: string): boolean {
+    if (this.closed) return false
+    return this.runTransaction(() => {
+      const info = this.stmts.deletePushSubscriptionByEndpoint.run(endpoint)
+      return Number(info.changes) > 0
+    })
+  }
+
+  getNotificationPrefs(): CloudNotificationPrefsRecord | null {
+    return this.readKv<CloudNotificationPrefsRecord | null>(KV_NOTIFICATION_PREFS, null)
+  }
+
+  saveNotificationPrefs(record: CloudNotificationPrefsRecord): void {
+    this.runTransaction(() => {
+      this.upsertKv(KV_NOTIFICATION_PREFS, record)
+    })
+  }
+
+  getVapidKeys(): CloudVapidKeysRecord | null {
+    return this.readKv<CloudVapidKeysRecord | null>(KV_VAPID_KEYS, null)
+  }
+
+  saveVapidKeys(record: CloudVapidKeysRecord): void {
+    this.runTransaction(() => {
+      this.upsertKv(KV_VAPID_KEYS, record)
     })
   }
 

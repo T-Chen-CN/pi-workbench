@@ -329,6 +329,75 @@ export interface CloudKnowledgeSearchHitItem {
   score: number
 }
 
+export interface CloudSessionStatusView {
+  ready: boolean
+  sessionId: string | null
+  busy: boolean
+  status: CloudAgentStatusName
+  providerId?: string
+  model?: string
+  thinkingLevel?: string
+  contextUsage?: {
+    tokens: number | null
+    contextWindow: number
+    percent: number | null
+    autoCompactPercent?: number
+  }
+}
+
+export type CloudPushSubscriptionKind = 'web_push' | 'apns' | 'fcm'
+
+export interface CloudNotificationPrefs {
+  enabled: boolean
+  approvalRequired: boolean
+  subagentFinished: boolean
+  scheduleFired: boolean
+  taskAttention: boolean
+  quietHoursEnabled: boolean
+  quietStartHour: number
+  quietEndHour: number
+  quietTimezone: string
+  approvalBypassQuiet: boolean
+  updatedAt: number
+}
+
+export interface CloudNotificationPrefsInput {
+  enabled?: boolean
+  approvalRequired?: boolean
+  subagentFinished?: boolean
+  scheduleFired?: boolean
+  taskAttention?: boolean
+  quietHoursEnabled?: boolean
+  quietStartHour?: number
+  quietEndHour?: number
+  quietTimezone?: string
+  approvalBypassQuiet?: boolean
+}
+
+export interface CloudPushSubscriptionItem {
+  id: string
+  kind: CloudPushSubscriptionKind
+  deviceLabel: string
+  endpointHost: string
+  userAgent: string | null
+  createdAt: number
+  lastOkAt: number | null
+}
+
+export interface CloudNotificationConfigView {
+  prefs: CloudNotificationPrefs
+  vapidPublicKey: string
+  subscriptions: CloudPushSubscriptionItem[]
+}
+
+export interface CloudNotificationTestResult {
+  attempted: number
+  delivered: number
+  removed: number
+  skippedReason?: string
+  errors: Array<{ id: string; status?: number; message: string }>
+}
+
 export interface CloudCatalogModel {
   id: string
   name?: string

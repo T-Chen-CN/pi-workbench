@@ -24,10 +24,21 @@ export function defaultWebDir(): string {
   return path.resolve(HERE, '..', '..', 'web')
 }
 
-const ROOT_FILES: Record<string, { file: string; type: string }> = {
+const ROOT_FILES: Record<string, { file: string; type: string; serviceWorker?: boolean }> = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml' },
+  '/icon-192.png': { file: 'icon-192.png', type: 'image/png' },
+  '/icon-512.png': { file: 'icon-512.png', type: 'image/png' },
+  '/manifest.webmanifest': {
+    file: 'manifest.webmanifest',
+    type: 'application/manifest+json; charset=utf-8',
+  },
+  '/sw.js': {
+    file: 'sw.js',
+    type: 'text/javascript; charset=utf-8',
+    serviceWorker: true,
+  },
 }
 
 const ASSET_MIME: Record<string, string> = {
@@ -48,9 +59,9 @@ const SAFE_ASSET_FILE = /^[a-zA-Z0-9._-]+\.(?:js|css|woff2|woff|ttf|svg|png)$/
  * `img-src` 允许 `data:` 与 `blob:` 以支持 Mermaid SVG/PNG 预览与导出。
  */
 const CSP_HEADER =
-  "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+  "default-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
 
-const COMPRESSIBLE_EXTS = new Set(['.js', '.css', '.html', '.svg'])
+const COMPRESSIBLE_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest'])
 
 interface CachedStaticEntry {
   body: Buffer
@@ -59,6 +70,7 @@ interface CachedStaticEntry {
   type: string
   immutable?: boolean
   compressible: boolean
+  serviceWorker?: boolean
 }
 
 const cache = new Map<string, CachedStaticEntry>()
@@ -67,11 +79,12 @@ function buildCachedEntry(
   body: Buffer,
   type: string,
   ext: string,
-  immutable?: boolean
+  immutable?: boolean,
+  serviceWorker?: boolean
 ): CachedStaticEntry {
   const compressible = COMPRESSIBLE_EXTS.has(ext)
   if (!compressible) {
-    return { body, type, immutable, compressible: false }
+    return { body, type, immutable, compressible: false, serviceWorker }
   }
   // 首次读取时预压缩并缓存，后续请求按 Accept-Encoding 直接复用，避免重复占用主线程 CPU
   const br = brotliCompressSync(body, {
@@ -82,7 +95,7 @@ function buildCachedEntry(
     },
   })
   const gzip = gzipSync(body, { level: 6 })
-  return { body, br, gzip, type, immutable, compressible: true }
+  return { body, br, gzip, type, immutable, compressible: true, serviceWorker }
 }
 
 function negotiateEncoding(acceptEncoding?: string | string[]): 'br' | 'gzip' | null {
@@ -139,6 +152,9 @@ function writeResponse(
     'x-content-type-options': 'nosniff',
     'content-security-policy': CSP_HEADER,
   }
+  if (cached.serviceWorker) {
+    headers['service-worker-allowed'] = '/'
+  }
   if (cached.compressible) {
     headers['vary'] = 'Accept-Encoding'
   }
@@ -187,7 +203,7 @@ export async function serveStatic(
     try {
       const body = await fs.readFile(path.join(webDir, entry.file))
       const ext = path.extname(entry.file).toLowerCase()
-      cached = buildCachedEntry(body, entry.type, ext, false)
+      cached = buildCachedEntry(body, entry.type, ext, false, entry.serviceWorker)
       cache.set(key, cached)
     } catch {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
