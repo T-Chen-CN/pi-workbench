@@ -37,6 +37,7 @@ export type WebWsStatus = 'connecting' | 'open' | 'closed'
 export interface WebMe {
   hasAccount: boolean
   authenticated: boolean
+  requiresSetupToken?: boolean
   version?: string
 }
 

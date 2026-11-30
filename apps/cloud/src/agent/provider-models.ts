@@ -13,9 +13,13 @@
 import {
   builtinCatalogModel,
   builtinCatalogModels,
+  filterEffectiveCatalogModels,
+  isApiKeyProviderId,
   isPresetProviderId,
+  isRemoteCatalogEffective,
   providerModelsHeaders,
   providerModelsProbeRequest,
+  type TrackedModelsStore,
 } from 'pi-bridge'
 
 /** 供应商 `/models` 的鉴权头 */
@@ -32,24 +36,97 @@ export type CatalogModelSummary = {
   vision: boolean
 }
 
-/** 该 provider 的 catalog 模型（云端配置页下拉用） */
-export function catalogModelList(providerId: string): CatalogModelSummary[] {
-  return builtinCatalogModels(providerId).map((model) => ({
+type CatalogModelLike = {
+  id: string
+  name?: string
+  baseUrl?: string
+  contextWindow?: number
+  maxTokens?: number
+  reasoning?: boolean
+  input?: readonly string[]
+}
+
+function toSummary(model: CatalogModelLike): CatalogModelSummary {
+  return {
     id: model.id,
     name: model.name ?? model.id,
     contextWindow: model.contextWindow ?? 0,
     maxTokens: model.maxTokens ?? 0,
     reasoning: model.reasoning === true,
     vision: Array.isArray(model.input) && model.input.includes('image'),
-  }))
+  }
+}
+
+/**
+ * 合并内置快照与 `models-store.json` 远端刷新目录（D12 / D26）：
+ * - 远端快照比内置更新且非空时，叠加远端新增模型并按远端 id 集合过滤上游已下架模型；
+ * - 否则回落到内置快照，保证离线或首启时目录始终可用。
+ */
+async function effectiveProviderModels(
+  providerId: string,
+  modelsStore?: TrackedModelsStore
+): Promise<{ models: CatalogModelLike[]; source: 'remote' | 'bundled' }> {
+  if (!isPresetProviderId(providerId)) return { models: [], source: 'bundled' }
+  const builtin = builtinCatalogModels(providerId) as readonly CatalogModelLike[]
+  if (!modelsStore) return { models: [...builtin], source: 'bundled' }
+
+  const entry = await modelsStore.read(providerId).catch(() => undefined)
+  const remoteList = Array.isArray(entry?.models) ? (entry.models as readonly CatalogModelLike[]) : []
+  if (remoteList.length === 0 || !isRemoteCatalogEffective(entry?.lastModified)) {
+    return { models: [...builtin], source: 'bundled' }
+  }
+
+  const byId = new Map<string, CatalogModelLike>()
+  for (const item of builtin) {
+    if (item && typeof item.id === 'string' && item.id) byId.set(item.id, item)
+  }
+  const remoteIds: string[] = []
+  for (const item of remoteList) {
+    if (!item || typeof item.id !== 'string' || !item.id) continue
+    remoteIds.push(item.id)
+    const fallback = byId.get(item.id)
+    byId.set(item.id, fallback ? { ...fallback, ...item } : item)
+  }
+  const filtered = filterEffectiveCatalogModels([...byId.values()], {
+    lastModified: entry?.lastModified,
+    ids: remoteIds,
+  })
+  return { models: filtered, source: 'remote' }
+}
+
+/** 该 provider 的内置 catalog 模型（同步版，保留兼容单测与纯离线调用） */
+export function catalogModelList(providerId: string): CatalogModelSummary[] {
+  return (builtinCatalogModels(providerId) as readonly CatalogModelLike[]).map(toSummary)
+}
+
+/** 该 provider 的生效 catalog 模型（叠加 `models-store.json` 远端增量，与桌面端保持同源） */
+export async function resolveCatalogModels(
+  providerId: string,
+  modelsStore?: TrackedModelsStore
+): Promise<{ models: CatalogModelSummary[]; source: 'remote' | 'bundled' }> {
+  const { models, source } = await effectiveProviderModels(providerId, modelsStore)
+  return { models: models.map(toSummary), source }
 }
 
 export function isCatalogModel(providerId: string, modelId: string): boolean {
   return builtinCatalogModel(providerId, modelId) !== undefined
 }
 
+export async function isEffectiveCatalogModel(
+  providerId: string,
+  modelId: string,
+  modelsStore?: TrackedModelsStore
+): Promise<boolean> {
+  const { models } = await effectiveProviderModels(providerId, modelsStore)
+  return models.some((model) => model.id === modelId)
+}
+
 export function isKnownProvider(providerId: string): boolean {
   return isPresetProviderId(providerId)
+}
+
+export function isApiKeySupportedProvider(providerId: string): boolean {
+  return isApiKeyProviderId(providerId)
 }
 
 export type KeyProbeResult = { ok: true; warning?: string } | { ok: false; reason: string }
@@ -81,14 +158,28 @@ async function readProbeErrorDetail(response: Response, apiKey: string): Promise
 /**
  * 一次性 Key 探测：拿 catalog 里的 baseUrl 请求 `/models`。
  *
- * 判据与桌面端一致：401/403 判无效；供应商不提供清单（404/405/501）视为
- * 「无从验证」放行；网络异常也放行，只在日志里留痕。
+ * 判据：
+ * - 非法 Header 字符（换行 / 非 ASCII）或纯 OAuth 供应商直接拒绝；
+ * - 401/403 判 Key 无效，400 等客户端错误透出脱敏原因；
+ * - 供应商不提供清单（404/405/501）、上游限流/故障（429/5xx）或网络抖动按可用放行并记告警。
  */
 export async function probeProviderKey(
-  input: { providerId: string; apiKey: string },
+  input: { providerId: string; apiKey: string; modelsStore?: TrackedModelsStore },
   timeoutMs = 6_000
 ): Promise<KeyProbeResult> {
-  const model = builtinCatalogModels(input.providerId)[0] as { baseUrl?: string } | undefined
+  if (!isApiKeyProviderId(input.providerId)) {
+    return {
+      ok: false,
+      reason: `${input.providerId} 仅支持 OAuth 登录，云端暂不支持 API Key 配置`,
+    }
+  }
+  // 含非法 HTTP Header 字符（如换行 / 非 ASCII）在 fetch 会抛 TypeError，必须判无效而非网络抖动
+  if (/[^\t\x20-\x7e]/.test(input.apiKey)) {
+    return { ok: false, reason: 'API Key 包含非法字符，请检查是否误粘贴了空格或换行' }
+  }
+
+  const { models } = await effectiveProviderModels(input.providerId, input.modelsStore)
+  const model = models.find((item) => typeof item.baseUrl === 'string' && item.baseUrl)
   const baseUrl = model?.baseUrl?.replace(/\/+$/, '')
   if (!baseUrl) return { ok: true, warning: 'catalog 里没有 baseUrl，跳过探测' }
 
@@ -115,6 +206,15 @@ export async function probeProviderKey(
   }
   if ([404, 405, 501].includes(response.status)) {
     return { ok: true, warning: `供应商不提供模型清单（HTTP ${response.status}）` }
+  }
+  if (response.status === 429 || response.status >= 500) {
+    const detail = await readProbeErrorDetail(response, input.apiKey)
+    return {
+      ok: true,
+      warning: detail
+        ? `供应商暂时受限或服务抖动（HTTP ${response.status}：${detail}），按可用处理`
+        : `供应商暂时受限或服务抖动（HTTP ${response.status}），按可用处理`,
+    }
   }
   if (!response.ok) {
     const detail = await readProbeErrorDetail(response, input.apiKey)

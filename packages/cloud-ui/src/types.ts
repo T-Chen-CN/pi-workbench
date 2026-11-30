@@ -224,7 +224,12 @@ export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
 }
 
 /** 固定供应商白名单（桌面端与云端 Web 共用；模型能力来自 Pi catalog） */
-export const CLOUD_PROVIDER_PRESETS: ReadonlyArray<{ id: string; label: string }> = [
+export const CLOUD_PROVIDER_PRESETS: ReadonlyArray<{
+  id: string
+  label: string
+  /** 仅支持 OAuth 登录的供应商：云端尚未开放 OAuth 前在 API Key 配置表单中禁用 */
+  oauthOnly?: true
+}> = [
   { id: 'openai', label: 'OpenAI' },
   { id: 'anthropic', label: 'Anthropic' },
   { id: 'google', label: 'Google' },
@@ -232,5 +237,5 @@ export const CLOUD_PROVIDER_PRESETS: ReadonlyArray<{ id: string; label: string }
   { id: 'deepseek', label: 'DeepSeek' },
   { id: 'xiaomi', label: '小米 MiMo' },
   { id: 'xiaomi-token-plan-cn', label: '小米（Token 套餐）' },
-  { id: 'openai-codex', label: 'OpenAI Codex' },
+  { id: 'openai-codex', label: 'OpenAI Codex', oauthOnly: true },
 ]

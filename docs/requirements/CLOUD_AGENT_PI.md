@@ -368,7 +368,7 @@ G1–G3、G8–G12 是注入与守卫改造，**不改变现有行为**；G5 **�
 1. 事件消息用 `customType: 'task-event'` 落盘（这就是“origin”），**不得冒充用户授权**：方案确认、扩权、改变目标只能由用户发出。**这是结构性的**——落盘是 `CustomMessageEntry` 而非 user 消息，模型不会把事件当作用户发言（A-31）。
 2. 只在“有意义”的节点投递（接单 / 首个改动 / 测试完成 / 阻塞 / 完成 / 失败 / **取消（含设备离线）**），不是每个工具调用都发。
 3. `get_task(taskId)` 必须返回**实时快照**（读服务端当前状态，不缓存），否则回答“现在到哪了”会过时。
-4. 本期**不做**工具级停滞检测与主动轮询（见 §7.2 P2 与 BACKLOG）：终端某个工具卡死时云端不会自己发现，只能靠终端断线（L1）或用户手动停止。
+4. **停滞看门狗（2026-11-26 C-02 已落地）**：P0 阶段不做工具级停滞检测；C-02 已补齐终端 10 分钟工具无输出上报 `task_stalled`、运行期 60 s `task_heartbeat`（刷新在线态但不洗白静默计时）及云端 20 分钟无进度主动唤醒巡检。
 5. **一轮只跑一次**：轮次进行中到达的事件用 `deliverAs: 'followUp'` 排队并节流合并（同工单 ≥2 s、跨工单汇总成一条），本轮结束后自动接上一轮；**不允许并发调 `chat()`**（会被直接拒绝）。用户插话走 `steer`，不新开轮次（G11）。**不要自己写队列**：排队的语义在 `sendCustomMessage` / `steer` / `followUp` 里已经成立。
 
 ### 4.6 可见性与停止（桌面端 + Web 一致）
@@ -441,7 +441,7 @@ G1–G3、G8–G12 是注入与守卫改造，**不改变现有行为**；G5 **�
 
 | 位置 | 内容 |
 | --- | --- |
-| 云端 `/var/lib/pi-cloud/` | `cloud.db`（Node 24 `node:sqlite` WAL：账号 / 设备与分权 token / 配对码 / 云端加密配置 / 工单 / 独立 `task_diffs` 表 / 工作单元 / 授权 / 已读游标）、`memory/`（`memories.json`、`dreams.json`、`AGENTS.md`、`SOUL.md`）、`agent/`（云端 `AgentManager` 的 `agentDir`，含 `sessions/*.jsonl`）与 `workspace/` |
+| 云端 `/var/lib/pi-cloud/` | `cloud.db`（Node 24 `node:sqlite` WAL v3：账号 / 设备与分权 token / 配对码 / 云端加密配置 / 加密 MCP 表 / 工单 / 独立 `task_diffs` 表 / 工作单元 / 授权 / 已读游标 / `memories` 与 `dreams` 表）、`memory/`（`AGENTS.md`、`SOUL.md` 白名单留存文档）、`agent/`（云端 `AgentManager` 的 `agentDir`，含 `sessions/*.jsonl`）与 `workspace/` |
 | 终端与桌面端 `data/cloud/` | **同一个进程、同一个目录**，不是两套存储：`identity.json`（加密 token + `deviceId` + 服务器地址）、`workspaces.json`（仓库清单缓存）、`tasks.json`（工单本地状态 + `idempotencyKey` 台账）、`units.json`（`unitId → worktree path` + `cloud:<unitId>` 绑定 id）；`agent/` 为 device agent 的独立 `agentDir`（`models.json` + `settings.json` + `sessions/`） |
 | 终端会话目录 | 执行过程会话落在 `data/cloud/agent/sessions`（device agent 独立 `agentDir`），不进入用户会话目录 |
 

@@ -88,11 +88,19 @@ export async function createCloudServer(
   overrides: Partial<CloudConfig> = {},
   hooks: CloudServerHooks = {}
 ): Promise<CloudServer> {
-  const probeConfig = hooks.probeConfig ?? probeProviderKey
   const config = loadConfig(overrides)
   await fs.mkdir(config.dataDir, { recursive: true })
   await fs.mkdir(config.workspaceDir, { recursive: true })
   await fs.mkdir(config.agentDir, { recursive: true })
+
+  const modelsStore = createFileModelsStore({
+    path: path.join(config.dataDir, 'models-store.json'),
+    logger,
+  })
+  const probeConfig =
+    hooks.probeConfig ??
+    ((input: { providerId: string; apiKey: string }) =>
+      probeProviderKey({ ...input, modelsStore }))
 
   const store = await CloudStore.open(config.dataDir)
   const memoryStore = await CloudMemoryStore.open(config.dataDir, store)
@@ -319,6 +327,7 @@ export async function createCloudServer(
     pairLimiter,
     snapshot: buildSnapshot,
     probeConfig,
+    modelsStore,
     onDeviceRevoked: (deviceId) => hub.disconnectDevice(deviceId),
     onWorkspacesUpdated: (deviceId) => publishDevice(deviceId),
     onLogout: () => hub.disconnectWebClients(),
@@ -887,7 +896,7 @@ export async function createCloudServer(
       agentDir: config.agentDir,
       apiConfig: { providerId: resolved.providerId, modelId: resolved.model },
       credentials,
-      modelsStore: createFileModelsStore({ path: path.join(config.dataDir, 'models-store.json') }),
+      modelsStore,
       allowModelNetwork: true,
       logger,
       // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；六个内置云端工具 + 管理员配置的云端 MCP 工具直接放行

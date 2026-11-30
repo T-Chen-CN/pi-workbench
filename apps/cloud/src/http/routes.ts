@@ -13,13 +13,15 @@ import type {
   McpServerConfig,
   McpServerStatus,
   McpTestResult,
+  TrackedModelsStore,
 } from 'pi-bridge'
 import { mcpServerIdSchema } from 'pi-bridge/mcp'
 import type { Credential } from '@earendil-works/pi-ai'
 import {
-  catalogModelList,
-  isCatalogModel,
+  isApiKeySupportedProvider,
+  isEffectiveCatalogModel,
   isKnownProvider,
+  resolveCatalogModels,
 } from '../agent/provider-models.js'
 import type { CloudConfig } from '../config.js'
 import type { CloudStore, DeviceRecord } from '../store/store.js'
@@ -101,6 +103,8 @@ export interface RouteDeps {
   getMcpStatuses?: () => McpServerStatus[]
   /** 云端 MCP 配置变更通知（空闲立即热重载，忙时延后到下一轮边界） */
   onMcpChanged?: () => void
+  /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
+  modelsStore?: TrackedModelsStore
   /** 隔离测试单台 MCP 服务器（默认走 McpClientHost.testServer；测试可注入替身） */
   testMcpServer?: (config: McpServerConfig) => Promise<McpTestResult>
   /** 是否运行在生产模式（默认按 NODE_ENV === 'production' 判定） */
@@ -233,9 +237,11 @@ export function buildRouter(deps: RouteDeps): Router {
   })
 
   router.get('/v1/me', (ctx) => {
+    const hasAccount = deps.store.getAccount() !== null
     return {
       authenticated: verifyCurrentSession(ctx),
-      hasAccount: deps.store.getAccount() !== null,
+      hasAccount,
+      requiresSetupToken: !hasAccount && Boolean(activeSetupToken),
       version: deps.config.version,
     }
   })
@@ -479,16 +485,22 @@ export function buildRouter(deps: RouteDeps): Router {
     }
   })
 
-  /** 该 provider 的 catalog 模型清单（含能力字段，供配置页展示） */
-  router.get('/v1/cloud-config/catalog', (ctx) => {
+  /** 该 provider 的生效 catalog 模型清单（合并远端缓存与内置快照，含能力字段） */
+  router.get('/v1/cloud-config/catalog', async (ctx) => {
     requireUser(ctx)
     const providerId = String(ctx.url.searchParams.get('providerId') ?? '').trim()
     if (!isKnownProvider(providerId)) throw new HttpError(400, 'Unknown provider')
-    return { providerId, models: catalogModelList(providerId) }
+    const { models, source } = await resolveCatalogModels(providerId, deps.modelsStore)
+    return {
+      providerId,
+      models,
+      source,
+      apiKeySupported: isApiKeySupportedProvider(providerId),
+    }
   })
 
   /**
-   * F-10 ~ F-13：保存配置。只接受白名单 provider + catalog 内模型；
+   * F-10 ~ F-13：保存配置。只接受白名单支持 API Key 的 provider + 生效 catalog 内模型；
    * 保存前做一次轻量 Key 探测（D24）。Key 加密落盘，只回掩码。
    */
   router.put('/v1/cloud-config', async (ctx) => {
@@ -498,7 +510,10 @@ export function buildRouter(deps: RouteDeps): Router {
     const model = String(body.model ?? '').trim()
     const apiKey = String(body.apiKey ?? '').trim()
     if (!isKnownProvider(providerId)) throw new HttpError(400, 'Unknown provider')
-    if (!model || !isCatalogModel(providerId, model)) {
+    if (!isApiKeySupportedProvider(providerId)) {
+      throw new HttpError(400, `${providerId} requires OAuth login, which is not yet supported on cloud`)
+    }
+    if (!model || !(await isEffectiveCatalogModel(providerId, model, deps.modelsStore))) {
       throw new HttpError(400, `Model ${model || '(empty)'} is not in the Pi catalog for ${providerId}`)
     }
     if (!apiKey) throw new HttpError(400, 'apiKey is required')

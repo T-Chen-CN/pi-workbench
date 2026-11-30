@@ -723,5 +723,10 @@ describe('Bug 13: apps/cloud/deploy/update.sh 脚本修复校验', () => {
     expect(script).toContain('curl "${MANIFEST_CURL_ARGS[@]}"')
     expect(script).toContain('TARGET_REAL="$(readlink -f "$TARGET_DIR")"')
     expect(script).toContain('"$REAL_DIR" = "$TARGET_REAL"')
+    // 生产 /v1/health 不暴露 hasConfig，update.sh 必须只读查本机 cloud.db 强制校验 ready=true
+    expect(script).not.toContain('\r')
+    expect(script).toContain('has_local_cloud_config')
+    expect(script).toContain('new DatabaseSync(process.argv[1], { readOnly: true })')
+    expect(script).toContain('(requireReady || h.hasConfig === true) && h.ready !== true')
   })
 })

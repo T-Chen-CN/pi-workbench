@@ -8,6 +8,8 @@ export interface ProviderPreset {
   /** Pi catalog 里的 provider id，也是凭证文件的键 */
   id: string
   name: string
+  /** 仅支持 OAuth 登录、不接受 API Key 的供应商（如 OpenAI Codex） */
+  oauthOnly?: true
 }
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
@@ -18,13 +20,24 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   { id: 'deepseek', name: 'DeepSeek' },
   { id: 'xiaomi', name: '小米 MiMo' },
   { id: 'xiaomi-token-plan-cn', name: '小米（Token 套餐）' },
-  { id: 'openai-codex', name: 'OpenAI Codex' },
+  { id: 'openai-codex', name: 'OpenAI Codex', oauthOnly: true },
 ]
 
 export const PRESET_PROVIDER_IDS: readonly string[] = PROVIDER_PRESETS.map((preset) => preset.id)
 
 export function isPresetProviderId(providerId: unknown): providerId is string {
   return typeof providerId === 'string' && PRESET_PROVIDER_IDS.includes(providerId)
+}
+
+export function isOAuthOnlyProviderId(providerId: unknown): boolean {
+  return (
+    typeof providerId === 'string' &&
+    PROVIDER_PRESETS.some((preset) => preset.id === providerId && preset.oauthOnly === true)
+  )
+}
+
+export function isApiKeyProviderId(providerId: unknown): providerId is string {
+  return isPresetProviderId(providerId) && !isOAuthOnlyProviderId(providerId)
 }
 
 export function presetDisplayName(providerId: string): string {

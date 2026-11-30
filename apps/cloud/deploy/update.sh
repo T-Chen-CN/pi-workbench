@@ -57,16 +57,57 @@ atomic_swap_current() {
   ln -s "$target" "${CURRENT_LINK}.tmp" && mv -Tf "${CURRENT_LINK}.tmp" "$CURRENT_LINK"
 }
 
+has_local_cloud_config() {
+  local db_file="${DATA_DIR}/cloud.db"
+  [ -f "$db_file" ] || return 1
+  node -e '
+    const { DatabaseSync } = require("node:sqlite");
+    try {
+      const db = new DatabaseSync(process.argv[1], { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 3000;");
+        const row = db.prepare("SELECT value_json FROM kv_state WHERE key = ?").get("cloud_config");
+        if (!row || typeof row.value_json !== "string") process.exit(1);
+        const cfg = JSON.parse(row.value_json);
+        // 与 CloudStore.getCloudConfig 一致：排除空值与旧版遗留形态（provider/apiUrl）
+        if (
+          !cfg ||
+          typeof cfg !== "object" ||
+          typeof cfg.provider === "string" ||
+          typeof cfg.apiUrl === "string" ||
+          typeof cfg.providerId !== "string" ||
+          !cfg.providerId ||
+          typeof cfg.credentialCipher !== "string" ||
+          !cfg.credentialCipher
+        ) {
+          process.exit(1);
+        }
+        process.exit(0);
+      } finally {
+        db.close();
+      }
+    } catch {
+      // 数据库无法读取或损坏时按「必须就绪」处理（fail-closed），避免坏库绕过回滚校验
+      process.exit(0);
+    }
+  ' "$db_file" 2>/dev/null
+}
+
 wait_for_health() {
-  local attempt body
+  local attempt body require_ready=0
+  # 生产环境 /v1/health 为防暴露未初始化窗口刻意隐藏 hasConfig，需直接查本机 cloud.db 判定是否应强制 ready=true
+  if has_local_cloud_config; then
+    require_ready=1
+  fi
   for attempt in $(seq 1 20); do
     body="$(curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
     if [ -n "$body" ] && node -e '
       const h = JSON.parse(process.argv[1]);
+      const requireReady = process.argv[2] === "1";
       if (h.ok !== true) process.exit(1);
       // 已配置模型时必须等 Agent 会话就绪（ready === true），避免损坏的 SDK/SQLite 版本通过健康检查
-      if (h.hasConfig === true && h.ready !== true) process.exit(1);
-    ' "$body" 2>/dev/null; then
+      if ((requireReady || h.hasConfig === true) && h.ready !== true) process.exit(1);
+    ' "$body" "$require_ready" 2>/dev/null; then
       return 0
     fi
     sleep 1

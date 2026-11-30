@@ -73,6 +73,9 @@ describe('云端配置卡的输入保持与白名单约束', () => {
     const providerSelect = screen.getByLabelText('供应商') as HTMLSelectElement
     expect(providerSelect.options.length).toBe(PROVIDER_PRESETS.length)
     expect(PROVIDER_PRESETS.length).toBe(8)
+    const codexOption = [...providerSelect.options].find((opt) => opt.value === 'openai-codex')
+    expect(codexOption?.disabled).toBe(true)
+    expect(codexOption?.textContent).toContain('需 OAuth')
     expect(screen.queryByLabelText(/Base URL|端点/i)).toBeNull()
     expect(await screen.findByText(/上下文 1M/)).toBeTruthy()
   })

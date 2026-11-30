@@ -63,7 +63,7 @@ declare const __PI_CLOUD_WEB_VERSION__: string | undefined
 const FALLBACK_WEB_VERSION =
   typeof __PI_CLOUD_WEB_VERSION__ === 'string' && __PI_CLOUD_WEB_VERSION__
     ? __PI_CLOUD_WEB_VERSION__
-    : '0.11.2'
+    : '0.12.3'
 
 const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'chat', labelKey: 'cloudWebTabChat' },
@@ -132,6 +132,7 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
 
 const SetupView: React.FC<{
   language: Language
+  requiresSetupToken?: boolean
   onToggleLanguage: () => void
   onDone: () => void
   request: <T = unknown>(
@@ -139,18 +140,26 @@ const SetupView: React.FC<{
     path: string,
     body?: unknown
   ) => Promise<{ ok: boolean; status: number; payload: T | null }>
-}> = ({ language, onToggleLanguage, onDone, request }) => {
+}> = ({ language, requiresSetupToken = false, onToggleLanguage, onDone, request }) => {
   const t = useCallback(
     (key: TranslationKey, params?: TranslationParams) => translate(language, key, params),
     [language]
   )
+  const [setupToken, setSetupToken] = useState('')
+  const [tokenPrompted, setTokenPrompted] = useState(false)
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const showSetupToken = requiresSetupToken || tokenPrompted
 
   const submit = async () => {
     if (busy) return
+    const trimmedToken = setupToken.trim()
+    if (showSetupToken && !trimmedToken) {
+      setError(t('cloudWebSetupTokenRequired'))
+      return
+    }
     if (password.length < 8) {
       setError(t('cloudWebPasswordTooShort'))
       return
@@ -162,8 +171,16 @@ const SetupView: React.FC<{
     setBusy(true)
     setError('')
     try {
-      const result = await request<{ error?: string }>('POST', '/v1/setup', { password })
+      const result = await request<{ error?: string; code?: string }>('POST', '/v1/setup', {
+        password,
+        ...(trimmedToken ? { setupToken: trimmedToken } : {}),
+      })
       if (!result.ok) {
+        if (result.status === 403 || result.payload?.code === 'invalid-setup-token') {
+          setTokenPrompted(true)
+          setError(t('cloudWebSetupTokenInvalid'))
+          return
+        }
         setError(result.payload?.error || t('cloudWebSetupFailed'))
         return
       }
@@ -191,6 +208,22 @@ const SetupView: React.FC<{
             </Button>
           </div>
           <Caption className="text-ink-muted">{t('cloudWebSetupHint')}</Caption>
+          {showSetupToken && (
+            <Field
+              label={t('cloudWebSetupToken')}
+              htmlFor="setup-token"
+              hint={t('cloudWebSetupTokenHint')}
+            >
+              <Input
+                id="setup-token"
+                type="password"
+                autoComplete="one-time-code"
+                placeholder={t('cloudWebSetupTokenPlaceholder')}
+                value={setupToken}
+                onChange={(event) => setSetupToken(event.target.value)}
+              />
+            </Field>
+          )}
           <Field label={t('cloudWebPassword')} htmlFor="setup-password">
             <Input
               id="setup-password"
@@ -750,6 +783,7 @@ export const CloudWebApp: React.FC = () => {
     return (
       <SetupView
         language={language}
+        requiresSetupToken={Boolean(me?.requiresSetupToken)}
         onToggleLanguage={toggleLanguage}
         request={request}
         onDone={() => {

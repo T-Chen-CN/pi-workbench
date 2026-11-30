@@ -5,7 +5,44 @@
  * 服务器上不做代码检出，配置与密钥都随部署写入 /etc/pi-cloud/env。
  */
 
+import { readFileSync } from 'node:fs'
 import * as path from 'path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+function readPackageMeta(filePath: string): { name?: string; version?: string } | null {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as {
+      name?: unknown
+      version?: unknown
+    }
+    return {
+      name: typeof parsed?.name === 'string' ? parsed.name : undefined,
+      version: typeof parsed?.version === 'string' && parsed.version.trim() ? parsed.version.trim() : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 解析当前云端运行包版本号：
+ * 1. 自包含部署包（`dist/config.js` → `../package.json`，`name: pi-cloud-runtime`）直接带根版本号；
+ * 2. 单仓开发/单测（`apps/cloud/{src,dist}` → `../../../package.json`，`name: pi-workbench`）同步主版本号；
+ * 3. 兜底读 `apps/cloud/package.json`。
+ */
+export function resolveRuntimeVersion(): string {
+  const localPkg = readPackageMeta(path.resolve(HERE, '..', 'package.json'))
+  if (localPkg?.name === 'pi-cloud-runtime' && localPkg.version) {
+    return localPkg.version
+  }
+  const rootPkg = readPackageMeta(path.resolve(HERE, '..', '..', '..', 'package.json'))
+  if (rootPkg?.name === 'pi-workbench' && rootPkg.version) {
+    return rootPkg.version
+  }
+  return localPkg?.version || '0.1.0'
+}
 
 export interface CloudConfig {
   /** 对外域名，仅用于日志与 Web 客户端提示 */
@@ -78,7 +115,7 @@ export function loadConfig(overrides: Partial<CloudConfig> = {}): CloudConfig {
     encryptionKey: overrides.encryptionKey ?? decodeKey(required('PI_CLOUD_ENC_KEY')),
     cookieSecret: overrides.cookieSecret ?? required('PI_CLOUD_COOKIE_SECRET'),
     secureCookies: process.env.NODE_ENV === 'production',
-    version: process.env.PI_CLOUD_VERSION || '0.1.0',
+    version: process.env.PI_CLOUD_VERSION?.trim() || resolveRuntimeVersion(),
     webDir: process.env.PI_CLOUD_WEB_DIR || '',
     ...(envSetupToken ? { setupToken: envSetupToken } : {}),
     ...(envReclaimDelay !== undefined ? { worktreeReclaimDelayMs: envReclaimDelay } : {}),

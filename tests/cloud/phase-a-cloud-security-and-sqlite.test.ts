@@ -365,15 +365,24 @@ describe('生产初始化口令、Cookie CSRF、密码升级与 /v1/pair 限速�
       const generatedToken = tokenLog!.split('one-time setup token:')[1]!.trim()
       expect(generatedToken).toHaveLength(32)
 
-      // 生产环境 /v1/health 最小化，不暴露 hasAccount: false
+      // 生产环境 /v1/health 最小化，不暴露 hasAccount / hasConfig，且版本号自动同步根版本
+      const rootPkg = JSON.parse(
+        await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf-8')
+      ) as { version: string }
       const health = (await (await fetch(`${base}/v1/health`)).json()) as Record<string, unknown>
       expect(health.ok).toBe(true)
+      expect(health.version).toBe(rootPkg.version)
       expect('hasAccount' in health).toBe(false)
       expect('hasConfig' in health).toBe(false)
 
-      // Web UI 仍通过 /v1/me 检测初始化状态
+      // Web UI 仍通过 /v1/me 检测初始化状态与是否需填写启动口令
       const me = (await (await fetch(`${base}/v1/me`)).json()) as Record<string, unknown>
-      expect(me).toMatchObject({ authenticated: false, hasAccount: false })
+      expect(me).toMatchObject({
+        authenticated: false,
+        hasAccount: false,
+        requiresSetupToken: true,
+        version: rootPkg.version,
+      })
 
       // 无 setupToken 或错误 setupToken 均返回 403
       const noToken = await fetch(`${base}/v1/setup`, {
@@ -394,13 +403,15 @@ describe('生产初始化口令、Cookie CSRF、密码升级与 /v1/pair 限速�
       })
       expect(overLen.status).toBe(400)
 
-      // 正确一次性口令成功建号
+      // 正确一次性口令成功建号；建号后 /v1/me 不再提示 requiresSetupToken
       const okSetup = await fetch(`${base}/v1/setup`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ setupToken: generatedToken, password: 'prod-password-123' }),
       })
       expect(okSetup.status).toBe(200)
+      const meAfter = (await (await fetch(`${base}/v1/me`)).json()) as Record<string, unknown>
+      expect(meAfter).toMatchObject({ hasAccount: true, requiresSetupToken: false })
 
       // 登录并验证生产环境强制 Cookie CSRF（即便带 application/json，缺 Origin/Sec-Fetch-Site 也 403）
       const login = await fetch(`${base}/v1/login`, {

@@ -9,7 +9,17 @@
 // @vitest-environment node
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { catalogModelList, isCatalogModel, probeProviderKey } from '../../apps/cloud/src/agent/provider-models'
+import { promises as fs } from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { createFileModelsStore } from 'pi-bridge'
+import {
+  catalogModelList,
+  isCatalogModel,
+  isEffectiveCatalogModel,
+  probeProviderKey,
+  resolveCatalogModels,
+} from '../../apps/cloud/src/agent/provider-models'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -119,5 +129,65 @@ describe('Key 探测', () => {
     const result = await probeProviderKey({ providerId: 'deepseek', apiKey: 'sk-test' })
     expect(result.ok).toBe(true)
     if (result.ok) expect(result.warning).toContain('ECONNREFUSED')
+  })
+
+  it('上游限流（429）或服务抖动（503）→ 放行并带告警，不拒存有效 Key', async () => {
+    stubFetch(() => new Response(JSON.stringify({ error: { message: 'rate limited' } }), { status: 429 }))
+    const rateLimited = await probeProviderKey({ providerId: 'deepseek', apiKey: 'sk-test' })
+    expect(rateLimited.ok).toBe(true)
+    if (rateLimited.ok) expect(rateLimited.warning).toContain('429')
+
+    stubFetch(() => new Response('upstream unavailable', { status: 503 }))
+    const unavailable = await probeProviderKey({ providerId: 'deepseek', apiKey: 'sk-test' })
+    expect(unavailable.ok).toBe(true)
+    if (unavailable.ok) expect(unavailable.warning).toContain('503')
+  })
+
+  it('纯 OAuth 供应商（openai-codex）与含非法字符的 Key 直接拒绝，不误判为网络抖动', async () => {
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const codex = await probeProviderKey({ providerId: 'openai-codex', apiKey: 'sk-test' })
+    expect(codex.ok).toBe(false)
+    if (!codex.ok) expect(codex.reason).toMatch(/OAuth/i)
+
+    const badChars = await probeProviderKey({ providerId: 'deepseek', apiKey: 'sk-bad\nkey' })
+    expect(badChars.ok).toBe(false)
+    if (!badChars.ok) expect(badChars.reason).toContain('非法字符')
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('resolveCatalogModels 与 isEffectiveCatalogModel 叠加更新的远端 models-store.json 缓存', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-cloud-models-store-'))
+    try {
+      const store = createFileModelsStore({ path: path.join(dir, 'models-store.json') })
+      await store.write('deepseek', {
+        lastModified: Date.now() + 60_000,
+        checkedAt: Date.now(),
+        models: [
+          {
+            id: 'deepseek-v5-remote',
+            name: 'DeepSeek V5 Remote',
+            api: 'openai-completions',
+            provider: 'deepseek',
+            baseUrl: 'https://api.deepseek.com',
+            reasoning: true,
+            input: ['text', 'image'],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 256_000,
+            maxTokens: 32_000,
+          },
+        ] as never,
+      })
+
+      const resolved = await resolveCatalogModels('deepseek', store)
+      expect(resolved.source).toBe('remote')
+      expect(resolved.models.map((m) => m.id)).toEqual(['deepseek-v5-remote'])
+      expect(resolved.models[0]).toMatchObject({ contextWindow: 256_000, vision: true })
+      await expect(isEffectiveCatalogModel('deepseek', 'deepseek-v5-remote', store)).resolves.toBe(true)
+      await expect(isEffectiveCatalogModel('deepseek', 'deepseek-flash', store)).resolves.toBe(false)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 })

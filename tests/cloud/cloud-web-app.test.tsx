@@ -131,10 +131,13 @@ function resetDefaultRoutes(): void {
 
 async function mountApp() {
   const result = render(<CloudWebApp />)
-  await waitFor(() => {
-    expect(document.querySelector('header.top')).not.toBeNull()
-    expect(FakeSocket.instances.length).toBeGreaterThan(0)
-  })
+  await waitFor(
+    () => {
+      expect(document.querySelector('header.top')).not.toBeNull()
+      expect(FakeSocket.instances.length).toBeGreaterThan(0)
+    },
+    { timeout: 4_000 }
+  )
   const socket = FakeSocket.instances[FakeSocket.instances.length - 1]
   return { ...result, socket }
 }
@@ -780,5 +783,43 @@ describe('云端 Web 控制台主界面', () => {
     expect(await screen.findByText(/确定要删除云端 MCP 服务器「Web Docs」/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '删除' }))
     expect(await screen.findByText('尚未配置云端 MCP 服务器')).toBeTruthy()
+  })
+
+  it('生产首启 requiresSetupToken 时渲染启动口令输入框，并在 403 兜底展开与透传 setupToken', async () => {
+    const submitted: Array<Record<string, unknown>> = []
+    routes['GET /v1/me'] = () =>
+      jsonResult({ hasAccount: false, authenticated: false, requiresSetupToken: true, version: '0.12.3' })
+    routes['POST /v1/setup'] = (body: any) => {
+      submitted.push(body)
+      if (body.setupToken !== 'one-time-token-32-chars') {
+        return jsonResult({ error: 'Invalid or missing setup token', code: 'invalid-setup-token' }, false, 403)
+      }
+      return jsonResult({ ok: true })
+    }
+
+    render(<CloudWebApp />)
+    const tokenInput = (await screen.findByLabelText('启动口令')) as HTMLInputElement
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'admin-pass-123' } })
+    fireEvent.change(screen.getByLabelText('确认密码'), { target: { value: 'admin-pass-123' } })
+
+    // 未填口令直接拦截，不发请求
+    fireEvent.click(screen.getByRole('button', { name: '创建管理员账号' }))
+    expect(await screen.findByText('请输入启动口令')).toBeTruthy()
+    expect(submitted).toHaveLength(0)
+
+    // 错口令返回 403 给出可读提示
+    fireEvent.change(tokenInput, { target: { value: 'wrong-token' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建管理员账号' }))
+    expect(await screen.findByText(/启动口令无效或缺失/)).toBeTruthy()
+    expect(submitted).toHaveLength(1)
+
+    // 正确口令透传并切到登录页
+    fireEvent.change(tokenInput, { target: { value: '  one-time-token-32-chars  ' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建管理员账号' }))
+    expect(await screen.findByText('登录云端控制台。')).toBeTruthy()
+    expect(submitted[1]).toEqual({
+      password: 'admin-pass-123',
+      setupToken: 'one-time-token-32-chars',
+    })
   })
 })

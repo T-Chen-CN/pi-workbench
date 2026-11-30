@@ -56,13 +56,9 @@
 
 1. 比 `runningConfigStamp` 与磁盘配置的 `updatedAt`；相同就直接返回（最常见路径零成本）。
 2. 本轮在跑（`session.isBusy()`）就**不动**，等下一轮开始前再生效 —— 绝不打断进行中的轮次。
-3. 换配是“**先探测、再拆、后建 + 失败回滚**”：`dispose()` 之前先 `probeConfig()` 打一次供应商
-   `/models`（纯 HTTP，不碰运行时）。
-   - 探测失败（连不上 / 401 / 模型不在清单）→ **不拆**，`failedConfigStamp` 记下这份，推一条
-     “新配置不可用…已保留原配置运行”的 notice，旧实例毫发无伤。
-   - 为什么必须探测：`initialize()` 只校验“模型 id 在本地 models.json 里”，而那份文件正是按
-     apiConfig 生成的 —— 任何 Key 都能初始化成功，不探测就会出现“错 Key 报已生效、下一句话才炸”。
-   - 探测通过后仍可能建不起来（结构性失败）→ 用内存里的 `lastGoodConfig` 重建并推回退 notice。
+3. 换配是“**保存前先探测、轮次边界再拆建 + 失败回滚**”：
+   - 写入阶段：`PUT /v1/cloud-config` 落盘前先调 `probeProviderKey()` 打一次供应商 `/models`（纯 HTTP，不碰运行时），拦截非法字符、401/403 与 400 客户端错误，同时对 404/405/501、429/5xx 或网络抖动按可用放行并记告警；
+   - 轮次边界重建阶段：落盘通过后，在下一轮入口 `applyConfig()` 执行 `dispose()` + `startAgent()`；若新配置仍建不起来（结构性失败）→ 用内存里的 `lastGoodConfig`（经 `rollbackConfigOverride` 覆盖内存凭证）重建并推回退 notice，同时 `failedConfigStamp` 记下坏配置避免反复拆建。
    - **首次建运行时（`ensureAgent` 冷启）不探测**：拉历史要经过这里，不能依赖供应商可达。
    为什么不“先起临时实例验证再切”：`initialize()` 会写进程级 Provider Key，校验失败释放会把环境
    还原成**进程原值**而不是旧 Key，反而毒掉旧实例（§3.1 的引用计数）。
@@ -92,7 +88,7 @@
 
 | 工单进终态时 | 动作 |
 | --- | --- |
-| `result.worktreeClean === true` 且该 `unitId` **无非终态工单** | 自动下发 `close_unit`（无需用户点击） |
+| `result.worktreeClean === true` 且该 `unitId` **无非终态工单** | 空闲延迟 10 分钟（默认 `PI_CLOUD_WORKTREE_RECLAIM_DELAY_MS`）后自动下发 `close_unit`（为 2s 节流唤醒后的 `sameUnit` 跟单留足窗口；期间有新工单进入同一单元则自动取消回收定时器） |
 | 干净但同单元还有排队/待派工单 | **不动**（此时删树会让下一张从 base 重开、丢掉上一张的 commit） |
 | 脏树 / 没上报 `worktreeClean` | 保留，等用户手动“结束工作单元” |
 
@@ -173,7 +169,7 @@
 - 授权入口两端都有：Web 的「确认方案并授权」弹层 + 桌面端云端页同一个共享弹层
   （`@pi-workbench/cloud-ui` `AuthorizeDialog` → 帧 `confirm_plan`）。这个动作本身不派活，只落「设备 × 仓库 + 额度」凭据。
 - 配对码 6 位一次性（最多 5 个并发活跃码）；来源 IP 归一化（仅可信本机反代取 `X-Forwarded-For` 末跳、绝不读 `X-Real-IP`；IPv6 折叠至 `/64` 前缀，`::ffff:a.b.c.d` 还原为 IPv4）；`/v1/pair` 按来源 5 次 / 5 分钟 + 全局滥用上限 200 次 / 5 分钟，并与管理员登录解耦。
-- 首次初始化与口令安全：生产环境（`NODE_ENV === 'production'`）尚无管理员账号且未配置 `PI_CLOUD_SETUP_TOKEN` 时，启动时自动在内存生成一次性 32 字符随机口令并打印一次日志（`[cloud] one-time setup token: ...`），建号后立即销毁；同时生产环境 `/v1/health` 仅返回最小 `{ ok, version, ready }` 不暴露 `hasAccount`。`/v1/setup` 与 `/v1/login` 共享 `MAX_PASSWORD_BYTES = 128` 字节上限与并发 scrypt 槽位保护，登录成功时自动将旧版 `N=16384` 密码哈希升级为 PHC `$scrypt$N=131072,r=8,p=1$...`。
+- 首次初始化与口令安全：生产环境（`NODE_ENV === 'production'`）尚无管理员账号且未配置 `PI_CLOUD_SETUP_TOKEN` 时，启动时自动在内存生成一次性 32 字符随机口令并打印一次日志（`[cloud] one-time setup token: ...`），建号后立即销毁；`GET /v1/me` 返回 `requiresSetupToken` 引导 Web 首次初始化页展示口令输入框（且遇 403 `invalid-setup-token` 自动展开兜底）；生产环境 `/v1/health` 仅返回最小 `{ ok, version, ready }` 不暴露 `hasAccount` / `hasConfig`。`/v1/setup` 与 `/v1/login` 共享 `MAX_PASSWORD_BYTES = 128` 字节上限与并发 scrypt 槽位保护，登录成功时自动将旧版 `N=16384` 密码哈希升级为 PHC `$scrypt$N=131072,r=8,p=1$...`。
 - 账号类操作（建账号、登录、生成配对码、移除设备）只认 cookie 会话；所有非 GET/HEAD Cookie 路由（含空请求体 `POST`/`DELETE`）强制校验 `Sec-Fetch-Site`（仅 `same-origin`/`none`）与匹配 `Origin`（或 `Sec-Fetch-Site: same-origin`），WS 升级强制校验精确非空 `Origin`。
 - 提示注入隔离：用户手写文档（`SOUL.md` / `AGENTS.md`）与自动抽取/梦境记忆及终端事件完全分离；不可信自动记忆与终端上报事件均转义 XML 标签并用每轮随机 nonce 边界与不可信数据声明包裹，不原始拼入系统规则。
 - Web 客户端零 XSS：源码禁用 `innerHTML` / `dangerouslySetInnerHTML` / `eval`，Markdown 经 `StreamdownView`（`rehype-sanitize`）净化，静态文件走白名单与严格单段 `/assets/` 校验（`src/http/static.ts`）+ 无 `eval`/WASM CSP。
@@ -210,8 +206,8 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
 
 云端与桌面端对齐同一套 8 家供应商预设与 Pi 内置目录（不再支持自定义 Base URL 或旧 `POST /v1/cloud-config/models` 端点）：
 
-- `GET /v1/cloud-config/catalog` 返回白名单 8 家供应商与模型能力摘要（来自 `pi-bridge` 再导出的 catalog）。
-- `PUT /v1/cloud-config` 校验 `providerId` 与 `model` 在目录白名单内，并对新填入的 API Key 执行一次轻量 `/models` 探测（401/403 拒绝，网络异常按策略处理）；凭证经 `AES-256-GCM` 加密落盘，响应仅返回脱敏掩码。
+- `GET /v1/cloud-config/catalog` 合并 `models-store.json` 远端刷新缓存与 Pi 内置快照（按 `isRemoteCatalogEffective` 过滤上游下架模型），返回白名单 8 家供应商的模型能力摘要、`source`（`remote` / `bundled`）与 `apiKeySupported`；纯 OAuth 供应商（`openai-codex`）在云端开放 OAuth（P-02）前于配置下拉中禁用标注并在接口层显式拒绝 API Key 写入。
+- `PUT /v1/cloud-config` 校验 `providerId` 支持 API Key 且 `model` 在生效目录白名单内，并对新填入的 API Key 执行一次轻量 `/models` 探测（非法字符、401/403 与 400 客户端错误拒绝；404/405/501、429/5xx 与网络抖动放行并记告警）；凭证经 `AES-256-GCM` 加密落盘，响应仅返回脱敏掩码。
 - 两边界面（Web 控制台与桌面端云端页）共用 `@pi-workbench/cloud-ui` 配置表单与同一套服务端配置。
 
 ### 3.7 云端 MCP 服务器（Phase F：`GET/PUT/DELETE /v1/mcp*` 与 `POST /v1/mcp/test`）
@@ -265,7 +261,7 @@ PI_CLOUD_PORT=8787 npm run cloud:start
    - 常用参数：`--dry-run`（仅检查）、`--force`（强制重装同 SHA 版本）。若改过 `apps/cloud/deploy/update.sh` 本身，上线后顺手执行 `sudo install -m 755 /opt/pi-cloud/current/deploy/update.sh /opt/pi-cloud/update.sh` 同步脚本。
    - **本机部署配置与 SSH 私钥注意**：公钥已配在服务器 `ubuntu` 账号；本机可在已被 `.gitignore` / ESLint / 打包清单忽略的 `.tmp/cloud-deploy.local.json` 保存连接元信息（`{ "host", "user", "keyPath", "domain?" }`，**仅存私钥路径、严禁放私钥明文，严禁提交到仓库**）。执行前优先读取该本机文件；若不存在再向用户索取。在 Windows 下若私钥文件继承了目录宽权限被 OpenSSH 拒载，不要修改原盘文件权限，可在 `%TEMP%` 建临时副本用 `icacls <tmp> /inheritance:r /grant:r "$env:USERNAME:(F)"` 收紧为仅当前用户权限后执行，并在 `finally` 中立即删除。
 3. **上线后验收**：
-   - 检查 `https://<cloud-host>/v1/health` 返回 `{"ok":true,"ready":true,"hasAccount":true}`；
+   - 检查 `https://<cloud-host>/v1/health` 返回 `{"ok":true,"version":"<当前主版本>","ready":true}`（生产模式出于安全刻意隐藏 `hasAccount` / `hasConfig`；`update.sh` 升级时直接只读查本机 `cloud.db` 判定已配置模型则强制等待 `ready: true`，失败自动回滚）；
    - 检查 `https://<cloud-host>/` 返回 `200` 及新 `/assets/index-*.js`。
 
 ### 5.0.1 手工本地打包上传（GitHub 不可用时的兜底）

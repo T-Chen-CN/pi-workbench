@@ -111,8 +111,10 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
           onChange={(event) => onProviderChange(event.target.value)}
         >
           {CLOUD_PROVIDER_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.label}
+            <option key={preset.id} value={preset.id} disabled={preset.oauthOnly === true}>
+              {preset.oauthOnly
+                ? `${preset.label}${translate(language, 'cloudProviderOAuthOnlySuffix')}`
+                : preset.label}
             </option>
           ))}
         </Select>
