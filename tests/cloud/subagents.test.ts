@@ -79,12 +79,28 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
       buildExtensionFactories: () => [],
       runPrompt: async (options) => {
         capturedOptions = options
-        options.onProgress?.({ currentTool: 'web_search', toolCallsCount: 1 })
-        options.onProgress?.({ currentTool: 'fetch_content', toolCallsCount: 2 })
+        const step1 = {
+          toolName: 'web_search',
+          argsPreview: 'SQLite FTS5',
+          status: 'done' as const,
+          durationMs: 420,
+          startedAt: Date.now() - 500,
+        }
+        const step2 = {
+          toolName: 'fetch_content',
+          argsPreview: 'https://www.sqlite.org/fts5.html',
+          status: 'done' as const,
+          durationMs: 850,
+          startedAt: Date.now() - 200,
+        }
+        options.onProgress?.({ currentTool: 'web_search', turnsCount: 1, toolCallsCount: 1, steps: [step1] })
+        options.onProgress?.({ currentTool: 'fetch_content', turnsCount: 1, toolCallsCount: 2, steps: [step1, step2] })
         return {
           success: true,
           response: longReport,
+          turnsCount: 2,
           toolCallsCount: 2,
+          steps: [step1, step2],
         }
       },
       onCompleted: (run) => {
@@ -120,9 +136,16 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
 
       const finished = completedRuns[0]
       expect(finished.status).toBe('completed')
+      expect(finished.turnsCount).toBe(2)
       expect(finished.toolCallsCount).toBe(2)
+      expect(finished.steps?.length).toBe(2)
       expect(finished.knowledgeDocId).toBeTruthy()
       expect(idleCount).toBe(1)
+
+      // Verify turnsCount and steps persisted to SQLite Schema v7
+      const persisted = store.getSubagentRun(finished.id)
+      expect(persisted?.turnsCount).toBe(2)
+      expect(persisted?.steps?.map((s) => s.toolName)).toEqual(['web_search', 'fetch_content'])
 
       // Verify auto-archived report is immediately searchable in FTS5 knowledge base
       const hits = knowledge.search('SQLite FTS5 trigram')
@@ -455,6 +478,64 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
       expect(completed[1].knowledgeDocId).toBeTruthy()
     } finally {
       scheduler.stop()
+      runner.dispose()
+      store.close()
+    }
+  })
+
+  it('preserves partial findings and step trace when a subtask stalls or times out (graceful degradation)', async () => {
+    const dir = await makeTempDir('pi-cloud-subagent-partial-')
+    const store = await CloudStore.open(dir)
+    const knowledge = new CloudKnowledgeService(store)
+    const fakeHub = { publish: () => 1 } as unknown as Hub
+    const completed: CloudSubagentRunSnapshot[] = []
+
+    const runner = new CloudSubagentRunner({
+      store,
+      hub: fakeHub,
+      knowledge,
+      logger: silentLogger,
+      ensureReady: async () => true,
+      buildExtensionFactories: () => [],
+      runPrompt: async () => ({
+        success: false,
+        aborted: true,
+        error: 'Subtask stalled with no progress for 120s.',
+        turnsCount: 3,
+        toolCallsCount: 4,
+        steps: [
+          { toolName: 'web_search', status: 'done', durationMs: 900, startedAt: 1000 },
+          { toolName: 'fetch_content', status: 'error', durationMs: 120_000, startedAt: 2000 },
+        ],
+        partialReport: '## Partial Findings\nSQLite FTS5 trigram supports case_sensitive 0/1.',
+      }),
+      onCompleted: (run) => {
+        completed.push(run)
+      },
+    })
+
+    try {
+      const res = await runner.spawn({
+        title: 'Partial Research',
+        prompt: 'Research FTS5',
+        saveToKnowledge: true,
+      })
+      expect(res.ok).toBe(true)
+      await waitFor(() => completed.length === 1)
+
+      const run = completed[0]
+      expect(run.status).toBe('failed')
+      expect(run.error).toContain('stalled')
+      expect(run.turnsCount).toBe(3)
+      expect(run.steps).toHaveLength(2)
+      expect(run.summary).toContain('case_sensitive 0/1')
+      expect(run.report).toContain('Partial Findings')
+      expect(run.knowledgeDocId).toBeTruthy()
+
+      const hits = knowledge.search('case_sensitive')
+      expect(hits.length).toBeGreaterThan(0)
+      expect(hits[0].docId).toBe(run.knowledgeDocId)
+    } finally {
       runner.dispose()
       store.close()
     }

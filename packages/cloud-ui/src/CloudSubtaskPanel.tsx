@@ -236,6 +236,9 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-3 type-caption text-ink-muted">
                         <DataText>{run.id}</DataText>
+                        {typeof run.turnsCount === 'number' && run.turnsCount > 0 && (
+                          <span>{t('cloudSubtasksTurns', { count: run.turnsCount })}</span>
+                        )}
                         <span>{t('cloudSubtasksToolCalls', { count: run.toolCallsCount })}</span>
                         <span>{formatCloudTime(run.createdAt, true)}</span>
                       </div>
@@ -255,7 +258,7 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                           {t('cloudSubtasksStop')}
                         </Button>
                       )}
-                      {(run.report || run.summary) && (
+                      {(run.report || run.summary || (run.steps && run.steps.length > 0)) && (
                         <Button
                           size="sm"
                           variant="ghost"
@@ -267,9 +270,54 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                       )}
                     </div>
                   </div>
-                  {isExpanded && fullReport && (
-                    <div className="mt-2.5 max-h-96 overflow-y-auto rounded-sm border border-rule-hairline bg-sunken px-3 py-2.5">
-                      <StreamdownView content={fullReport} />
+                  {isExpanded && ((run.steps && run.steps.length > 0) || fullReport) && (
+                    <div className="mt-2.5 flex flex-col gap-2">
+                      {run.steps && run.steps.length > 0 && (
+                        <div className="rounded-sm border border-rule-hairline bg-sunken px-3 py-2">
+                          <Caption className="mb-1.5 block text-ink-muted">
+                            {t('cloudSubtasksTraceHeading', { count: run.steps.length })}
+                          </Caption>
+                          <ol className="m-0 flex list-none flex-col gap-1 p-0">
+                            {run.steps.map((step, idx) => {
+                              const stepTone: StatusTone =
+                                step.status === 'done'
+                                  ? 'success'
+                                  : step.status === 'running'
+                                    ? 'accent'
+                                    : step.status === 'blocked'
+                                      ? 'warning'
+                                      : 'danger'
+                              return (
+                                <li
+                                  key={`${run.id}-step-${idx}-${step.startedAt}`}
+                                  className="flex items-baseline justify-between gap-2 type-caption"
+                                >
+                                  <div className="flex min-w-0 flex-1 items-baseline gap-2">
+                                    <StatusText tone={stepTone} dot>
+                                      <DataText>{step.toolName}</DataText>
+                                    </StatusText>
+                                    {step.argsPreview && (
+                                      <span className="truncate text-ink-muted">
+                                        {step.argsPreview}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {typeof step.durationMs === 'number' && (
+                                    <DataText className="flex-shrink-0 text-ink-muted">
+                                      {(step.durationMs / 1000).toFixed(1)}s
+                                    </DataText>
+                                  )}
+                                </li>
+                              )
+                            })}
+                          </ol>
+                        </div>
+                      )}
+                      {fullReport && (
+                        <div className="max-h-96 overflow-y-auto rounded-sm border border-rule-hairline bg-sunken px-3 py-2.5">
+                          <StreamdownView content={fullReport} />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

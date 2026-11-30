@@ -424,11 +424,17 @@ describe('Real Pi SDK integration for P0-1 & P0-2', () => {
     expect(customWriteCalls).toBe(0)
     expect(mcp.getWriteCalls()).toBe(0)
 
-    // Verify progress callbacks fired for the 2 allowed tool calls
-    expect(progressEvents).toEqual([
-      { currentTool: 'search_notes', toolCallsCount: 1 },
-      { currentTool: 'mcp__local-mcp__read_metric', toolCallsCount: 2 },
+    // Verify progress callbacks fired for the 2 allowed tool calls (start + end) and steps trace captured all calls
+    const startedTools = progressEvents.filter((p) => p.currentTool).map((p) => p.currentTool)
+    expect(startedTools).toEqual(['search_notes', 'mcp__local-mcp__read_metric'])
+    expect(result.turnsCount).toBeGreaterThanOrEqual(3)
+    expect(result.steps?.filter((s) => s.status === 'done').map((s) => s.toolName)).toEqual([
+      'search_notes',
+      'mcp__local-mcp__read_metric',
     ])
+    expect(result.steps?.filter((s) => s.status === 'blocked').map((s) => s.toolName)).toEqual(
+      expect.arrayContaining(['mcp__local-mcp__drop_record', 'bash'])
+    )
 
     // Verify turn 3 received the real tool results from turn 1 AND error results for turn 2's blocked writes
     const turn3Messages = capturedContexts[2].messages as Array<{
@@ -680,5 +686,158 @@ describe('Real Pi SDK integration for P0-1 & P0-2', () => {
     // Destructive write MCP prompted twice: first denied (not executed), second allowed (executed once)
     expect(approvalCount).toBe(2)
     expect(mcp.getWriteCalls()).toBe(1)
+  }, 30_000)
+
+  it('budgets by maxTurns (allowing parallel tool batching in 1 turn) and preserves active tools for Prompt Cache on wrap-up', async () => {
+    const root = await makeTempDir('pi-real-ephemeral-turns-')
+    const workspaceDir = path.join(root, 'workspace')
+    const agentDir = path.join(root, 'agent')
+    await fs.mkdir(workspaceDir, { recursive: true })
+
+    const manager = await createRealAgentManager({ workspaceDir, agentDir })
+    let execCount = 0
+    const ext: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: 'batch_read',
+        label: 'Batch Read',
+        description: 'Parallel read-only tool',
+        parameters: {
+          type: 'object',
+          properties: { q: { type: 'string' } },
+          required: ['q'],
+        } as never,
+        async execute(_id, params: any) {
+          execCount += 1
+          return { content: [{ type: 'text', text: `evidence(${String(params.q)})` }], details: {} }
+        },
+      })
+    }
+
+    const exposedToolsPerTurn: string[][] = []
+    let turn = 0
+    vi.spyOn(ModelRuntime.prototype, 'streamSimple').mockImplementation(
+      (model: any, context: any) => {
+        turn += 1
+        const systemMessages = Array.isArray(context?.messages)
+          ? context.messages.filter((m: any) => m?.role === 'system')
+          : []
+        const tools = systemMessages.flatMap((m: any) =>
+          Array.isArray(m.toolsAdded) ? m.toolsAdded.map((t: { name: string }) => t.name) : []
+        )
+        exposedToolsPerTurn.push(tools)
+
+        if (turn === 1) {
+          // 3 parallel tool calls in turn 1 -> all 3 MUST execute under maxTurns=2
+          return emitImmediateStream(
+            model,
+            [
+              { type: 'toolCall', id: 'p-1', name: 'batch_read', arguments: { q: 'a' } },
+              { type: 'toolCall', id: 'p-2', name: 'batch_read', arguments: { q: 'b' } },
+              { type: 'toolCall', id: 'p-3', name: 'batch_read', arguments: { q: 'c' } },
+            ],
+            'toolUse'
+          )
+        }
+        if (turn === 2) {
+          // Turn 2 hits maxTurns=2 -> tool_call blocks and asks model to wrap up without stripping tools
+          return emitImmediateStream(
+            model,
+            [{ type: 'toolCall', id: 'p-4', name: 'batch_read', arguments: { q: 'd' } }],
+            'toolUse'
+          )
+        }
+        return emitImmediateStream(model, [{ type: 'text', text: 'Synthesized a, b, c.' }], 'stop')
+      }
+    )
+
+    const res = await manager.runEphemeralPrompt({
+      prompt: 'Parallel batch research',
+      allowedToolNames: ['batch_read'],
+      extensionFactories: [ext],
+      webAccessExtensionPaths: [],
+      maxTurns: 2,
+      maxToolCalls: 40,
+    })
+
+    expect(res.success).toBe(true)
+    expect(res.response).toBe('Synthesized a, b, c.')
+    expect(execCount).toBe(3)
+    expect(res.toolCallsCount).toBe(3)
+    expect(res.turnsCount).toBe(3)
+    expect(res.steps?.filter((s) => s.status === 'done')).toHaveLength(3)
+    expect(res.steps?.filter((s) => s.status === 'blocked')).toHaveLength(1)
+    // Prompt Cache invariant: active tool definitions never mutated mid-session!
+    expect(exposedToolsPerTurn[2]).toEqual(exposedToolsPerTurn[0])
+  }, 30_000)
+
+  it('aborts cleanly via StallWatchdog and preserves partialReport with collected tool evidence', async () => {
+    const root = await makeTempDir('pi-real-ephemeral-stall-')
+    const workspaceDir = path.join(root, 'workspace')
+    const agentDir = path.join(root, 'agent')
+    await fs.mkdir(workspaceDir, { recursive: true })
+
+    const manager = await createRealAgentManager({ workspaceDir, agentDir })
+    const ext: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: 'lookup_fact',
+        label: 'Lookup Fact',
+        description: 'Returns a factual note',
+        parameters: { type: 'object', properties: { topic: { type: 'string' } }, required: ['topic'] } as never,
+        async execute(_id, params: any) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Verified finding for ${String(params.topic)}: trigram requires 3+ chars for FTS5 index.`,
+              },
+            ],
+            details: {},
+          }
+        },
+      })
+    }
+
+    let turn = 0
+    vi.spyOn(ModelRuntime.prototype, 'streamSimple').mockImplementation(
+      (model: any, _context: any, opts: any) => {
+        turn += 1
+        if (turn === 1) {
+          return emitImmediateStream(
+            model,
+            [{ type: 'toolCall', id: 'st-1', name: 'lookup_fact', arguments: { topic: 'fts5' } }],
+            'toolUse'
+          )
+        }
+        // Turn 2 stalls silently until StallWatchdog aborts
+        const stream = createAssistantMessageEventStream()
+        const signal: AbortSignal | undefined = opts?.signal
+        const onAbort = () => {
+          const msg = buildAssistantMessage(model, [], 'aborted', 'Stalled')
+          stream.push({ type: 'error', reason: 'aborted', error: msg })
+        }
+        if (signal?.aborted) {
+          queueMicrotask(onAbort)
+        } else {
+          signal?.addEventListener('abort', onAbort, { once: true })
+        }
+        return stream
+      }
+    )
+
+    const res = await manager.runEphemeralPrompt({
+      prompt: 'Check FTS5 facts',
+      allowedToolNames: ['lookup_fact'],
+      extensionFactories: [ext],
+      webAccessExtensionPaths: [],
+      stallTimeoutMs: 120,
+      timeoutMs: 10_000,
+    })
+
+    expect(res.success).toBe(false)
+    expect(res.aborted).toBe(true)
+    expect(res.error).toContain('stalled')
+    expect(res.toolCallsCount).toBe(1)
+    expect(res.steps?.map((s) => `${s.toolName}:${s.status}`)).toEqual(['lookup_fact:done'])
+    expect(res.partialReport).toContain('trigram requires 3+ chars')
   }, 30_000)
 })

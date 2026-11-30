@@ -101,7 +101,24 @@ describe('CloudSubtaskStrip & CloudSubtaskManager (P0-2)', () => {
     id: 'sub-done-2',
     title: 'MCP Ecosystem Report',
     status: 'completed',
+    turnsCount: 3,
     toolCallsCount: 5,
+    steps: [
+      {
+        toolName: 'web_search',
+        argsPreview: 'MCP protocol spec',
+        status: 'done',
+        durationMs: 1200,
+        startedAt: Date.now() - 50_000,
+      },
+      {
+        toolName: 'fetch_content',
+        argsPreview: 'https://modelcontextprotocol.io',
+        status: 'done',
+        durationMs: 1800,
+        startedAt: Date.now() - 40_000,
+      },
+    ],
     summary: 'Short summary snippet.',
     knowledgeDocId: 'kb-doc-99',
     createdAt: Date.now() - 60_000,
@@ -173,6 +190,7 @@ describe('CloudSubtaskStrip & CloudSubtaskManager (P0-2)', () => {
 
     expect(screen.getByText('SQLite FTS5 Benchmark')).toBeTruthy()
     expect(screen.getByText('MCP Ecosystem Report')).toBeTruthy()
+    expect(screen.getByText('3 轮')).toBeTruthy()
     expect(screen.getByText('已归档知识库')).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: '停止' }))
@@ -181,6 +199,8 @@ describe('CloudSubtaskStrip & CloudSubtaskManager (P0-2)', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看报告' }))
     await waitFor(() => expect(onLoadFullReport).toHaveBeenCalledWith('sub-done-2'))
     await waitFor(() => {
+      expect(screen.getByText('执行轨迹（2 步）')).toBeTruthy()
+      expect(screen.getByText('MCP protocol spec')).toBeTruthy()
       expect(screen.getByText(/FULL_ARCHIVED_REPORT_CONTENT_XYZ/)).toBeTruthy()
     })
 

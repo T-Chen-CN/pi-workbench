@@ -499,23 +499,43 @@ export class CloudSession {
 
     const nonce = randomBytes(8).toString('hex')
     const tag = `subagent-report-data-${nonce}`
+    const stepTraceSummary =
+      run.steps && run.steps.length > 0
+        ? run.steps
+            .slice(-10)
+            .map(
+              (s) =>
+                `${s.toolName}(${s.status}${typeof s.durationMs === 'number' ? ` ${(s.durationMs / 1000).toFixed(1)}s` : ''})`
+            )
+            .join(' -> ')
+        : ''
+    const hasPartialFindings = run.status !== 'completed' && Boolean(run.summary || run.report)
     const headerLines = [
       `【后台研究子任务完成 / Background Subtask Event】`,
       `- Run ID: ${run.id}`,
       `- Title: ${run.title}`,
       `- Status: ${run.status}`,
-      `- Tool calls: ${run.toolCallsCount}`,
+      `- Turns: ${run.turnsCount ?? 0} · Tool calls: ${run.toolCallsCount}`,
+      ...(stepTraceSummary ? [`- Recent steps: ${stepTraceSummary}`] : []),
       ...(run.scheduleId ? [`- Triggered by schedule: ${run.scheduleId}`] : []),
       ...(run.knowledgeDocId
         ? [
-            `- Full report archived in personal knowledge base: docId=${run.knowledgeDocId} (use read_knowledge_doc if the user asks for deeper details)`,
+            `- Report archived in personal knowledge base: docId=${run.knowledgeDocId} (use read_knowledge_doc if the user asks for deeper details)`,
           ]
         : []),
     ]
     const bodyText =
       run.status === 'completed'
         ? run.summary || run.report || '(No summary)'
-        : `Error: ${run.error || 'Background subtask failed.'}`
+        : hasPartialFindings
+          ? `Error: ${run.error || 'Background subtask did not finish cleanly.'}\n\n${run.summary || run.report}`
+          : `Error: ${run.error || 'Background subtask failed.'}`
+    const instruction =
+      run.status === 'completed'
+        ? 'Please present a clear, concise update to the user based on this background subtask result.'
+        : hasPartialFindings
+          ? 'This subtask stopped before full completion, but partial findings were preserved above. Synthesize the preserved findings concisely for the user, mention what failed, and only launch a targeted follow-up subtask if critical gaps remain (do NOT fetch large raw webpages directly in the main chat).'
+          : 'Inform the user concisely why the background subtask failed (citing the step trace if helpful) and ask or offer to retry with a narrower/parallel subtask split rather than fetching raw pages directly in the main chat.'
     const content = [
       ...headerLines,
       '',
@@ -524,7 +544,7 @@ export class CloudSession {
       escapeUntrustedXmlTags(bodyText),
       `</${tag}>`,
       '',
-      'Please present a clear, concise update to the user based on this background subtask result.',
+      instruction,
     ].join('\n')
 
     try {

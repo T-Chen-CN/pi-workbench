@@ -275,12 +275,24 @@ export type CloudSubagentStatusName =
   | 'cancelled'
   | 'interrupted'
 
+export type CloudSubagentStepStatusName = 'running' | 'done' | 'error' | 'blocked'
+
+export interface CloudSubagentStepRow {
+  toolName: string
+  argsPreview?: string
+  status: CloudSubagentStepStatusName
+  durationMs?: number
+  startedAt: number
+}
+
 export interface CloudSubagentRunRow {
   id: string
   title: string
   status: CloudSubagentStatusName
   currentTool?: string
+  turnsCount?: number
   toolCallsCount: number
+  steps?: CloudSubagentStepRow[]
   summary?: string
   report?: string
   error?: string

@@ -1213,15 +1213,15 @@ export async function createCloudServer(
       if (!configPending && mcpPending) {
         const current = lastGoodConfig ?? resolveConfig()
         if (!current) return
-        logger.info('[cloud] reloading cloud agent to apply MCP server changes')
+        logger.info('[cloud] reloading cloud agent to apply MCP / web-search changes')
         agentReady = false
         runningConfigStamp = null
         await agent.dispose().catch((error) => {
-          logger.warn('[cloud] agent dispose failed during MCP reload:', error)
+          logger.warn('[cloud] agent dispose failed during MCP / web-search reload:', error)
         })
         restarted = await startAgent(current)
         if (!restarted) {
-          logger.warn('[cloud] cloud agent restart failed after MCP change')
+          logger.warn('[cloud] cloud agent restart failed after MCP / web-search change')
         }
         return
       }

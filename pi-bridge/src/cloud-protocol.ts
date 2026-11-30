@@ -544,13 +544,27 @@ const cloudSubagentStatusSchema = z.enum([
   'interrupted',
 ])
 
+const cloudSubagentStepStatusSchema = z.enum(['running', 'done', 'error', 'blocked'])
+
+const cloudSubagentStepSchema = z
+  .object({
+    toolName: nonEmptyStr.max(256),
+    argsPreview: z.string().max(400).optional(),
+    status: cloudSubagentStepStatusSchema,
+    durationMs: finiteNum.optional(),
+    startedAt: finiteNum,
+  })
+  .loose()
+
 const cloudSubagentRunSchema = z
   .object({
     id: idStr,
     title: z.string().max(512),
     status: cloudSubagentStatusSchema,
     currentTool: z.string().max(256).optional(),
+    turnsCount: finiteNum.optional(),
     toolCallsCount: finiteNum,
+    steps: z.array(cloudSubagentStepSchema).max(80).optional(),
     summary: z.string().max(16_000).optional(),
     report: z.string().max(200_000).optional(),
     error: z.string().max(8_000).optional(),
@@ -1376,12 +1390,24 @@ export type CloudSubagentStatus =
   | 'cancelled'
   | 'interrupted'
 
+export type CloudSubagentStepStatus = 'running' | 'done' | 'error' | 'blocked'
+
+export interface CloudSubagentStepSnapshot {
+  toolName: string
+  argsPreview?: string
+  status: CloudSubagentStepStatus
+  durationMs?: number
+  startedAt: number
+}
+
 export interface CloudSubagentRunSnapshot {
   id: string
   title: string
   status: CloudSubagentStatus
   currentTool?: string
+  turnsCount?: number
   toolCallsCount: number
+  steps?: CloudSubagentStepSnapshot[]
   summary?: string
   report?: string
   error?: string

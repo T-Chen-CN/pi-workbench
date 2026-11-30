@@ -11,6 +11,8 @@ export {
   type EphemeralPromptOptions,
   type EphemeralPromptProgress,
   type EphemeralPromptResult,
+  type EphemeralPromptStep,
+  type EphemeralPromptStepStatus,
 } from './agent-manager.js'
 export {
   SessionController,

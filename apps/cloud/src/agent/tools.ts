@@ -842,7 +842,9 @@ export function createCloudSubagentToolsExtension(
         'spawn_subtask: launch an isolated read-only background research sub-agent (non-blocking)',
       promptGuidelines: [
         'Use spawn_subtask when the user requests deep research, comparing multiple sources/webpages, or reading large reference sets so the main chat stays fast and clean.',
-        'After calling spawn_subtask, immediately tell the user the task has started in the background and that they can keep chatting while waiting.',
+        'Effort scaling & parallel fan-out: for a single focused lookup spawn 1 subtask; for broad multi-dimensional research (e.g. 4+ distinct dimensions or comparing multiple systems), split into 2–3 parallel, non-overlapping subtasks in the same turn (max 3 concurrent) with crisp scope boundaries rather than overloading one subtask.',
+        'After calling spawn_subtask, immediately tell the user the task(s) started in the background and that they can keep chatting while waiting.',
+        'If a background subtask finishes with partial findings after a timeout or stall, synthesize the preserved partial findings first and spawn a narrow follow-up subtask only if critical gaps remain — avoid dumping raw multi-page fetches directly into the main chat.',
         'Background subtasks are strictly read-only and cannot write external services or dispatch terminal tasks.',
       ],
       parameters: {
@@ -923,10 +925,21 @@ export function createCloudSubagentToolsExtension(
         if (!run) return toolError(`Background subtask not found: ${runId}`)
         const parts = [
           `Subtask ${run.id}: "${run.title}"`,
-          `Status: ${run.status} (toolCalls=${run.toolCallsCount})`,
+          `Status: ${run.status} (turns=${run.turnsCount ?? 0}, toolCalls=${run.toolCallsCount})`,
           ...(run.currentTool ? [`Current tool: ${run.currentTool}`] : []),
           ...(run.knowledgeDocId ? [`Knowledge doc: ${run.knowledgeDocId}`] : []),
           ...(run.error ? [`Error: ${run.error}`] : []),
+          ...(run.steps && run.steps.length > 0
+            ? [
+                `Steps (${run.steps.length}): ${run.steps
+                  .slice(0, 12)
+                  .map(
+                    (s) =>
+                      `${s.toolName}[${s.status}${typeof s.durationMs === 'number' ? `/${(s.durationMs / 1000).toFixed(1)}s` : ''}]`
+                  )
+                  .join(' -> ')}`,
+              ]
+            : []),
           ...(run.report
             ? ['', run.report.length > 8_000 ? `${run.report.slice(0, 8_000)}…\n[Truncated — use read_knowledge_doc if archived]` : run.report]
             : run.summary

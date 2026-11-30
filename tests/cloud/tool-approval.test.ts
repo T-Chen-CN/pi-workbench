@@ -113,8 +113,8 @@ describe('Cloud Tool Approval Gate (P0-1)', () => {
     })
 
     try {
-      expect(CLOUD_DB_SCHEMA_VERSION).toBe(6)
-      expect(store.getSchemaVersion()).toBe(6)
+      expect(CLOUD_DB_SCHEMA_VERSION).toBe(7)
+      expect(store.getSchemaVersion()).toBe(7)
 
       const onToolCall = attachExtension(broker)
 

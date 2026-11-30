@@ -324,10 +324,15 @@ describe('P0 Real WebSocket Multi-Client E2E', () => {
     // 子任务 1：暂停在运行中，测试进度广播 + 后连 snapshot 恢复 + WS cancel_subtask 取消
     activePromptHandler = (opts) =>
       new Promise<EphemeralPromptResult>((resolve) => {
-        opts.onProgress?.({ currentTool: 'web_search', toolCallsCount: 1 })
+        opts.onProgress?.({
+          currentTool: 'web_search',
+          turnsCount: 1,
+          toolCallsCount: 1,
+          steps: [{ toolName: 'web_search', status: 'running', startedAt: Date.now() }],
+        })
         opts.signal?.addEventListener(
           'abort',
-          () => resolve({ success: false, toolCallsCount: 1, aborted: true, error: 'Cancelled' }),
+          () => resolve({ success: false, turnsCount: 1, toolCallsCount: 1, steps: [], aborted: true, error: 'Cancelled' }),
           { once: true }
         )
       })
@@ -402,8 +407,11 @@ describe('P0 Real WebSocket Multi-Client E2E', () => {
     const longReport = `# Market Analysis\nKey finding: Edge SQLite latency.\n\n${'Evidence paragraph. '.repeat(150)}`
     expect(longReport.length).toBeGreaterThan(AUTO_ARCHIVE_REPORT_CHARS)
     activePromptHandler = async (opts) => {
-      opts.onProgress?.({ currentTool: 'fetch_content', toolCallsCount: 2 })
-      return { success: true, response: longReport, toolCallsCount: 2 }
+      const steps = [
+        { toolName: 'fetch_content', status: 'done' as const, durationMs: 320, startedAt: Date.now() },
+      ]
+      opts.onProgress?.({ currentTool: 'fetch_content', turnsCount: 1, toolCallsCount: 2, steps })
+      return { success: true, response: longReport, turnsCount: 2, toolCallsCount: 2, steps }
     }
 
     const spawn2 = await server.subagents.spawn({

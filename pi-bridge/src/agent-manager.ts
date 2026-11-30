@@ -58,6 +58,8 @@ import {
 import { type ExportLanguage } from './session-export.js'
 import { SessionExtrasStore } from './session-extras.js'
 import { SessionRepository } from './session-repository.js'
+import { StallWatchdog } from './stall-watchdog.js'
+import { summarizeToolArgs, summarizeToolResult } from './text-utils.js'
 import type {
   AgentChatOptions,
   AgentChatResult,
@@ -102,9 +104,21 @@ export type {
 } from './types.js'
 export type { SessionMode }
 
+export type EphemeralPromptStepStatus = 'running' | 'done' | 'error' | 'blocked'
+
+export interface EphemeralPromptStep {
+  toolName: string
+  argsPreview?: string
+  status: EphemeralPromptStepStatus
+  durationMs?: number
+  startedAt: number
+}
+
 export interface EphemeralPromptProgress {
   currentTool?: string
+  turnsCount: number
   toolCallsCount: number
+  steps: EphemeralPromptStep[]
 }
 
 export interface EphemeralPromptOptions {
@@ -118,22 +132,100 @@ export interface EphemeralPromptOptions {
   extensionFactories?: ExtensionFactory[]
   /** 覆盖联网扩展路径；未传时复用主配置 */
   webAccessExtensionPaths?: string[]
-  /** 单次子任务最大工具调用次数（默认 20） */
+  /** 单次子任务最大 LLM 轮次（主预算，对齐 Claude Code `maxTurns` / OpenAI Agents SDK `max_turns`，默认 12） */
+  maxTurns?: number
+  /** 单次子任务最大工具调用安全上限（高阈值避免惩罚单轮并行工具调用，默认 40） */
   maxToolCalls?: number
-  /** 单次子任务超时毫秒（默认 5 分钟） */
+  /** 单次子任务墙钟上限毫秒（默认 10 分钟；真正卡死由 stallTimeoutMs 提前中止） */
   timeoutMs?: number
+  /** 无任何模型/工具进展的卡死看门狗超时毫秒（默认 120 秒；<=0 表示关闭） */
+  stallTimeoutMs?: number
   /** 外部中止信号（用户停止或服务关闭） */
   signal?: AbortSignal
-  /** 工具调用进度回调 */
+  /** 工具调用与步骤轨迹进度回调 */
   onProgress?: (progress: EphemeralPromptProgress) => void
 }
 
 export interface EphemeralPromptResult {
   success: boolean
   response?: string
+  /** 超时/卡死/耗尽轮次时从已收集上下文中保留的降级部分成果，避免丢弃已有调研进展 */
+  partialReport?: string
+  turnsCount?: number
   toolCallsCount: number
+  steps?: EphemeralPromptStep[]
   aborted?: boolean
   error?: string
+}
+
+const MAX_EPHEMERAL_STEPS = 60
+const MAX_PARTIAL_REPORT_CHARS = 6_000
+const MAX_PARTIAL_TOOL_EXCERPTS = 6
+const MAX_PARTIAL_TOOL_EXCERPT_CHARS = 700
+
+/** 从未正常收尾的子会话消息中提取已收集的部分结论与工具证据，避免超时后全盘作废 */
+function extractPartialSubtaskReport(
+  messages: ReadonlyArray<any>,
+  steps: ReadonlyArray<EphemeralPromptStep>
+): string | undefined {
+  let lastSubstantiveAssistantText = ''
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (msg?.role !== 'assistant') continue
+    let text = ''
+    if (typeof msg.content === 'string') {
+      text = msg.content
+    } else if (Array.isArray(msg.content)) {
+      text = msg.content
+        .filter((part: any) => part?.type === 'text')
+        .map((part: any) => String(part.text ?? ''))
+        .join('\n')
+    }
+    const trimmed = text.trim()
+    if (trimmed.length >= 40) {
+      lastSubstantiveAssistantText = trimmed
+      break
+    }
+  }
+
+  const toolExcerpts: string[] = []
+  for (let i = messages.length - 1; i >= 0 && toolExcerpts.length < MAX_PARTIAL_TOOL_EXCERPTS; i -= 1) {
+    const msg = messages[i]
+    if (msg?.role !== 'toolResult' || msg?.isError) continue
+    const raw = summarizeToolResult(msg, false)
+    const cleaned = raw.trim()
+    if (!cleaned || cleaned.length < 20) continue
+    const snippet =
+      cleaned.length > MAX_PARTIAL_TOOL_EXCERPT_CHARS
+        ? `${cleaned.slice(0, MAX_PARTIAL_TOOL_EXCERPT_CHARS).trimEnd()}…`
+        : cleaned
+    const label = String(msg.toolName || 'tool')
+    toolExcerpts.unshift(`- **${label}**: ${snippet}`)
+  }
+
+  if (!lastSubstantiveAssistantText && toolExcerpts.length === 0) return undefined
+
+  const sections: string[] = [
+    '## Partial Findings (Preserved Before Interruption)',
+  ]
+  if (steps.length > 0) {
+    const doneSteps = steps.filter((s) => s.status === 'done').length
+    const errorSteps = steps.filter((s) => s.status === 'error' || s.status === 'blocked').length
+    sections.push(
+      `> Recorded ${steps.length} step(s): ${doneSteps} completed, ${errorSteps} failed/blocked.`
+    )
+  }
+  if (lastSubstantiveAssistantText) {
+    sections.push('', '### Latest Draft / Notes', lastSubstantiveAssistantText)
+  }
+  if (toolExcerpts.length > 0) {
+    sections.push('', '### Collected Tool Evidence Excerpts', ...toolExcerpts)
+  }
+
+  const combined = sections.join('\n').trim()
+  return combined.length > MAX_PARTIAL_REPORT_CHARS
+    ? `${combined.slice(0, MAX_PARTIAL_REPORT_CHARS).trimEnd()}…`
+    : combined
 }
 
 export class AgentManager {
@@ -1111,25 +1203,36 @@ export class AgentManager {
 
   /**
    * 复用当前共享的 ModelRuntime 与 McpClientHost，在纯内存隔离会话（`SessionManager.inMemory()`）
-   * 中运行一次受限子任务。不落盘 JSONL、不污染主会话历史，并在结束时彻底释放会话。
+   * 中运行一次受限子任务。不落盘主会话 JSONL、不污染主会话历史，并在结束时彻底释放会话。
+   *
+   * 成熟架构对齐（Anthropic Multi-Agent / Claude Code / OpenAI Agents SDK）：
+   * - 以 `maxTurns`（LLM 轮次）为主预算而非惩罚单轮并行工具调用；
+   * - 达到预算时绝不中途变更工具列表（保住 Prompt Cache 前缀），仅在 `tool_call` 返回收敛指令；
+   * - 用 `StallWatchdog`（无进展卡死看门狗）与宽松墙钟上限分离控制，避免误杀健康深度调研；
+   * - 记录独立步骤轨迹，并在超时/卡死/轮次耗尽时从已收集上下文提取 `partialReport` 优雅降级。
    */
   async runEphemeralPrompt(options: EphemeralPromptOptions): Promise<EphemeralPromptResult> {
     const runtime = this.modelRuntime
     const config = this.config
     if (this.disposed || !runtime || !config) {
-      return { success: false, toolCallsCount: 0, error: 'Agent is not initialized.' }
+      return { success: false, turnsCount: 0, toolCallsCount: 0, steps: [], error: 'Agent is not initialized.' }
     }
     const model =
       this.catalogService.resolveActiveModel() ??
       runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
     if (!model) {
-      return { success: false, toolCallsCount: 0, error: 'Active model is unavailable.' }
+      return { success: false, turnsCount: 0, toolCallsCount: 0, steps: [], error: 'Active model is unavailable.' }
     }
 
     const combined = new AbortController()
     this.activeEphemeralAborts.add(combined)
     let timedOut = false
-    const timeoutMs = Math.max(5_000, options.timeoutMs ?? 5 * 60_000)
+    let stalled = false
+    let budgetExhausted = false
+    let stalledIdleSec = 0
+    const timeoutMs = Math.max(5_000, options.timeoutMs ?? 10 * 60_000)
+    const stallTimeoutMs =
+      options.stallTimeoutMs === undefined ? 120_000 : Math.max(0, options.stallTimeoutMs)
     const timer = setTimeout(() => {
       timedOut = true
       combined.abort()
@@ -1145,8 +1248,57 @@ export class AgentManager {
       }
     }
 
+    let turnsCount = 0
     let toolCallsCount = 0
-    const maxToolCalls = Math.max(1, options.maxToolCalls ?? 20)
+    let blockedAfterBudgetCount = 0
+    const maxTurns = Math.max(1, options.maxTurns ?? 12)
+    const maxToolCalls = Math.max(1, options.maxToolCalls ?? 40)
+    const steps: EphemeralPromptStep[] = []
+    const runningStepIndexById = new Map<string, number>()
+    const blockedCallIds = new Set<string>()
+    const runningToolTimers = new Map<string, NodeJS.Timeout>()
+
+    const recordStep = (step: EphemeralPromptStep): number => {
+      if (steps.length >= MAX_EPHEMERAL_STEPS) return -1
+      steps.push(step)
+      return steps.length - 1
+    }
+
+    const markBlockedStep = (callId: string, toolName: string, argsPreview?: string) => {
+      if (callId) blockedCallIds.add(callId)
+      const existingIdx = callId ? runningStepIndexById.get(callId) : undefined
+      if (existingIdx !== undefined && steps[existingIdx]) {
+        steps[existingIdx].status = 'blocked'
+        steps[existingIdx].durationMs = Math.max(0, Date.now() - steps[existingIdx].startedAt)
+        return
+      }
+      recordStep({
+        toolName,
+        ...(argsPreview ? { argsPreview } : {}),
+        status: 'blocked',
+        startedAt: Date.now(),
+        durationMs: 0,
+      })
+    }
+
+    const emitProgress = (currentTool?: string) => {
+      try {
+        options.onProgress?.({
+          currentTool,
+          turnsCount: Math.max(1, turnsCount),
+          toolCallsCount,
+          steps: steps.map((s) => ({ ...s })),
+        })
+      } catch {
+        // ignore progress listener errors
+      }
+    }
+
+    const clearAllToolTimers = () => {
+      for (const handle of runningToolTimers.values()) clearTimeout(handle)
+      runningToolTimers.clear()
+    }
+
     const allowedSet = new Set<string>(options.allowedToolNames)
     const readOnlyMcpNames: string[] = []
     if (options.includeReadOnlyMcp && this.mcpHost) {
@@ -1160,15 +1312,42 @@ export class AgentManager {
 
     let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | null = null
     let detachSessionAbort: (() => void) | null = null
+    let unsubscribeSession: (() => void) | null = null
+    let watchdog: StallWatchdog | null = null
+
+    const abortReason = (): string => {
+      if (stalled) {
+        return stalledIdleSec > 0
+          ? `Subtask stalled with no progress for ${stalledIdleSec}s.`
+          : 'Subtask stalled with no progress.'
+      }
+      if (budgetExhausted) {
+        return `Subtask exhausted its turn budget (${maxTurns} turns) without finalizing.`
+      }
+      if (timedOut) return 'Subtask timed out.'
+      return 'Subtask was cancelled.'
+    }
+
+    const buildAbortedResult = (): EphemeralPromptResult => {
+      const userCancelled = Boolean(options.signal?.aborted) && !timedOut && !stalled && !budgetExhausted
+      const partialReport =
+        !userCancelled && session
+          ? extractPartialSubtaskReport(session.messages ?? [], steps)
+          : undefined
+      return {
+        success: false,
+        ...(partialReport ? { partialReport } : {}),
+        turnsCount,
+        toolCallsCount,
+        steps: steps.map((s) => ({ ...s })),
+        aborted: true,
+        error: abortReason(),
+      }
+    }
 
     try {
       if (combined.signal.aborted) {
-        return {
-          success: false,
-          toolCallsCount: 0,
-          aborted: true,
-          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
-        }
+        return buildAbortedResult()
       }
 
       const sessionManager = SessionManager.inMemory(config.workspaceDir)
@@ -1188,31 +1367,42 @@ export class AgentManager {
         })
       }
 
-      // 纵深防线：即使某工具意外暴露，也在 tool_call 处强制校验白名单、步数上限与中止信号
+      // 纵深防线：白名单校验 + 轮次/工具预算保缓存收口（绝不中途改写工具列表，保住 Prompt Cache）
       factories.push((pi) => {
         pi.on('tool_call', (event: any) => {
           const toolName = String(event?.toolName ?? '')
+          const callId = String(event?.toolCallId ?? '')
+          const argsPreview = summarizeToolArgs(toolName, event?.input ?? event?.args ?? {}) || undefined
           if (combined.signal.aborted) {
+            markBlockedStep(callId, toolName, argsPreview)
             return { block: true, reason: 'Subtask was cancelled or timed out.' }
           }
           if (!allowedSet.has(toolName)) {
+            markBlockedStep(callId, toolName, argsPreview)
             return {
               block: true,
               reason: `Tool "${toolName}" is not permitted inside a read-only background subtask.`,
             }
           }
-          if (toolCallsCount >= maxToolCalls) {
+          const currentTurn = Math.max(1, turnsCount)
+          const hitTurnBudget = currentTurn >= maxTurns
+          const hitToolBudget = toolCallsCount >= maxToolCalls
+          if (hitTurnBudget || hitToolBudget) {
+            markBlockedStep(callId, toolName, argsPreview)
+            blockedAfterBudgetCount += 1
+            // 给模型一轮收口机会把已收集资料汇总成最终报告；若跨轮仍顽固调用工具则中止并降级提取部分成果
+            if ((hitTurnBudget && currentTurn > maxTurns) || blockedAfterBudgetCount > 4) {
+              budgetExhausted = true
+              combined.abort()
+            }
             return {
               block: true,
-              reason: `Background subtask reached the maximum tool call budget (${maxToolCalls}). Summarize your findings now.`,
+              reason: hitTurnBudget
+                ? `Background subtask reached the turn budget (${currentTurn}/${maxTurns}). Do NOT call any more tools; synthesize and present your complete final report now from the evidence already gathered.`
+                : `Background subtask reached the maximum tool call budget (${maxToolCalls}). Summarize your findings now.`,
             }
           }
           toolCallsCount += 1
-          try {
-            options.onProgress?.({ currentTool: toolName, toolCallsCount })
-          } catch {
-            // ignore progress listener errors
-          }
           return undefined
         })
       })
@@ -1262,7 +1452,9 @@ export class AgentManager {
           .catch(() => undefined)
         return {
           success: false,
+          turnsCount,
           toolCallsCount,
+          steps: [],
           error: `Subtask session creation timed out after ${INIT_TIMEOUT_MS}ms`,
         }
       }
@@ -1292,25 +1484,121 @@ export class AgentManager {
       }
       if (combined.signal.aborted) {
         abortSession()
-        return {
-          success: false,
-          toolCallsCount,
-          aborted: true,
-          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
-        }
+        return buildAbortedResult()
       }
       combined.signal.addEventListener('abort', abortSession, { once: true })
       detachSessionAbort = () => combined.signal.removeEventListener('abort', abortSession)
 
+      if (stallTimeoutMs > 0) {
+        watchdog = new StallWatchdog({
+          timeoutMs: stallTimeoutMs,
+          logger: this.logger,
+          onStall: (idleMs) => {
+            stalled = true
+            stalledIdleSec = Math.round(idleMs / 1000)
+            this.logger.warn(
+              `[Agent Manager] Ephemeral subtask stalled for ${stalledIdleSec}s; aborting.`
+            )
+            combined.abort()
+          },
+        })
+      }
+
+      if (typeof session.subscribe === 'function') {
+        const singleToolStallMs = stallTimeoutMs > 0 ? Math.max(90_000, stallTimeoutMs) : 0
+        unsubscribeSession = session.subscribe((event: any) => {
+          try {
+            if (event.type === 'turn_start') {
+              turnsCount += 1
+              watchdog?.touch()
+              return
+            }
+            if (
+              event.type === 'message_start' ||
+              event.type === 'message_update' ||
+              event.type === 'auto_retry_start' ||
+              event.type === 'auto_retry_end'
+            ) {
+              watchdog?.touch()
+              return
+            }
+            if (event.type === 'compaction_start') {
+              watchdog?.beginCompaction()
+              return
+            }
+            if (event.type === 'compaction_end') {
+              watchdog?.endCompaction()
+              return
+            }
+            if (event.type === 'tool_execution_start') {
+              const callId = String(event.toolCallId ?? `call-${steps.length}`)
+              const toolName = String(event.toolName ?? 'tool')
+              const argsPreview = summarizeToolArgs(toolName, event.args ?? {}) || undefined
+              const permitted = allowedSet.has(toolName)
+              watchdog?.beginTool(callId)
+              const idx = recordStep({
+                toolName,
+                ...(argsPreview ? { argsPreview } : {}),
+                status: permitted ? 'running' : 'blocked',
+                startedAt: Date.now(),
+              })
+              if (idx >= 0) runningStepIndexById.set(callId, idx)
+              if (permitted && singleToolStallMs > 0) {
+                const toolTimer = setTimeout(() => {
+                  stalled = true
+                  stalledIdleSec = Math.round(singleToolStallMs / 1000)
+                  this.logger.warn(
+                    `[Agent Manager] Ephemeral subtask tool "${toolName}" stalled for ${stalledIdleSec}s; aborting.`
+                  )
+                  combined.abort()
+                }, singleToolStallMs)
+                toolTimer.unref?.()
+                runningToolTimers.set(callId, toolTimer)
+              }
+              if (permitted) emitProgress(toolName)
+              return
+            }
+            if (event.type === 'tool_execution_update') {
+              watchdog?.touch()
+              return
+            }
+            if (event.type === 'tool_execution_end') {
+              const callId = String(event.toolCallId ?? '')
+              watchdog?.endTool(callId)
+              const existingTimer = runningToolTimers.get(callId)
+              if (existingTimer) {
+                clearTimeout(existingTimer)
+                runningToolTimers.delete(callId)
+              }
+              const wasBlocked = blockedCallIds.delete(callId)
+              const idx = runningStepIndexById.get(callId)
+              if (idx !== undefined && steps[idx]) {
+                steps[idx].status = wasBlocked || steps[idx].status === 'blocked'
+                  ? 'blocked'
+                  : event.isError
+                    ? 'error'
+                    : 'done'
+                steps[idx].durationMs = Math.max(0, Date.now() - steps[idx].startedAt)
+                runningStepIndexById.delete(callId)
+              }
+              emitProgress(undefined)
+              return
+            }
+            if (event.type === 'turn_end') {
+              watchdog?.resetTools()
+              return
+            }
+          } catch {
+            // ignore trace listener errors
+          }
+        })
+      }
+
+      watchdog?.start()
       await session.prompt(options.prompt)
 
       if (combined.signal.aborted) {
-        return {
-          success: false,
-          toolCallsCount,
-          aborted: true,
-          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
-        }
+        return buildAbortedResult()
       }
 
       const messages = session.messages ?? []
@@ -1324,22 +1612,23 @@ export class AgentManager {
       if (!lastAssistant) {
         return {
           success: false,
+          turnsCount,
           toolCallsCount,
+          steps: steps.map((s) => ({ ...s })),
           error: 'Background subtask produced no response.',
         }
       }
       if (lastAssistant.stopReason === 'aborted') {
-        return {
-          success: false,
-          toolCallsCount,
-          aborted: true,
-          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
-        }
+        return buildAbortedResult()
       }
       if (lastAssistant.stopReason === 'error') {
+        const partialReport = extractPartialSubtaskReport(messages, steps)
         return {
           success: false,
+          ...(partialReport ? { partialReport } : {}),
+          turnsCount,
           toolCallsCount,
+          steps: steps.map((s) => ({ ...s })),
           error: String(lastAssistant.errorMessage || 'Background subtask failed.'),
         }
       }
@@ -1355,23 +1644,29 @@ export class AgentManager {
       return {
         success: true,
         response: responseText.trim(),
+        turnsCount: Math.max(1, turnsCount),
         toolCallsCount,
+        steps: steps.map((s) => ({ ...s })),
       }
     } catch (error) {
       if (combined.signal.aborted) {
-        return {
-          success: false,
-          toolCallsCount,
-          aborted: true,
-          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
-        }
+        return buildAbortedResult()
       }
+      const partialReport = session
+        ? extractPartialSubtaskReport(session.messages ?? [], steps)
+        : undefined
       return {
         success: false,
+        ...(partialReport ? { partialReport } : {}),
+        turnsCount,
         toolCallsCount,
+        steps: steps.map((s) => ({ ...s })),
         error: error instanceof Error ? error.message : String(error),
       }
     } finally {
+      watchdog?.stop()
+      clearAllToolTimers()
+      unsubscribeSession?.()
       clearTimeout(timer)
       detachSessionAbort?.()
       if (options.signal) {

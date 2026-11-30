@@ -18,6 +18,8 @@ import {
   type CloudSessionState,
   type CloudSubagentRunRow,
   type CloudSubagentStatusName,
+  type CloudSubagentStepRow,
+  type CloudSubagentStepStatusName,
   type CloudTaskRow,
   type CloudTaskStatusName,
   type CloudTraceRow,
@@ -274,11 +276,36 @@ function normalizeSubagentStatus(raw: unknown): CloudSubagentStatusName {
   return 'failed'
 }
 
+function normalizeSubagentStepStatus(raw: unknown): CloudSubagentStepStatusName {
+  if (raw === 'running' || raw === 'done' || raw === 'error' || raw === 'blocked') return raw
+  return 'done'
+}
+
+function normalizeSubagentSteps(raw: unknown): CloudSubagentStepRow[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: CloudSubagentStepRow[] = []
+  for (const item of raw) {
+    const obj = asRecord(item)
+    if (!obj || typeof obj.toolName !== 'string' || !obj.toolName) continue
+    out.push({
+      toolName: obj.toolName,
+      ...(typeof obj.argsPreview === 'string' && obj.argsPreview ? { argsPreview: obj.argsPreview } : {}),
+      status: normalizeSubagentStepStatus(obj.status),
+      ...(typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs)
+        ? { durationMs: obj.durationMs }
+        : {}),
+      startedAt: Number(obj.startedAt ?? 0),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function normalizeSubagentRun(raw: unknown, now = Date.now()): CloudSubagentRunRow | null {
   const obj = asRecord(raw)
   if (!obj) return null
   const id = String(obj.id ?? '')
   if (!id) return null
+  const steps = normalizeSubagentSteps(obj.steps)
   return {
     id,
     title: String(obj.title ?? id),
@@ -286,7 +313,11 @@ function normalizeSubagentRun(raw: unknown, now = Date.now()): CloudSubagentRunR
     ...(typeof obj.currentTool === 'string' && obj.currentTool
       ? { currentTool: obj.currentTool }
       : {}),
+    ...(typeof obj.turnsCount === 'number' && Number.isFinite(obj.turnsCount) && obj.turnsCount > 0
+      ? { turnsCount: obj.turnsCount }
+      : {}),
     toolCallsCount: Number(obj.toolCallsCount ?? 0),
+    ...(steps ? { steps } : {}),
     ...(typeof obj.summary === 'string' ? { summary: obj.summary } : {}),
     ...(typeof obj.report === 'string' ? { report: obj.report } : {}),
     ...(typeof obj.error === 'string' ? { error: obj.error } : {}),

@@ -557,12 +557,22 @@ export type CloudSubagentStatusContract =
   | 'cancelled'
   | 'interrupted'
 
+export interface CloudSubagentStepItemContract {
+  toolName: string
+  argsPreview?: string
+  status: 'running' | 'done' | 'error' | 'blocked'
+  durationMs?: number
+  startedAt: number
+}
+
 export interface CloudSubagentRunItemContract {
   id: string
   title: string
   status: CloudSubagentStatusContract
   currentTool?: string
+  turnsCount?: number
   toolCallsCount: number
+  steps?: CloudSubagentStepItemContract[]
   summary?: string
   report?: string
   error?: string

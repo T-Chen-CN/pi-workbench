@@ -17,6 +17,7 @@ import type {
 } from 'node:sqlite'
 import type {
   CloudSubagentStatus,
+  CloudSubagentStepSnapshot,
   CloudToolApprovalPolicy,
   CloudWorkspaceInfo,
   CloudTaskResult,
@@ -147,7 +148,7 @@ export interface CloudToolApprovalPolicyRecord {
   updatedAt: number
 }
 
-/** 后台 Sub-Agent 运行记录（Schema v6） */
+/** 后台 Sub-Agent 运行记录（Schema v6/v7） */
 export interface CloudSubagentRunRecord {
   id: string
   title: string
@@ -156,7 +157,9 @@ export interface CloudSubagentRunRecord {
   summary: string | null
   report: string | null
   error: string | null
+  turnsCount?: number
   toolCallsCount: number
+  steps?: CloudSubagentStepSnapshot[]
   knowledgeDocId: string | null
   scheduleId: string | null
   saveToKnowledge: boolean
@@ -290,7 +293,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 6
+export const CLOUD_DB_SCHEMA_VERSION = 7
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -410,7 +413,9 @@ interface SubagentRunDbRow {
   summary: string | null
   report: string | null
   error: string | null
+  turns_count?: number | null
   tool_calls_count: number
+  steps_json?: string | null
   knowledge_doc_id: string | null
   schedule_id: string | null
   save_to_knowledge: number
@@ -470,6 +475,16 @@ function rowToSubagentRunRecord(row: SubagentRunDbRow): CloudSubagentRunRecord {
     row.status === 'interrupted'
       ? row.status
       : 'failed'
+  const rawSteps = parseJsonSafe<unknown>(row.steps_json, null)
+  const steps = Array.isArray(rawSteps)
+    ? (rawSteps.filter(
+        (item): item is CloudSubagentStepSnapshot =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as CloudSubagentStepSnapshot).toolName === 'string' &&
+          typeof (item as CloudSubagentStepSnapshot).startedAt === 'number'
+      ) as CloudSubagentStepSnapshot[])
+    : undefined
   return {
     id: row.id,
     title: row.title,
@@ -478,7 +493,9 @@ function rowToSubagentRunRecord(row: SubagentRunDbRow): CloudSubagentRunRecord {
     summary: row.summary,
     report: row.report,
     error: row.error,
+    turnsCount: Number(row.turns_count ?? 0),
     toolCallsCount: Number(row.tool_calls_count ?? 0),
+    ...(steps && steps.length > 0 ? { steps } : {}),
     knowledgeDocId: row.knowledge_doc_id,
     scheduleId: row.schedule_id,
     saveToKnowledge: Boolean(row.save_to_knowledge),
@@ -961,13 +978,13 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deleteToolApprovalPolicy: db.prepare('DELETE FROM tool_approval_policies WHERE tool_name = ?'),
 
     listSubagentRuns: db.prepare(
-      'SELECT id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
+      'SELECT id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
     ),
     getSubagentRun: db.prepare(
-      'SELECT id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs WHERE id = ?'
+      'SELECT id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs WHERE id = ?'
     ),
     upsertSubagentRun: db.prepare(
-      'INSERT INTO subagent_runs (id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, summary = excluded.summary, report = excluded.report, error = excluded.error, tool_calls_count = excluded.tool_calls_count, knowledge_doc_id = excluded.knowledge_doc_id, started_at = excluded.started_at, finished_at = excluded.finished_at'
+      'INSERT INTO subagent_runs (id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, summary = excluded.summary, report = excluded.report, error = excluded.error, turns_count = excluded.turns_count, tool_calls_count = excluded.tool_calls_count, steps_json = excluded.steps_json, knowledge_doc_id = excluded.knowledge_doc_id, started_at = excluded.started_at, finished_at = excluded.finished_at'
     ),
     markRunningSubagentRunsInterrupted: db.prepare(
       "UPDATE subagent_runs SET status = 'interrupted', error = COALESCE(error, ?), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'"
@@ -1025,6 +1042,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 6) {
         CloudStore.applyMigrationV6(db)
+      }
+
+      if (readSchemaVersion(db) < 7) {
+        CloudStore.applyMigrationV7(db)
       }
 
       return new CloudStore(db)
@@ -1419,6 +1440,33 @@ export class CloudStore {
 
         PRAGMA user_version = 6;
       `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v6 → v7：后台 Sub-Agent 轮次计数（turns_count）与独立执行步骤轨迹（steps_json） */
+  private static applyMigrationV7(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const subagentCols = new Set(
+        (db.prepare('PRAGMA table_info(subagent_runs)').all() as Array<{ name: string }>).map(
+          (c) => c.name
+        )
+      )
+      if (!subagentCols.has('turns_count')) {
+        db.exec('ALTER TABLE subagent_runs ADD COLUMN turns_count INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!subagentCols.has('steps_json')) {
+        db.exec('ALTER TABLE subagent_runs ADD COLUMN steps_json TEXT')
+      }
+      db.exec('PRAGMA user_version = 7;')
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -2751,6 +2799,8 @@ export class CloudStore {
   }
 
   upsertSubagentRun(record: CloudSubagentRunRecord, maxKept = 100): void {
+    const stepsJson =
+      record.steps && record.steps.length > 0 ? JSON.stringify(record.steps.slice(0, 60)) : null
     this.runTransaction(() => {
       this.stmts.upsertSubagentRun.run(
         record.id,
@@ -2760,7 +2810,9 @@ export class CloudStore {
         record.summary ?? null,
         record.report ?? null,
         record.error ?? null,
+        Math.max(0, Math.floor(record.turnsCount ?? 0)),
         Math.max(0, Math.floor(record.toolCallsCount)),
+        stepsJson,
         record.knowledgeDocId ?? null,
         record.scheduleId ?? null,
         record.saveToKnowledge ? 1 : 0,
