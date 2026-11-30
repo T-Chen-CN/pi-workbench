@@ -41,12 +41,15 @@ import {
   Tab,
   TaskResultSection,
   cloudMcpStatusToInput,
+  extractEarliestHistoryIndex,
   formatCloudTime,
+  hydrateCloudMessage,
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudNotificationConfigView,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSessionHistoryPage,
   type CloudSessionStatusView,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
@@ -287,6 +290,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const answerQuestion = useCloudStore((state) => state.answerQuestion)
   const sendTaskMessage = useCloudStore((state) => state.sendTaskMessage)
   const closeUnit = useCloudStore((state) => state.closeUnit)
+  const prependHistory = useCloudStore((state) => state.prependHistory)
 
   const [draft, setDraft] = useState('')
   const [pendingAttachments, setPendingAttachments] = useState<CloudAttachmentRow[]>([])
@@ -300,6 +304,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const [asideCollapsed, setAsideCollapsed] = useState(false)
   const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
   const [sessionStatusLoading, setSessionStatusLoading] = useState(false)
+  const [loadingEarlierHistory, setLoadingEarlierHistory] = useState(false)
   const [answerDraft, setAnswerDraft] = useState<Record<string, string>>({})
   const [instructionDraft, setInstructionDraft] = useState<Record<string, string>>({})
   const transcriptHandleRef = useRef<StreamingTranscriptHandle | null>(null)
@@ -323,6 +328,53 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       setSessionStatusLoading(false)
     }
   }, [])
+
+  const earliestHistoryIndex = useMemo(
+    () => extractEarliestHistoryIndex(messages),
+    [messages]
+  )
+
+  const loadEarlierHistory = useCallback(async () => {
+    if (
+      earliestHistoryIndex === null ||
+      earliestHistoryIndex <= 0 ||
+      loadingEarlierHistory ||
+      typeof api.cloudSessionHistory !== 'function'
+    ) {
+      return
+    }
+    setLoadingEarlierHistory(true)
+    try {
+      const res = await api.cloudSessionHistory({ before: earliestHistoryIndex, limit: 50 })
+      if (!res.success || !res.page) {
+        if (res.error) toast.error(res.error)
+        return
+      }
+      const hydrated = res.page.messages.map((item) => hydrateCloudMessage(item))
+      prependHistory(hydrated)
+    } finally {
+      setLoadingEarlierHistory(false)
+    }
+  }, [earliestHistoryIndex, loadingEarlierHistory, prependHistory])
+
+  const searchHistory = useCallback(
+    async (query: string): Promise<CloudSessionHistoryPage | null> => {
+      if (typeof api.cloudSessionHistory !== 'function') return null
+      const res = await api.cloudSessionHistory({ query, limit: 30 })
+      if (!res.success || !res.page) {
+        if (res.error) toast.error(res.error)
+        return null
+      }
+      return {
+        total: res.page.total,
+        messages: res.page.messages.map((item) => hydrateCloudMessage(item)),
+        hasMore: res.page.hasMore,
+        nextBefore: res.page.nextBefore,
+        query: res.page.query ?? query,
+      }
+    },
+    []
+  )
 
   useEffect(() => {
     if (linked && clientState.status === 'open') {
@@ -596,6 +648,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                   toast.success(t('cloudSessionExported'))
                   return { ok: true }
                 }}
+                onSearchHistory={searchHistory}
               />
               <StreamingTranscript
                 ref={transcriptHandleRef}
@@ -603,6 +656,20 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 scrollToBottomLabel={t('scrollToBottom')}
                 newMessagesLabel={(count) => t('newMessages', { count })}
               >
+                {earliestHistoryIndex !== null && earliestHistoryIndex > 0 && (
+                  <div className="flex justify-center py-1">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={loadingEarlierHistory}
+                      onClick={() => void loadEarlierHistory()}
+                    >
+                      {loadingEarlierHistory
+                        ? t('cloudHistoryLoading')
+                        : t('cloudHistoryLoadEarlier', { count: earliestHistoryIndex })}
+                    </Button>
+                  </div>
+                )}
                 {awaySummary && (
                   <div
                     role="status"

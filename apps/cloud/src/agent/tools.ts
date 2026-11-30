@@ -716,12 +716,15 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
 }
 
 /**
- * Agent 个人知识库检索工具（Personal Agent M3）：
+ * Agent 个人知识库工具（Personal Agent M3 + 主会话笔记入库）：
  * - `search_knowledge`：基于 SQLite FTS5 trigram + 短词 LIKE 回退检索用户上传的资料与笔记；
- * - `read_knowledge_doc`：按需读取命中文档的相邻分块上下文，避免一次塞爆上下文窗口。
+ * - `read_knowledge_doc`：按需读取命中文档的相邻分块上下文，避免一次塞爆上下文窗口；
+ * - `save_knowledge_note`（仅 `allowWrite: true` 的主会话注册，后台只读 Sub-Agent 绝不开放）：
+ *   允许主会话将结构化长文/攻略/方案直接保存或更新到个人知识库（拒绝覆盖用户上传的文件原件）。
  */
 export function createCloudKnowledgeToolsExtension(
-  knowledge: CloudKnowledgeService
+  knowledge: CloudKnowledgeService,
+  options: { allowWrite?: boolean } = {}
 ): ExtensionFactory {
   return (pi) => {
     pi.registerTool({
@@ -821,6 +824,78 @@ export function createCloudKnowledgeToolsExtension(
         )
       },
     })
+
+    if (options.allowWrite) {
+      pi.registerTool({
+        name: 'save_knowledge_note',
+        label: 'Save or update knowledge note',
+        description:
+          'Save a structured Markdown note, guide, plan, or reference document into the user personal knowledge base (or update an existing note by docId). Automatically chunks and indexes into FTS5 so it can be retrieved later. Uploaded files cannot be overwritten.',
+        promptSnippet:
+          'save_knowledge_note: save or update a structured Markdown note in the personal knowledge base',
+        promptGuidelines: [
+          'Use save_knowledge_note when the user asks to save a long summary, travel guide, meeting notes, design doc, or reference article into their knowledge base; use remember only for short 1-2 sentence durable facts/preferences.',
+          'When updating an existing note, pass its docId (never overwrite uploaded files). Always report the saved docId and title back to the user.',
+        ],
+        parameters: {
+          type: 'object',
+          properties: {
+            docId: {
+              type: 'string',
+              description: 'Optional existing note docId (kb-...) to update in place instead of creating a new note',
+            },
+            title: {
+              type: 'string',
+              description: 'Concise descriptive title (required when creating a new note, max 120 chars)',
+            },
+            content: {
+              type: 'string',
+              description: 'Full Markdown or plain-text content to store and index',
+            },
+            tags: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional tags for categorization (up to 12)',
+            },
+          },
+          required: ['content'],
+        } as any,
+        async execute(
+          _id: string,
+          params: { docId?: string; title?: string; content?: string; tags?: string[] }
+        ) {
+          const docId = typeof params?.docId === 'string' ? params.docId.trim() : ''
+          const title = typeof params?.title === 'string' ? params.title.trim() : ''
+          const content = typeof params?.content === 'string' ? params.content.trim() : ''
+          if (!content) return toolError('content is required.')
+
+          try {
+            if (docId) {
+              const updated = knowledge.updateDocument(docId, {
+                ...(title ? { title } : {}),
+                ...(params?.tags !== undefined ? { tags: params.tags } : {}),
+                content,
+              })
+              if (!updated) return toolError(`Knowledge note not found: ${docId}`)
+              return toolText(
+                `Updated knowledge note "${updated.doc.title}" (${updated.doc.id}, ${updated.doc.chunkCount} chunk(s), tags=[${updated.doc.tags.join(', ')}]).`
+              )
+            }
+            if (!title) return toolError('title is required when creating a new knowledge note.')
+            const saved = knowledge.addNote({
+              title,
+              content,
+              tags: params?.tags,
+            })
+            return toolText(
+              `${saved.deduplicated ? 'Updated existing identical' : 'Saved'} knowledge note "${saved.doc.title}" (${saved.doc.id}, ${saved.doc.chunkCount} chunk(s), tags=[${saved.doc.tags.join(', ')}]).`
+            )
+          } catch (error) {
+            return toolError(error instanceof Error ? error.message : 'Failed to save knowledge note.')
+          }
+        },
+      })
+    }
   }
 }
 

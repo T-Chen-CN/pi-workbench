@@ -35,6 +35,7 @@ describe('preload 与 cloud IPC 通道一一对应', () => {
     expect(registered).toContain('cloud:knowledge:read')
     expect(registered).toContain('cloud:knowledge:update')
     expect(registered).toContain('cloud:session:status')
+    expect(registered).toContain('cloud:session:history')
     expect(registered).toContain('cloud:session:compact')
     expect(registered).toContain('cloud:session:setThinking')
     expect(registered).toContain('cloud:session:export')

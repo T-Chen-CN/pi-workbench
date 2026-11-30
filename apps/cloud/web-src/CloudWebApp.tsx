@@ -39,6 +39,9 @@ import {
   StatusText,
   Tab,
   cloudMcpStatusToInput,
+  extractEarliestHistoryIndex,
+  hydrateCloudMessage,
+  prependCloudHistoryMessages,
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudKnowledgeSearchHitItem,
@@ -47,6 +50,7 @@ import {
   type CloudNotificationTestResult,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSessionHistoryPage,
   type CloudSessionStatusView,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
@@ -588,6 +592,7 @@ export const CloudWebApp: React.FC = () => {
 
   const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
   const [sessionStatusBusy, setSessionStatusBusy] = useState(false)
+  const [loadingEarlierHistory, setLoadingEarlierHistory] = useState(false)
 
   const [notifyConfig, setNotifyConfig] = useState<CloudNotificationConfigView | null>(null)
   const [notifyBusy, setNotifyBusy] = useState(false)
@@ -836,6 +841,56 @@ export const CloudWebApp: React.FC = () => {
       setSessionStatusBusy(false)
     }
   }, [request])
+
+  const earliestHistoryIndex = useMemo(
+    () => extractEarliestHistoryIndex(session.messages),
+    [session.messages]
+  )
+
+  const loadEarlierHistory = useCallback(async () => {
+    if (earliestHistoryIndex === null || earliestHistoryIndex <= 0 || loadingEarlierHistory) return
+    setLoadingEarlierHistory(true)
+    try {
+      const res = await request<{
+        total?: number
+        messages?: unknown[]
+        hasMore?: boolean
+        nextBefore?: number | null
+      }>('GET', `/v1/session/history?before=${earliestHistoryIndex}&limit=50`)
+      if (res.ok && Array.isArray(res.payload?.messages)) {
+        const hydrated = res.payload.messages.map((item) => hydrateCloudMessage(item))
+        setSession((prev) => ({
+          ...prev,
+          messages: prependCloudHistoryMessages(prev.messages, hydrated),
+        }))
+      }
+    } finally {
+      setLoadingEarlierHistory(false)
+    }
+  }, [earliestHistoryIndex, loadingEarlierHistory, request])
+
+  const searchHistory = useCallback(
+    async (query: string): Promise<CloudSessionHistoryPage | null> => {
+      const res = await request<{
+        total?: number
+        messages?: unknown[]
+        hasMore?: boolean
+        nextBefore?: number | null
+        query?: string
+      }>('GET', `/v1/session/history?q=${encodeURIComponent(query)}&limit=30`)
+      if (!res.ok || !res.payload) return null
+      return {
+        total: typeof res.payload.total === 'number' ? res.payload.total : 0,
+        messages: Array.isArray(res.payload.messages)
+          ? res.payload.messages.map((item) => hydrateCloudMessage(item))
+          : [],
+        hasMore: Boolean(res.payload.hasMore),
+        nextBefore: typeof res.payload.nextBefore === 'number' ? res.payload.nextBefore : null,
+        query: res.payload.query ?? query,
+      }
+    },
+    [request]
+  )
 
   const refreshBrowserPushState = useCallback(async () => {
     if (!browserPushSupported) return
@@ -1469,6 +1524,7 @@ export const CloudWebApp: React.FC = () => {
                   pushLocalNotice('info', t('cloudSessionExported'))
                   return { ok: true }
                 }}
+                onSearchHistory={searchHistory}
               />
               <StreamingTranscript
                 ref={transcriptRef}
@@ -1476,6 +1532,20 @@ export const CloudWebApp: React.FC = () => {
                 scrollToBottomLabel={t('scrollToBottom')}
                 newMessagesLabel={(count) => t('newMessages', { count })}
               >
+                {earliestHistoryIndex !== null && earliestHistoryIndex > 0 && (
+                  <div className="flex justify-center py-1">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={loadingEarlierHistory}
+                      onClick={() => void loadEarlierHistory()}
+                    >
+                      {loadingEarlierHistory
+                        ? t('cloudHistoryLoading')
+                        : t('cloudHistoryLoadEarlier', { count: earliestHistoryIndex })}
+                    </Button>
+                  </div>
+                )}
                 {session.awaySummary?.text && (
                   <div role="status" className="border border-rule-divide bg-panel px-3 py-2">
                     <p className="m-0 type-label text-ink">{t('cloudAwaySummaryTitle')}</p>

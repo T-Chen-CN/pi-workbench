@@ -1180,6 +1180,26 @@ export function buildRouter(deps: RouteDeps): Router {
     return deps.session.getSessionStatus()
   })
 
+  router.get('/v1/session/history', async (ctx) => {
+    requireUser(ctx)
+    const rawBefore = ctx.url.searchParams.get('before')
+    const rawLimit = ctx.url.searchParams.get('limit')
+    const query = ctx.url.searchParams.get('q') ?? undefined
+    const before =
+      rawBefore !== null && rawBefore.trim() !== '' && Number.isFinite(Number(rawBefore))
+        ? Number(rawBefore)
+        : undefined
+    const limit =
+      rawLimit !== null && rawLimit.trim() !== '' && Number.isFinite(Number(rawLimit))
+        ? Number(rawLimit)
+        : undefined
+    return deps.session.getHistoryPage({
+      ...(before !== undefined ? { before } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(query !== undefined ? { query } : {}),
+    })
+  })
+
   router.post('/v1/session/compact', async (ctx) => {
     requireUser(ctx)
     const result = await deps.session.compactSession()

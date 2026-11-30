@@ -10,8 +10,15 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { AgentManager, CloudSubagentRunSnapshot } from 'pi-bridge'
+import {
+  extractEarliestHistoryIndex,
+  hydrateCloudMessage,
+  prependCloudHistoryMessages,
+} from '@pi-workbench/cloud-ui'
 import { createCloudServer, type CloudServer } from '../../apps/cloud/src/main'
-import { CloudSession } from '../../apps/cloud/src/agent/cloud-session'
+import { CLOUD_TOOL_NAMES, CloudSession } from '../../apps/cloud/src/agent/cloud-session'
+import { createCloudKnowledgeToolsExtension } from '../../apps/cloud/src/agent/tools'
+import { CloudKnowledgeService } from '../../apps/cloud/src/knowledge/knowledge-service'
 import { CloudStore } from '../../apps/cloud/src/store/store'
 import type { Hub } from '../../apps/cloud/src/ws/hub'
 import type { TaskDispatcher } from '../../apps/cloud/src/tasks/dispatcher'
@@ -155,6 +162,33 @@ describe('Knowledge Base read/edit & Cloud Session controls HTTP endpoints', () 
       model: 'deepseek-chat',
       thinkingLevel: 'medium',
       contextUsage: { tokens: 24_000, contextWindow: 128_000, percent: 18.75 },
+      stats: {
+        tokens: 96_500,
+        input: 80_000,
+        output: 16_500,
+        cost: 0.12,
+        toolCalls: 14,
+        messages: 245,
+      },
+    })
+    vi.spyOn(server.session, 'getHistoryPage').mockImplementation(async (opts) => {
+      if (opts?.query) {
+        return {
+          total: 245,
+          hasMore: false,
+          nextBefore: null,
+          query: opts.query,
+          messages: [
+            { id: 'h-3', role: 'assistant', text: `Matched ${opts.query}`, at: 1_700_000_000_000 },
+          ],
+        }
+      }
+      return {
+        total: 245,
+        hasMore: (opts?.before ?? 45) > 30,
+        nextBefore: 15,
+        messages: [{ id: 'h-15', role: 'user', text: 'Earlier message', at: 1_700_000_000_000 }],
+      }
     })
     vi.spyOn(server.session, 'setThinkingLevel').mockImplementation(async (level) => ({
       ok: true,
@@ -174,10 +208,41 @@ describe('Knowledge Base read/edit & Cloud Session controls HTTP endpoints', () 
       ready: boolean
       thinkingLevel: string
       contextUsage: { percent: number }
+      stats: { tokens: number; cost: number; messages: number }
     }
     expect(statusJson.ready).toBe(true)
     expect(statusJson.thinkingLevel).toBe('medium')
     expect(statusJson.contextUsage.percent).toBe(18.75)
+    expect(statusJson.stats.tokens).toBe(96_500)
+    expect(statusJson.stats.cost).toBe(0.12)
+    expect(statusJson.stats.messages).toBe(245)
+
+    // History pagination & search endpoint
+    const pageRes = await fetch(`${base}/v1/session/history?before=45&limit=30`, {
+      headers: { cookie },
+    })
+    expect(pageRes.status).toBe(200)
+    const pageJson = (await pageRes.json()) as {
+      total: number
+      hasMore: boolean
+      nextBefore: number | null
+      messages: Array<{ id: string }>
+    }
+    expect(pageJson.total).toBe(245)
+    expect(pageJson.hasMore).toBe(true)
+    expect(pageJson.nextBefore).toBe(15)
+    expect(pageJson.messages[0]?.id).toBe('h-15')
+
+    const histSearchRes = await fetch(`${base}/v1/session/history?q=kyoto&limit=10`, {
+      headers: { cookie },
+    })
+    expect(histSearchRes.status).toBe(200)
+    const histSearchJson = (await histSearchRes.json()) as {
+      query: string
+      messages: Array<{ id: string; text: string }>
+    }
+    expect(histSearchJson.query).toBe('kyoto')
+    expect(histSearchJson.messages[0]?.text).toContain('kyoto')
 
     // Invalid thinking level rejected with 400
     const badThinking = await fetch(`${base}/v1/session/thinking`, {
@@ -324,6 +389,200 @@ describe('CloudSession parallel subagent-event coalescing', () => {
     expect(delivered).toHaveLength(2)
     expect(delivered[1].content).toContain('Subtask C')
     expect(delivered[1].content).not.toContain('Sibling subtasks still running')
+
+    session.dispose()
+    store.close()
+  })
+})
+
+describe('save_knowledge_note tool, CloudSession history pagination/search & stats', () => {
+  it('registers save_knowledge_note only when allowWrite=true, supports create/update, and blocks overwriting uploaded files', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-cloud-kb-tool-'))
+    cleanupDirs.push(dir)
+    const store = await CloudStore.open(dir)
+    const knowledge = new CloudKnowledgeService(store)
+
+    expect(CLOUD_TOOL_NAMES).toContain('save_knowledge_note')
+
+    // 1. Sub-agent read-only mode (default) does NOT register save_knowledge_note
+    const roTools = new Map<string, { execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }> }>()
+    createCloudKnowledgeToolsExtension(knowledge)({
+      registerTool: (def: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }> }) => {
+        roTools.set(def.name, def)
+      },
+    } as never)
+    expect([...roTools.keys()].sort()).toEqual(['read_knowledge_doc', 'search_knowledge'])
+
+    // 2. Main session mode (allowWrite: true) registers save_knowledge_note
+    const rwTools = new Map<string, { execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }> }>()
+    createCloudKnowledgeToolsExtension(knowledge, { allowWrite: true })({
+      registerTool: (def: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }> }) => {
+        rwTools.set(def.name, def)
+      },
+    } as never)
+    const saveTool = rwTools.get('save_knowledge_note')
+    expect(saveTool).toBeDefined()
+
+    // Create a note
+    const created = await saveTool!.execute('tc-1', {
+      title: 'Japan Autumn Itinerary',
+      content: '# Day 1\nArrive in Tokyo and visit Shinjuku.',
+      tags: ['travel', 'japan'],
+    })
+    expect(created.isError).toBeFalsy()
+    const docIdMatch = /kb-[a-f0-9]+/.exec(created.content[0].text)
+    expect(docIdMatch).toBeTruthy()
+    const noteId = docIdMatch![0]
+    expect(knowledge.search('Shinjuku')).toHaveLength(1)
+
+    // Update the note in place by docId -> FTS5 re-indexed
+    const updated = await saveTool!.execute('tc-2', {
+      docId: noteId,
+      title: 'Japan Autumn Itinerary v2',
+      content: '# Day 1\nArrive in Osaka and visit Kyoto Arashiyama.',
+      tags: ['travel', 'kyoto'],
+    })
+    expect(updated.isError).toBeFalsy()
+    expect(knowledge.search('Arashiyama')).toHaveLength(1)
+    expect(knowledge.search('Shinjuku')).toHaveLength(0)
+
+    // Refuse overwriting an uploaded file
+    const uploaded = await knowledge.addFromBuffer({
+      bytes: Buffer.from('Immutable contract PDF text'),
+      filename: 'contract.txt',
+      mimeType: 'text/plain',
+    })
+    const blocked = await saveTool!.execute('tc-3', {
+      docId: uploaded.doc.id,
+      content: 'Attempted overwrite',
+    })
+    expect(blocked.isError).toBe(true)
+    expect(blocked.content[0].text).toContain('Only manual notes')
+
+    store.close()
+  })
+
+  it('paginates >200 history messages without offset drift, searches full history, and exposes session stats', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-cloud-hist-page-'))
+    cleanupDirs.push(dir)
+    const store = await CloudStore.open(dir)
+
+    // Build 245 user/assistant messages interleaved with a custom message to verify stable seqIndex
+    const rawHistory: Array<{
+      role: string
+      content: string
+      timestamp: number
+      parts?: unknown[]
+    }> = []
+    for (let i = 0; i < 245; i += 1) {
+      if (i === 5) {
+        rawHistory.push({ role: 'custom', content: 'internal event', timestamp: 1_700_000_000_000 })
+      }
+      rawHistory.push({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content:
+          i === 3
+            ? 'Early secret note about Kyoto Arashiyama autumn leaves'
+            : `Message number ${i}`,
+        timestamp: 1_700_000_000_000 + i * 1_000,
+      })
+    }
+
+    const fakeAgent = {
+      openSession: vi.fn(async () => ({
+        success: true,
+        session: { id: 'sess-hist' },
+        history: rawHistory,
+      })),
+      subscribeTrace: vi.fn(async () => undefined),
+      isSessionBusy: vi.fn(() => false),
+      getContextUsage: vi.fn(async () => ({
+        success: true,
+        usage: { tokens: 32_000, contextWindow: 128_000, percent: 25 },
+      })),
+      getSessionSettings: vi.fn(async () => ({
+        success: true,
+        modelId: 'gemini-4-carbon',
+        thinkingLevel: 'high',
+      })),
+      getSessionStats: vi.fn(async () => ({
+        success: true,
+        stats: {
+          tokens: 185_000,
+          input: 150_000,
+          output: 35_000,
+          cost: 0.42,
+          toolCalls: 27,
+          messages: 245,
+        },
+      })),
+    } as unknown as AgentManager
+
+    const session = new CloudSession({
+      agent: fakeAgent,
+      store,
+      hub: { publish: vi.fn() } as unknown as Hub,
+      dispatcher: {} as unknown as TaskDispatcher,
+      logger: {
+        info: () => undefined,
+        warn: () => undefined,
+        error: () => undefined,
+        debug: () => undefined,
+      },
+    })
+    await session.open()
+
+    // 1. Status includes cumulative stats
+    const status = await session.getSessionStatus()
+    expect(status.stats).toEqual({
+      tokens: 185_000,
+      input: 150_000,
+      output: 35_000,
+      cost: 0.42,
+      toolCalls: 27,
+      messages: 245,
+    })
+
+    // 2. Snapshot history returns latest 200 (h-45 .. h-244)
+    const snapMessages = await session.history()
+    expect(snapMessages).toHaveLength(200)
+    expect(snapMessages[0].id).toBe('h-45')
+    expect(snapMessages[199].id).toBe('h-244')
+
+    const earliest = extractEarliestHistoryIndex(snapMessages.map((m) => hydrateCloudMessage(m)))
+    expect(earliest).toBe(45)
+
+    // 3. Load earlier page (before=45, limit=30) -> h-15..h-44
+    const page1 = await session.getHistoryPage({ before: 45, limit: 30 })
+    expect(page1.total).toBe(245)
+    expect(page1.hasMore).toBe(true)
+    expect(page1.nextBefore).toBe(15)
+    expect(page1.messages).toHaveLength(30)
+    expect(page1.messages[0].id).toBe('h-15')
+    expect(page1.messages[29].id).toBe('h-44')
+
+    // 4. Load final earliest page (before=15, limit=30) -> h-0..h-14
+    const page2 = await session.getHistoryPage({ before: 15, limit: 30 })
+    expect(page2.hasMore).toBe(false)
+    expect(page2.nextBefore).toBeNull()
+    expect(page2.messages).toHaveLength(15)
+    expect(page2.messages[0].id).toBe('h-0')
+
+    // 5. prependCloudHistoryMessages deduplicates and preserves chronological order
+    const merged = prependCloudHistoryMessages(
+      snapMessages.map((m) => hydrateCloudMessage(m)),
+      page1.messages.map((m) => hydrateCloudMessage(m))
+    )
+    expect(merged).toHaveLength(230)
+    expect(merged[0].id).toBe('h-15')
+    expect(merged[229].id).toBe('h-244')
+
+    // 6. Full history keyword search finds h-3 (outside the 200 snapshot window)
+    const searchRes = await session.getHistoryPage({ query: 'kyoto arashiyama' })
+    expect(searchRes.total).toBe(245)
+    expect(searchRes.messages).toHaveLength(1)
+    expect(searchRes.messages[0].id).toBe('h-3')
+    expect(searchRes.messages[0].text).toContain('Kyoto Arashiyama')
 
     session.dispose()
     store.close()

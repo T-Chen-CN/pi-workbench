@@ -9,6 +9,7 @@ import { create } from 'zustand'
 import {
   INITIAL_CLOUD_SESSION_STATE,
   applyCloudFrame,
+  prependCloudHistoryMessages,
   type CloudSessionState,
 } from '@pi-workbench/cloud-ui'
 import { api } from '../api'
@@ -70,6 +71,7 @@ interface CloudState extends CloudSessionState {
     quota: number
   }) => Promise<boolean>
   applyFrame: (frame: unknown) => void
+  prependHistory: (older: CloudChatRow[]) => void
   applyDeviceState: (state: CloudDeviceState) => void
   applyClientState: (state: CloudClientState) => void
 }
@@ -242,7 +244,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
           traces: [],
           ...(attachments.length > 0 ? { attachments } : {}),
         },
-      ].slice(-400),
+      ].slice(-2_000),
     }))
     const result = await api.cloudClientSend({
       type: 'say',
@@ -412,6 +414,12 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       }
       return applied.state
     })
+  },
+
+  prependHistory: (older) => {
+    set((state) => ({
+      messages: prependCloudHistoryMessages(state.messages, older),
+    }))
   },
 
   applyDeviceState: (state) => set({ deviceState: state }),

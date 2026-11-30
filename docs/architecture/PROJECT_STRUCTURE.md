@@ -340,7 +340,7 @@ ChatPanel.handleSubmit
 | `cloud:knowledge:list` / `read` / `update` / `addNote` / `upload` / `delete` / `search` | invoke | 云端个人知识库条目管理、全文阅读与笔记编辑、文件入库与 FTS5 检索 |
 | `cloud:approvals:list` / `respond` / `setPolicy` / `deletePolicy` | invoke | 云端外部写操作审批队列查询、多端确认与逐工具权限覆盖管理 |
 | `cloud:subtasks:list` / `get` / `cancel` | invoke | 后台 Sub-Agent 任务列表、完整报告读取与运行中中止 |
-| `cloud:session:status` / `compact` / `setThinking` / `export` | invoke | 云端单会话上下文状态查询、手动压缩、思考档位切换与 Markdown 导出 |
+| `cloud:session:status` / `history` / `compact` / `setThinking` / `export` | invoke | 云端单会话上下文/累计用量统计查询、历史分页检索、手动压缩、思考档位切换与 Markdown 导出 |
 | `cloud:notifications:get` / `save` / `deleteSub` / `test` | invoke | 云端主动通知偏好、免打扰时段、推送设备管理与测试推送 |
 | `cloud:clientOpen` / `clientSend` / `clientClose` / `clientState` | invoke | 云端页的客户端通道（token 留在主进程） |
 | `cloud:state` / `cloud:client-frame` / `cloud:client-state` | main → renderer | 执行器状态、云端帧与通道状态 |

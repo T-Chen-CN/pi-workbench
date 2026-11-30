@@ -1234,7 +1234,7 @@ export async function createCloudServer(
         createCloudToolsExtension({ store, hub, dispatcher }),
         createCloudMemoryToolsExtension(memoryStore),
         createCloudScheduleToolsExtension(scheduler),
-        createCloudKnowledgeToolsExtension(knowledge),
+        createCloudKnowledgeToolsExtension(knowledge, { allowWrite: true }),
         createCloudSubagentToolsExtension(subagents),
         createCloudMemoryExtension(memoryStore, {
           complete: completeAuxiliary,

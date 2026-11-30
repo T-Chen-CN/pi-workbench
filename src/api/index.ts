@@ -1138,6 +1138,7 @@ export const api = {
   cloudSubtasksGet: createContractApiCall(getBridge, 'cloudSubtasksGet'),
   cloudSubtasksCancel: createContractApiCall(getBridge, 'cloudSubtasksCancel'),
   cloudSessionStatus: createContractApiCall(getBridge, 'cloudSessionStatus'),
+  cloudSessionHistory: createContractApiCall(getBridge, 'cloudSessionHistory'),
   cloudSessionCompact: createContractApiCall(getBridge, 'cloudSessionCompact'),
   cloudSessionSetThinking: createContractApiCall(getBridge, 'cloudSessionSetThinking'),
   cloudSessionExport: createContractApiCall(getBridge, 'cloudSessionExport'),

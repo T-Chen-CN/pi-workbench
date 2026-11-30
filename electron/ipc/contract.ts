@@ -534,6 +534,15 @@ export interface CloudKnowledgeUpdateInputContract {
 }
 
 /** 云端单会话控制状态契约（Personal Agent Phase 2） */
+export interface CloudSessionStatsContract {
+  tokens: number
+  input: number
+  output: number
+  cost: number
+  toolCalls: number
+  messages: number
+}
+
 export interface CloudSessionStatusContract {
   ready: boolean
   sessionId: string | null
@@ -548,6 +557,21 @@ export interface CloudSessionStatusContract {
     percent: number | null
     autoCompactPercent?: number
   }
+  stats?: CloudSessionStatsContract
+}
+
+export interface CloudSessionHistoryInputContract {
+  before?: number
+  limit?: number
+  query?: string
+}
+
+export interface CloudSessionHistoryPageContract {
+  total: number
+  messages: unknown[]
+  hasMore: boolean
+  nextBefore: number | null
+  query?: string
 }
 
 /** 云端自有客户端通知与推送订阅契约（Personal Agent Phase 1） */
@@ -1946,6 +1970,7 @@ export const IPC_INVOKE_CHANNELS = {
   cloudSubtasksGet: 'cloud:subtasks:get',
   cloudSubtasksCancel: 'cloud:subtasks:cancel',
   cloudSessionStatus: 'cloud:session:status',
+  cloudSessionHistory: 'cloud:session:history',
   cloudSessionCompact: 'cloud:session:compact',
   cloudSessionSetThinking: 'cloud:session:setThinking',
   cloudSessionExport: 'cloud:session:export',
@@ -2559,6 +2584,10 @@ export interface IpcInvokeContract {
     args: []
     result: { success: boolean; status?: CloudSessionStatusContract; error?: string }
   }
+  'cloud:session:history': {
+    args: [input?: CloudSessionHistoryInputContract]
+    result: { success: boolean; page?: CloudSessionHistoryPageContract; error?: string }
+  }
   'cloud:session:compact': {
     args: []
     result: {
@@ -3092,6 +3121,15 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:approvals:deletePolicy': z.tuple([z.string().min(1).max(256)]),
     'cloud:subtasks:get': z.tuple([z.string().min(1).max(64)]),
     'cloud:subtasks:cancel': z.tuple([z.string().min(1).max(64)]),
+    'cloud:session:history': z.tuple([
+      z
+        .object({
+          before: z.number().int().min(0).max(1_000_000).optional(),
+          limit: z.number().int().min(1).max(100).optional(),
+          query: z.string().max(256).optional(),
+        })
+        .optional(),
+    ]),
     'cloud:session:setThinking': z.tuple([
       z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
     ]),

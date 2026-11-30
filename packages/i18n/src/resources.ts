@@ -1347,6 +1347,16 @@ const zh = {
     cloudSessionExport: '导出 .md',
     cloudSessionExported: '会话已导出为 Markdown',
     cloudSessionThinkingUpdated: '思考档位已更新',
+    cloudSessionStatsSummary: '累计 {tokens}',
+    cloudSessionStatsTooltip: '输入 {input} · 输出 {output} · 工具调用 {tools} 次 · 共 {messages} 条消息',
+    cloudHistoryLoadEarlier: '加载更早历史（还有 {count} 条）',
+    cloudHistoryLoading: '正在加载更早历史…',
+    cloudHistorySearch: '搜索历史',
+    cloudHistorySearchTitle: '搜索历史对话',
+    cloudHistorySearchPlaceholder: '输入关键词检索全量历史对话（空格分隔多词）…',
+    cloudHistorySearchEmpty: '没有找到匹配的历史消息',
+    cloudHistorySearchHint: '支持检索超过 200 条首屏窗口的全部历史消息。',
+    cloudHistorySearchCount: '找到 {count} 条匹配（全会话共 {total} 条）',
 
     // 云端自有客户端主动通知与 Web Push（Phase 1）
     cloudNotificationsSection: '主动通知',
@@ -2763,6 +2773,16 @@ const en: Record<TranslationKey, string> = {
     cloudSessionExport: 'Export .md',
     cloudSessionExported: 'Session exported to Markdown',
     cloudSessionThinkingUpdated: 'Thinking level updated',
+    cloudSessionStatsSummary: 'Total {tokens}',
+    cloudSessionStatsTooltip: 'Input {input} · Output {output} · {tools} tool calls · {messages} messages',
+    cloudHistoryLoadEarlier: 'Load earlier history ({count} more)',
+    cloudHistoryLoading: 'Loading earlier history…',
+    cloudHistorySearch: 'Search history',
+    cloudHistorySearchTitle: 'Search conversation history',
+    cloudHistorySearchPlaceholder: 'Search full conversation history (space-separated keywords)…',
+    cloudHistorySearchEmpty: 'No matching messages found',
+    cloudHistorySearchHint: 'Searches across the entire session history beyond the 200-message window.',
+    cloudHistorySearchCount: '{count} match(es) out of {total} total messages',
 
     // Cloud first-party notifications & Web Push (Phase 1)
     cloudNotificationsSection: 'Notifications',

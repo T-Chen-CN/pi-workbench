@@ -27,6 +27,28 @@ import {
 } from './types'
 
 const USER_ECHO_PREFIX = 'u-'
+const MAX_CLOUD_CHAT_ROWS = 2_000
+
+/** 提取当前已加载历史消息里最早的 `h-<index>` 索引；返回 `> 0` 说明服务端仍有更早历史可向前翻页 */
+export function extractEarliestHistoryIndex(messages: readonly CloudChatRow[]): number | null {
+  for (const row of messages) {
+    const match = /^h-(\d+)$/.exec(row.id)
+    if (match) return Number(match[1])
+  }
+  return null
+}
+
+/** 将向前翻页拉回的较早历史消息去重并前置拼接到当前消息列表（保持原有顺序与最新消息上限） */
+export function prependCloudHistoryMessages(
+  existing: readonly CloudChatRow[],
+  older: readonly CloudChatRow[]
+): CloudChatRow[] {
+  if (older.length === 0) return existing.slice()
+  const existingIds = new Set(existing.map((row) => row.id))
+  const uniqueOlder = older.filter((row) => !existingIds.has(row.id))
+  if (uniqueOlder.length === 0) return existing.slice()
+  return [...uniqueOlder, ...existing].slice(-MAX_CLOUD_CHAT_ROWS)
+}
 
 function fallbackMessageId(now: number): string {
   return `m-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`
@@ -465,7 +487,7 @@ export function applyCloudFrame(
       if (index >= 0) messages[index] = { ...messages[index], ...hydrated }
       else messages.push(hydrated)
       return {
-        state: { ...base, messages: messages.slice(-400) },
+        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -509,7 +531,7 @@ export function applyCloudFrame(
         traces: [],
       })
       return {
-        state: { ...base, messages: messages.slice(-400) },
+        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -560,7 +582,7 @@ export function applyCloudFrame(
         })
       }
       return {
-        state: { ...base, messages: messages.slice(-400) },
+        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -705,7 +727,7 @@ export function applyCloudFrame(
       if (rowIndex >= 0) messages[rowIndex] = updated
       else messages.push(updated)
       return {
-        state: { ...base, messages: messages.slice(-400) },
+        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
         unreadWorthy: false,
         snapshotUnread: false,
       }

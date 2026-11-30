@@ -17,6 +17,7 @@ import {
   type CloudPairInput,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
+  type CloudSessionHistoryInputContract,
   type CloudToolApprovalActionContract,
   type CloudToolApprovalPolicyContract,
   type CloudWebSearchSaveInput,
@@ -195,6 +196,8 @@ const electronAPI: ElectronAPIContract = {
   cloudSubtasksGet: (runId: string) => invoke('cloud:subtasks:get', runId),
   cloudSubtasksCancel: (runId: string) => invoke('cloud:subtasks:cancel', runId),
   cloudSessionStatus: () => invoke('cloud:session:status'),
+  cloudSessionHistory: (input?: CloudSessionHistoryInputContract) =>
+    invoke('cloud:session:history', input),
   cloudSessionCompact: () => invoke('cloud:session:compact'),
   cloudSessionSetThinking: (level: string) => invoke('cloud:session:setThinking', level),
   cloudSessionExport: (language?: 'zh' | 'en') => invoke('cloud:session:export', language),

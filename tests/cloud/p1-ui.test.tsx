@@ -148,12 +148,35 @@ describe('CloudSessionControls (Phase 2)', () => {
       contextWindow: 128_000,
       percent: 34,
     },
+    stats: {
+      tokens: 148_000,
+      input: 120_000,
+      output: 28_000,
+      cost: 0.184,
+      toolCalls: 19,
+      messages: 62,
+    },
   }
 
-  it('displays context usage and invokes thinking, compact, and export callbacks', async () => {
+  it('displays context usage, cumulative token/cost stats, history search modal, and control callbacks', async () => {
     const onCompact = vi.fn(async () => ({ ok: true }))
     const onChangeThinking = vi.fn(async () => ({ ok: true }))
     const onExportMarkdown = vi.fn(async () => ({ ok: true }))
+    const onSearchHistory = vi.fn(async (query: string) => ({
+      total: 245,
+      hasMore: false,
+      nextBefore: null,
+      query,
+      messages: [
+        {
+          id: 'h-3',
+          role: 'assistant' as const,
+          text: '京都赏枫行程建议：清水寺与岚山。',
+          at: Date.now() - 86_400_000,
+          traces: [],
+        },
+      ],
+    }))
 
     render(
       <CloudSessionControls
@@ -163,11 +186,15 @@ describe('CloudSessionControls (Phase 2)', () => {
         onCompact={onCompact}
         onChangeThinking={onChangeThinking}
         onExportMarkdown={onExportMarkdown}
+        onSearchHistory={onSearchHistory}
       />
     )
 
     expect(screen.getByText(/34%/)).toBeTruthy()
     expect(screen.getByText(/44k \/ 128k/)).toBeTruthy()
+    const statsChip = screen.getByText(/累计 148k · \$0\.18/)
+    expect(statsChip.getAttribute('title')).toContain('输入 120k')
+    expect(statsChip.getAttribute('title')).toContain('工具调用 19 次')
 
     const select = screen.getByLabelText('思考档位') as HTMLSelectElement
     expect(select.value).toBe('medium')
@@ -184,6 +211,20 @@ describe('CloudSessionControls (Phase 2)', () => {
     fireEvent.click(screen.getByRole('button', { name: '导出 .md' }))
     await waitFor(() => {
       expect(onExportMarkdown).toHaveBeenCalledTimes(1)
+    })
+
+    // Open history search modal and query
+    fireEvent.click(screen.getByRole('button', { name: '搜索历史' }))
+    const searchInput = await screen.findByPlaceholderText(
+      '输入关键词检索全量历史对话（空格分隔多词）…'
+    )
+    fireEvent.change(searchInput, { target: { value: '京都 岚山' } })
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(onSearchHistory).toHaveBeenCalledWith('京都 岚山')
+      expect(screen.getByText(/找到 1 条匹配（全会话共 245 条）/)).toBeTruthy()
+      expect(screen.getByText(/京都赏枫行程建议/)).toBeTruthy()
     })
   })
 

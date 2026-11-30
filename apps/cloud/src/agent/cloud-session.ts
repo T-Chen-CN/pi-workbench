@@ -55,6 +55,7 @@ export const CLOUD_TOOL_NAMES = [
   'delete_schedule',
   'search_knowledge',
   'read_knowledge_doc',
+  'save_knowledge_note',
   'spawn_subtask',
   'list_subtasks',
   'get_subtask',
@@ -91,6 +92,15 @@ export interface CloudSessionDeps {
   attachments?: CloudAttachmentStore
 }
 
+export interface CloudSessionStatsView {
+  tokens: number
+  input: number
+  output: number
+  cost: number
+  toolCalls: number
+  messages: number
+}
+
 export interface CloudSessionStatusView {
   ready: boolean
   sessionId: string | null
@@ -105,6 +115,15 @@ export interface CloudSessionStatusView {
     percent: number | null
     autoCompactPercent?: number
   }
+  stats?: CloudSessionStatsView
+}
+
+export interface CloudHistoryPageResult {
+  total: number
+  messages: CloudChatMessage[]
+  hasMore: boolean
+  nextBefore: number | null
+  query?: string
 }
 
 interface PendingEvent {
@@ -187,13 +206,13 @@ export class CloudSession {
     return { ok: true }
   }
 
-  /** 会话历史 → 快照消息（唯一真相源是 JSONL，这里只做投影，含思考与工具轨迹） */
-  async history(): Promise<CloudChatMessage[]> {
+  /** 从会话 JSONL 投影当前活跃分支的全部对话消息（按稳定索引 `h-${index}` 编号） */
+  private async loadAllProjectedMessages(): Promise<CloudChatMessage[]> {
     if (!this.sessionId) return []
     const opened = await this.deps.agent.openSession(this.sessionId)
     if (!opened.success) return []
     const messages: CloudChatMessage[] = []
-    ;(opened.history ?? []).forEach((message, index) => {
+    ;(opened.history ?? []).forEach((message) => {
       if (message.role !== 'user' && message.role !== 'assistant') return
       const parts = message.parts ?? []
       let thinking = ''
@@ -216,8 +235,10 @@ export class CloudSession {
           })
         }
       }
+      // 稳定 0-based 投影序号：保证 `h-${seqIndex}` 与 `getHistoryPage(before)` 严格对齐，不受系统/自定义条目偏移影响
+      const seqIndex = messages.length
       messages.push({
-        id: `h-${index}`,
+        id: `h-${seqIndex}`,
         role: message.role,
         text: message.content,
         at: message.timestamp || this.now(),
@@ -227,7 +248,69 @@ export class CloudSession {
         ...(traces.length > 0 ? { traces: traces.slice(-30) } : {}),
       })
     })
-    return messages.slice(-200)
+    return messages
+  }
+
+  /** 会话历史 → 快照消息（唯一真相源是 JSONL，首屏快照只取最近 200 条控制帧体积） */
+  async history(): Promise<CloudChatMessage[]> {
+    const all = await this.loadAllProjectedMessages()
+    return all.slice(-200)
+  }
+
+  /**
+   * 历史消息游标分页与全文关键词检索（支持突破快照 200 条窗口回看更早对话）：
+   * - 无 `query` 时按 `before`（消息在全量投影数组中的 0-based 索引）向前翻页；
+   * - 有 `query` 时在全量消息正文与思考摘要中按多关键词不区分大小写匹配，按时间倒序返回最近 `limit` 条。
+   */
+  async getHistoryPage(options: {
+    before?: number
+    limit?: number
+    query?: string
+  } = {}): Promise<CloudHistoryPageResult> {
+    if (this.deps.ready) {
+      await this.deps.ready().catch(() => false)
+    }
+    const all = await this.loadAllProjectedMessages()
+    const total = all.length
+    const cleanQuery = typeof options.query === 'string' ? options.query.trim() : ''
+
+    if (cleanQuery) {
+      const limit = Math.min(50, Math.max(1, Math.floor(options.limit ?? 30)))
+      const terms = cleanQuery
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 8)
+      const matched: CloudChatMessage[] = []
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        const msg = all[i]
+        const haystack = `${msg.text}\n${msg.thinking ?? ''}`.toLowerCase()
+        if (terms.every((term) => haystack.includes(term))) {
+          matched.push(msg)
+          if (matched.length >= limit) break
+        }
+      }
+      return {
+        total,
+        messages: matched,
+        hasMore: false,
+        nextBefore: null,
+        query: cleanQuery,
+      }
+    }
+
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 50)))
+    const end =
+      typeof options.before === 'number' && Number.isFinite(options.before)
+        ? Math.min(total, Math.max(0, Math.floor(options.before)))
+        : total
+    const start = Math.max(0, end - limit)
+    return {
+      total,
+      messages: all.slice(start, end),
+      hasMore: start > 0,
+      nextBefore: start > 0 ? start : null,
+    }
   }
 
   // ------------------------------ 用户输入 ------------------------------
@@ -444,10 +527,13 @@ export class CloudSession {
       }
     }
     const busy = this.deps.agent.isSessionBusy(sessionId)
-    const [usageRes, settingsRes] = await Promise.all([
+    const [usageRes, settingsRes, statsRes] = await Promise.all([
       this.deps.agent.getContextUsage(sessionId).catch(() => ({ success: false as const })),
       this.deps.agent.getSessionSettings(sessionId).catch(() => ({ success: false as const })),
+      this.deps.agent.getSessionStats(sessionId).catch(() => ({ success: false as const })),
     ])
+    const stats =
+      statsRes.success && 'stats' in statsRes && statsRes.stats ? statsRes.stats : undefined
     return {
       ready: true,
       sessionId,
@@ -457,6 +543,7 @@ export class CloudSession {
       model: (settingsRes.success ? settingsRes.modelId : undefined) ?? config?.model,
       thinkingLevel: settingsRes.success ? settingsRes.thinkingLevel : undefined,
       contextUsage: usageRes.success ? usageRes.usage : undefined,
+      ...(stats ? { stats } : {}),
     }
   }
 

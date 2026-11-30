@@ -915,6 +915,35 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true, status: res.data }
   })
 
+  handleIpc(
+    'cloud:session:history',
+    async (_event, input?: { before?: number; limit?: number; query?: string }) => {
+      const params = new URLSearchParams()
+      if (typeof input?.before === 'number' && Number.isFinite(input.before)) {
+        params.set('before', String(Math.max(0, Math.floor(input.before))))
+      }
+      if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
+        params.set('limit', String(Math.min(100, Math.max(1, Math.floor(input.limit)))))
+      }
+      if (typeof input?.query === 'string' && input.query.trim()) {
+        params.set('q', input.query.trim())
+      }
+      const qs = params.toString()
+      const res = await cloudRequest('GET', `/v1/session/history${qs ? `?${qs}` : ''}`, undefined, 30_000)
+      if (!res.ok) return { success: false, error: res.error }
+      return {
+        success: true,
+        page: {
+          total: typeof res.data.total === 'number' ? res.data.total : 0,
+          messages: Array.isArray(res.data.messages) ? res.data.messages : [],
+          hasMore: Boolean(res.data.hasMore),
+          nextBefore: typeof res.data.nextBefore === 'number' ? res.data.nextBefore : null,
+          ...(typeof res.data.query === 'string' ? { query: res.data.query } : {}),
+        },
+      }
+    }
+  )
+
   handleIpc('cloud:session:compact', async () => {
     const res = await cloudRequest('POST', '/v1/session/compact', {}, 60_000)
     if (!res.ok) return { success: false, error: res.error }

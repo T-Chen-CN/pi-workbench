@@ -329,6 +329,15 @@ export interface CloudKnowledgeSearchHitItem {
   score: number
 }
 
+export interface CloudSessionStatsView {
+  tokens: number
+  input: number
+  output: number
+  cost: number
+  toolCalls: number
+  messages: number
+}
+
 export interface CloudSessionStatusView {
   ready: boolean
   sessionId: string | null
@@ -343,6 +352,15 @@ export interface CloudSessionStatusView {
     percent: number | null
     autoCompactPercent?: number
   }
+  stats?: CloudSessionStatsView
+}
+
+export interface CloudSessionHistoryPage {
+  total: number
+  messages: CloudChatRow[]
+  hasMore: boolean
+  nextBefore: number | null
+  query?: string
 }
 
 export type CloudPushSubscriptionKind = 'web_push' | 'apns' | 'fcm'
