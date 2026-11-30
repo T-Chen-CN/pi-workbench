@@ -52,6 +52,7 @@ export type {
   SessionBeforeCompactInfo,
   SessionOpenResult,
   SessionSummary,
+  SessionToolPolicy,
 } from './agent-manager.js'
 export {
   DEFAULT_PERMISSION_LEVEL,

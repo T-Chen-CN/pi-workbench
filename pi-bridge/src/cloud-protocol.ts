@@ -29,7 +29,98 @@ export const CLOUD_PROTOCOL_CAPABILITIES = [
   'attachments',
   'tool-approval',
   'subagents',
+  'multi-role',
 ] as const
+
+export const CLOUD_DEFAULT_ROLE_ID = 'default'
+export const CLOUD_MAX_ACTIVE_ROLES = 50
+export const CLOUD_ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
+
+export const CLOUD_ROLE_AVATARS = [
+  'sparkles',
+  'code',
+  'book-open',
+  'calendar',
+  'pen-tool',
+  'compass',
+  'briefcase',
+  'heart',
+  'cpu',
+  'shield',
+  'globe',
+  'layers',
+] as const
+
+export type CloudRoleAvatar = (typeof CLOUD_ROLE_AVATARS)[number]
+export type CloudRoleMemoryPolicy = 'global_plus_role' | 'role_only' | 'global_only'
+export type CloudRoleMcpMode = 'all' | 'selected' | 'none'
+
+export interface CloudRoleCapabilities {
+  webSearch: boolean
+  knowledgeRead: boolean
+  knowledgeWrite: boolean
+  memoryReadWrite: boolean
+  schedules: boolean
+  desktopDispatch: boolean
+  subagents: boolean
+  mcpMode: CloudRoleMcpMode
+  mcpServerIds?: string[]
+  allowAsSubagent: boolean
+}
+
+export const DEFAULT_CLOUD_ROLE_CAPABILITIES: CloudRoleCapabilities = {
+  webSearch: true,
+  knowledgeRead: true,
+  knowledgeWrite: true,
+  memoryReadWrite: true,
+  schedules: true,
+  desktopDispatch: true,
+  subagents: true,
+  mcpMode: 'all',
+  allowAsSubagent: false,
+}
+
+export function isValidCloudRoleId(id: string): boolean {
+  return CLOUD_ROLE_ID_RE.test(id)
+}
+
+export function isCloudRoleAvatar(value: unknown): value is CloudRoleAvatar {
+  return typeof value === 'string' && (CLOUD_ROLE_AVATARS as readonly string[]).includes(value)
+}
+
+export function normalizeCloudRoleCapabilities(
+  raw: unknown,
+  fallback: CloudRoleCapabilities = DEFAULT_CLOUD_ROLE_CAPABILITIES
+): CloudRoleCapabilities {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const mcpMode: CloudRoleMcpMode =
+    obj.mcpMode === 'all' || obj.mcpMode === 'selected' || obj.mcpMode === 'none'
+      ? obj.mcpMode
+      : fallback.mcpMode
+  const rawServerIds = Array.isArray(obj.mcpServerIds)
+    ? obj.mcpServerIds
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 128))
+        .slice(0, 64)
+    : fallback.mcpServerIds
+  return {
+    webSearch: typeof obj.webSearch === 'boolean' ? obj.webSearch : fallback.webSearch,
+    knowledgeRead:
+      typeof obj.knowledgeRead === 'boolean' ? obj.knowledgeRead : fallback.knowledgeRead,
+    knowledgeWrite:
+      typeof obj.knowledgeWrite === 'boolean' ? obj.knowledgeWrite : fallback.knowledgeWrite,
+    memoryReadWrite:
+      typeof obj.memoryReadWrite === 'boolean' ? obj.memoryReadWrite : fallback.memoryReadWrite,
+    schedules: typeof obj.schedules === 'boolean' ? obj.schedules : fallback.schedules,
+    desktopDispatch:
+      typeof obj.desktopDispatch === 'boolean' ? obj.desktopDispatch : fallback.desktopDispatch,
+    subagents: typeof obj.subagents === 'boolean' ? obj.subagents : fallback.subagents,
+    mcpMode,
+    ...(mcpMode === 'selected' ? { mcpServerIds: Array.from(new Set(rawServerIds ?? [])) } : {}),
+    allowAsSubagent:
+      typeof obj.allowAsSubagent === 'boolean' ? obj.allowAsSubagent : fallback.allowAsSubagent,
+  }
+}
 
 export type CloudProtocolCapability = (typeof CLOUD_PROTOCOL_CAPABILITIES)[number]
 
@@ -376,6 +467,7 @@ const cloudTaskSpecSchema = z
 const cloudTaskSnapshotSchema = z
   .object({
     id: idStr,
+    roleId: idStr.optional(),
     spec: cloudTaskSpecSchema,
     status: cloudTaskStatusSchema,
     idempotencyKey: z.string().max(512),
@@ -523,6 +615,7 @@ const cloudToolApprovalActionSchema = z.enum(['allow-once', 'allow-tool', 'deny'
 const cloudPendingApprovalSchema = z
   .object({
     requestId: idStr,
+    roleId: idStr.optional(),
     toolCallId: z.string().max(256),
     toolName: nonEmptyStr.max(256),
     serverId: z.string().max(128).optional(),
@@ -560,6 +653,9 @@ const cloudSubagentRunSchema = z
   .object({
     id: idStr,
     title: z.string().max(512),
+    callerRoleId: idStr.optional(),
+    targetRoleId: idStr.optional(),
+    targetRoleName: z.string().max(128).optional(),
     status: cloudSubagentStatusSchema,
     currentTool: z.string().max(256).optional(),
     turnsCount: finiteNum.optional(),
@@ -576,6 +672,48 @@ const cloudSubagentRunSchema = z
   })
   .loose()
 
+export const cloudRoleAvatarSchema = z.enum(CLOUD_ROLE_AVATARS)
+export const cloudRoleMemoryPolicySchema = z.enum(['global_plus_role', 'role_only', 'global_only'])
+export const cloudRoleCapabilitiesSchema = z
+  .object({
+    webSearch: z.boolean(),
+    knowledgeRead: z.boolean(),
+    knowledgeWrite: z.boolean(),
+    memoryReadWrite: z.boolean(),
+    schedules: z.boolean(),
+    desktopDispatch: z.boolean(),
+    subagents: z.boolean(),
+    mcpMode: z.enum(['all', 'selected', 'none']),
+    mcpServerIds: z.array(idStr).max(64).optional(),
+    allowAsSubagent: z.boolean(),
+  })
+  .loose()
+
+export const cloudRoleSummarySchema = z
+  .object({
+    id: idStr,
+    slug: nonEmptyStr.max(64),
+    name: nonEmptyStr.max(128),
+    avatar: cloudRoleAvatarSchema,
+    description: z.string().max(512),
+    isDefault: z.boolean(),
+    archived: z.boolean(),
+    sortOrder: finiteNum,
+    modelId: z.string().max(256).nullable(),
+    thinkingLevel: z.string().max(64).nullable(),
+    capabilities: cloudRoleCapabilitiesSchema,
+    memoryPolicy: cloudRoleMemoryPolicySchema,
+    knowledgeTags: z.array(z.string().max(64)).max(24),
+    status: cloudAgentStatusSchema,
+    canStopReply: z.boolean(),
+    unreadCount: finiteNum,
+    lastMessagePreview: z.string().max(400).optional(),
+    lastMessageAt: finiteNum.optional(),
+    createdAt: finiteNum,
+    updatedAt: finiteNum,
+  })
+  .loose()
+
 const cloudSnapshotSchema = z
   .object({
     serverVersion: z.string().max(128),
@@ -583,6 +721,8 @@ const cloudSnapshotSchema = z
     lastSeq: finiteNum,
     lastReadSeq: finiteNum.optional(),
     unreadCount: finiteNum.optional(),
+    activeRoleId: idStr.optional(),
+    roles: z.array(cloudRoleSummarySchema).max(200).optional(),
     cloud: cloudRuntimeStateSchema,
     messages: z.array(cloudChatMessageSchema).max(500),
     tasks: z.array(cloudTaskSnapshotSchema).max(500),
@@ -600,6 +740,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('message_start'),
+      roleId: idStr.optional(),
       messageId: nonEmptyStr.max(256),
       role: cloudChatRoleSchema,
       at: finiteNum,
@@ -608,6 +749,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('text_delta'),
+      roleId: idStr.optional(),
       messageId: nonEmptyStr.max(256),
       delta: z.string().max(200_000),
     })
@@ -615,6 +757,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('message_end'),
+      roleId: idStr.optional(),
       messageId: nonEmptyStr.max(256),
       text: z.string().max(200_000),
       at: finiteNum,
@@ -624,6 +767,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('trace'),
+      roleId: idStr.optional(),
       messageId: z.string().max(256).optional(),
       trace: z.object({ type: nonEmptyStr.max(64) }).loose(),
     })
@@ -631,6 +775,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('cloud_status'),
+      roleId: idStr.optional(),
       status: cloudAgentStatusSchema,
       error: z.string().max(8_000).optional(),
     })
@@ -650,8 +795,10 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('read_state'),
+      roleId: idStr.optional(),
       lastReadSeq: finiteNum,
       unreadCount: finiteNum,
+      roleUnreadCount: finiteNum.optional(),
       at: finiteNum,
     })
     .loose(),
@@ -677,6 +824,13 @@ const cloudEventSchema = z.discriminatedUnion('type', [
       run: cloudSubagentRunSchema,
     })
     .loose(),
+  z
+    .object({
+      type: z.literal('roles_updated'),
+      roles: z.array(cloudRoleSummarySchema).max(200),
+      at: finiteNum,
+    })
+    .loose(),
 ])
 
 /** 客户端上行帧运行时 Zod Schema（保留未知可选字段以支持前向能力扩展） */
@@ -694,6 +848,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('say'),
+      roleId: idStr.optional(),
       text: z.string().max(200_000),
       clientMessageId: z.string().max(256),
       attachmentIds: z.array(idStr).max(6).optional(),
@@ -703,6 +858,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('retry'),
+      roleId: idStr.optional(),
       clientMessageId: z.string().max(256).optional(),
     })
     .loose(),
@@ -710,6 +866,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('edit_resend'),
+      roleId: idStr.optional(),
       text: z.string().min(1).max(200_000),
       clientMessageId: z.string().max(256).optional(),
     })
@@ -718,6 +875,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('confirm_plan'),
+      roleId: idStr.optional(),
       planText: z.string().max(200_000),
       items: z
         .array(z.object({ deviceId: idStr, workspacePath: nonEmptyStr.max(1_024) }).loose())
@@ -725,13 +883,14 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
       quota: finiteNum.min(0).max(10_000),
     })
     .loose(),
-  z.object({ v: versionField, type: z.literal('stop_reply') }).loose(),
+  z.object({ v: versionField, type: z.literal('stop_reply'), roleId: idStr.optional() }).loose(),
   z.object({ v: versionField, type: z.literal('stop_task'), taskId: idStr }).loose(),
   z.object({ v: versionField, type: z.literal('close_unit'), unitId: idStr }).loose(),
   z
     .object({
       v: versionField,
       type: z.literal('mark_read'),
+      roleId: idStr.optional(),
       seq: finiteNum.optional(),
       at: finiteNum.optional(),
     })
@@ -1231,6 +1390,8 @@ export interface CloudTaskSpec {
 
 export interface CloudTaskSnapshot {
   id: string
+  /** 派发该工单的角色 ID（缺省为 'default'） */
+  roleId?: string
   spec: CloudTaskSpec
   status: CloudTaskStatus
   idempotencyKey: string
@@ -1371,6 +1532,8 @@ export type CloudToolApprovalAction = 'allow-once' | 'allow-tool' | 'deny'
 
 export interface CloudPendingApproval {
   requestId: string
+  /** 发起审批的角色 ID（缺省为 'default'） */
+  roleId?: string
   toolCallId: string
   toolName: string
   serverId?: string
@@ -1403,6 +1566,12 @@ export interface CloudSubagentStepSnapshot {
 export interface CloudSubagentRunSnapshot {
   id: string
   title: string
+  /** 派发该后台子任务的调用方角色 ID（完成后唤醒对应角色） */
+  callerRoleId?: string
+  /** 被委派执行的专家角色 ID（缺省表示内置通用研究员） */
+  targetRoleId?: string
+  /** 被委派执行的专家角色名称（UI 展示用） */
+  targetRoleName?: string
   status: CloudSubagentStatus
   currentTool?: string
   turnsCount?: number
@@ -1418,6 +1587,30 @@ export interface CloudSubagentRunSnapshot {
   finishedAt?: number
 }
 
+/** 多角色列表与运行状态摘要（WS 快照与 roles_updated 事件下发） */
+export interface CloudRoleSummary {
+  id: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatar
+  description: string
+  isDefault: boolean
+  archived: boolean
+  sortOrder: number
+  modelId: string | null
+  thinkingLevel: string | null
+  capabilities: CloudRoleCapabilities
+  memoryPolicy: CloudRoleMemoryPolicy
+  knowledgeTags: string[]
+  status: CloudAgentStatus
+  canStopReply: boolean
+  unreadCount: number
+  lastMessagePreview?: string
+  lastMessageAt?: number
+  createdAt: number
+  updatedAt: number
+}
+
 export interface CloudSnapshot {
   serverVersion: string
   protocol: typeof CLOUD_PROTOCOL_VERSION
@@ -1426,6 +1619,10 @@ export interface CloudSnapshot {
   lastReadSeq?: number
   /** 未读数：助手回复、工单终态或需决定通知（F-52 / C-03c） */
   unreadCount?: number
+  /** 快照默认激活角色 ID（缺省 'default'） */
+  activeRoleId?: string
+  /** 全部可用角色摘要列表（多角色通讯录） */
+  roles?: CloudRoleSummary[]
   cloud: CloudRuntimeState
   messages: CloudChatMessage[]
   tasks: CloudTaskSnapshot[]
@@ -1478,18 +1675,19 @@ export interface CloudAuthorizationView {
 
 /** 服务端 → 客户端的增量事件 */
 export type CloudEvent =
-  | { type: 'message_start'; messageId: string; role: CloudChatRole; at: number }
-  | { type: 'text_delta'; messageId: string; delta: string }
+  | { type: 'message_start'; roleId?: string; messageId: string; role: CloudChatRole; at: number }
+  | { type: 'text_delta'; roleId?: string; messageId: string; delta: string }
   | {
       type: 'message_end'
+      roleId?: string
       messageId: string
       text: string
       at: number
       error?: string
       attachments?: CloudAttachmentMeta[]
     }
-  | { type: 'trace'; messageId?: string; trace: AgentTraceEvent }
-  | { type: 'cloud_status'; status: CloudAgentStatus; error?: string }
+  | { type: 'trace'; roleId?: string; messageId?: string; trace: AgentTraceEvent }
+  | { type: 'cloud_status'; roleId?: string; status: CloudAgentStatus; error?: string }
   | { type: 'task'; task: CloudTaskSnapshot }
   | { type: 'device'; device: CloudDeviceSnapshot }
   | { type: 'unit'; unit: CloudUnitView }
@@ -1501,11 +1699,13 @@ export type CloudEvent =
       /** 稳定键：同一件事重复通知时去重（例如“你离开期间…”） */
       key?: string
     }
-  /** 已读状态多端同步（F-52 / C-03c） */
+  /** 已读状态多端同步（F-52 / C-03c；多角色下支持按 roleId 更新单角色未读） */
   | {
       type: 'read_state'
+      roleId?: string
       lastReadSeq: number
       unreadCount: number
+      roleUnreadCount?: number
       at: number
     }
   /** 云端外部写操作审批请求（P0-1） */
@@ -1527,6 +1727,12 @@ export type CloudEvent =
       type: 'subagent_run'
       run: CloudSubagentRunSnapshot
     }
+  /** 角色列表变更广播（创建 / 编辑 / 归档 / 删除 / 未读变更） */
+  | {
+      type: 'roles_updated'
+      roles: CloudRoleSummary[]
+      at: number
+    }
 
 // ---------------------------------------------------------------------------
 // 客户端通道（桌面端 / Web）
@@ -1537,26 +1743,28 @@ export type ClientToServerFrame =
   | ({ type: 'ack'; seq: number } & FrameBase)
   | ({
       type: 'say'
+      roleId?: string
       text: string
       clientMessageId: string
       attachmentIds?: string[]
     } & FrameBase)
-  | ({ type: 'retry'; clientMessageId?: string } & FrameBase)
-  | ({ type: 'edit_resend'; text: string; clientMessageId?: string } & FrameBase)
+  | ({ type: 'retry'; roleId?: string; clientMessageId?: string } & FrameBase)
+  | ({ type: 'edit_resend'; roleId?: string; text: string; clientMessageId?: string } & FrameBase)
   | ({
       type: 'confirm_plan'
+      roleId?: string
       /** 方案原文（自然语言，不做结构化编辑） */
       planText: string
       /** 授权范围：设备 × 仓库；用户手选，避免模型自报 */
       items: Array<{ deviceId: string; workspacePath: string }>
       quota: number
     } & FrameBase)
-  | ({ type: 'stop_reply' } & FrameBase)
+  | ({ type: 'stop_reply'; roleId?: string } & FrameBase)
   | ({ type: 'stop_task'; taskId: string } & FrameBase)
   /** F-19a：结束工作单元（回收工作树）；干净树才会真删，脏树只汇报 */
   | ({ type: 'close_unit'; unitId: string } & FrameBase)
-  /** F-52 / C-03c：客户端上报已读游标，多端同步清零未读数 */
-  | ({ type: 'mark_read'; seq?: number; at?: number } & FrameBase)
+  /** F-52 / C-03c：客户端上报已读游标，多端同步清零未读数（支持按角色单独清零） */
+  | ({ type: 'mark_read'; roleId?: string; seq?: number; at?: number } & FrameBase)
   /** C-03d：直接向运行中 / 等待回答的工单发送追加指令或回复 */
   | ({ type: 'task_message'; taskId: string; text: string; at?: number } & FrameBase)
   /** P0-1：响应云端工具审批请求 */
@@ -1709,6 +1917,8 @@ export interface CloudTaskEventPayload {
   eventId: string
   kind: CloudTaskEventKind
   taskId: string
+  /** 归属角色 ID（路由到对应角色会话） */
+  roleId?: string
   deviceId: string
   at: number
   summary: string

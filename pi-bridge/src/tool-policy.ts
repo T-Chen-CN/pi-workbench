@@ -12,6 +12,8 @@ export interface ResolveModeToolsOptions {
   isReadOnlyTool?: (name: string) => boolean
   /** 存在 allowlist 时是否允许放行已连接的 MCP 工具（仍受模式只读规则约束） */
   allowMcpTools?: boolean
+  /** 可选按工具名细粒度过滤 MCP 工具（例如多角色仅放行选定 MCP 服务器） */
+  isAllowedMcpTool?: (name: string) => boolean
 }
 
 /**
@@ -78,16 +80,22 @@ export function resolveModeTools(
 ): string[] {
   const available = registered.filter((name) => isToolAvailableOnPlatform(name, platform))
   const allow = MODE_ALLOWLIST[mode]
+  const mcpFilter = (name: string): boolean =>
+    options?.isAllowedMcpTool ? options.isAllowedMcpTool(name) : true
   const byMode = allow
     ? available.filter(
         (name) =>
           allow.includes(name) ||
-          (isMcpToolName(name) && options?.isReadOnlyTool?.(name) === true)
+          (isMcpToolName(name) && options?.isReadOnlyTool?.(name) === true && mcpFilter(name))
       )
-    : available.filter((name) => !PLAN_ONLY_TOOLS_SET.has(name))
+    : available.filter(
+        (name) => !PLAN_ONLY_TOOLS_SET.has(name) && (!isMcpToolName(name) || mcpFilter(name))
+      )
 
   if (!allowlist) return byMode
   const allowed = new Set(allowlist)
   const allowMcp = options?.allowMcpTools === true
-  return byMode.filter((name) => allowed.has(name) || (allowMcp && isMcpToolName(name)))
+  return byMode.filter(
+    (name) => allowed.has(name) || (allowMcp && isMcpToolName(name) && mcpFilter(name))
+  )
 }

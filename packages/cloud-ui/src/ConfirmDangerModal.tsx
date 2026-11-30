@@ -9,6 +9,7 @@ export interface CloudConfirmDangerModalProps {
   confirmLabel: string
   busy?: boolean
   language?: Language
+  children?: React.ReactNode
   onCancel: () => void
   onConfirm: () => Promise<void> | void
 }
@@ -20,6 +21,7 @@ export const CloudConfirmDangerModal: React.FC<CloudConfirmDangerModalProps> = (
   confirmLabel,
   busy = false,
   language = 'zh',
+  children,
   onCancel,
   onConfirm,
 }) => (
@@ -50,6 +52,7 @@ export const CloudConfirmDangerModal: React.FC<CloudConfirmDangerModalProps> = (
   >
     <div className="px-5 py-4">
       <p className="m-0 whitespace-pre-wrap break-words type-body text-ink">{description}</p>
+      {children}
     </div>
   </Modal>
 )

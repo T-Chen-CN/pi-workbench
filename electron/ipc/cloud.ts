@@ -484,7 +484,16 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   handleIpc(
     'cloud:addMemory',
-    async (_event, input: { kind?: string; content: string; tags?: string[]; pinned?: boolean }) => {
+    async (
+      _event,
+      input: {
+        kind?: string
+        content: string
+        tags?: string[]
+        pinned?: boolean
+        roleId?: string | null
+      }
+    ) => {
       const res = await cloudRequest('POST', '/v1/memories', input)
       if (!res.ok) return { success: false, error: res.error }
       return { success: true, memory: res.data.memory }
@@ -530,8 +539,13 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true, doc: res.data.doc }
   })
 
-  handleIpc('cloud:runDream', async () => {
-    const res = await cloudRequest('POST', '/v1/dreams/run', {})
+  handleIpc('cloud:runDream', async (_event, roleId?: string) => {
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
+    const res = await cloudRequest(
+      'POST',
+      '/v1/dreams/run',
+      cleanRoleId ? { roleId: cleanRoleId } : {}
+    )
     if (!res.ok) return { success: false, error: res.error }
     return { success: true, dream: res.data.dream ?? null }
   })
@@ -907,23 +921,31 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  // ------------------------------ 云端单会话控制（Phase 2） ------------------------------
+  // ------------------------------ 云端多角色会话控制（Phase 2 + Multi-Role） ------------------------------
 
-  handleIpc('cloud:session:status', async () => {
-    const res = await cloudRequest('GET', '/v1/session/status')
+  handleIpc('cloud:session:status', async (_event, roleId?: string) => {
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : ''
+    const qs = cleanRoleId ? `?roleId=${encodeURIComponent(cleanRoleId)}` : ''
+    const res = await cloudRequest('GET', `/v1/session/status${qs}`)
     if (!res.ok) return { success: false, error: res.error }
     return { success: true, status: res.data }
   })
 
   handleIpc(
     'cloud:session:history',
-    async (_event, input?: { before?: number; limit?: number; query?: string }) => {
+    async (
+      _event,
+      input?: { roleId?: string; before?: number; limit?: number; query?: string }
+    ) => {
       const params = new URLSearchParams()
+      if (typeof input?.roleId === 'string' && input.roleId.trim()) {
+        params.set('roleId', input.roleId.trim())
+      }
       if (typeof input?.before === 'number' && Number.isFinite(input.before)) {
         params.set('before', String(Math.max(0, Math.floor(input.before))))
       }
       if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
-        params.set('limit', String(Math.min(100, Math.max(1, Math.floor(input.limit)))))
+        params.set('limit', String(Math.min(200, Math.max(1, Math.floor(input.limit)))))
       }
       if (typeof input?.query === 'string' && input.query.trim()) {
         params.set('q', input.query.trim())
@@ -944,8 +966,14 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   )
 
-  handleIpc('cloud:session:compact', async () => {
-    const res = await cloudRequest('POST', '/v1/session/compact', {}, 60_000)
+  handleIpc('cloud:session:compact', async (_event, roleId?: string) => {
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
+    const res = await cloudRequest(
+      'POST',
+      '/v1/session/compact',
+      cleanRoleId ? { roleId: cleanRoleId } : {},
+      60_000
+    )
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
@@ -958,10 +986,14 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc('cloud:session:setThinking', async (_event, level: string) => {
+  handleIpc('cloud:session:setThinking', async (_event, level: string, roleId?: string) => {
     const clean = String(level ?? '').trim()
     if (!clean) return { success: false, error: 'level is required' }
-    const res = await cloudRequest('PUT', '/v1/session/thinking', { level: clean })
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
+    const res = await cloudRequest('PUT', '/v1/session/thinking', {
+      level: clean,
+      ...(cleanRoleId ? { roleId: cleanRoleId } : {}),
+    })
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
@@ -969,17 +1001,72 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc('cloud:session:export', async (_event, language?: 'zh' | 'en') => {
-    const lang = language === 'en' ? 'en' : 'zh'
-    const res = await cloudRequest('GET', `/v1/session/export?lang=${lang}`, undefined, 30_000)
-    if (!res.ok) return { success: false, error: res.error }
+  handleIpc(
+    'cloud:session:export',
+    async (_event, language?: 'zh' | 'en', roleId?: string) => {
+      const lang = language === 'en' ? 'en' : 'zh'
+      const params = new URLSearchParams({ lang })
+      if (typeof roleId === 'string' && roleId.trim()) {
+        params.set('roleId', roleId.trim())
+      }
+      const res = await cloudRequest(
+        'GET',
+        `/v1/session/export?${params.toString()}`,
+        undefined,
+        30_000
+      )
+      if (!res.ok) return { success: false, error: res.error }
+      return {
+        success: true,
+        title: typeof res.data.title === 'string' ? res.data.title : undefined,
+        filename: typeof res.data.filename === 'string' ? res.data.filename : undefined,
+        content: typeof res.data.content === 'string' ? res.data.content : '',
+      }
+    }
+  )
+
+  // ------------------------------ 云端多角色管理代理（Multi-Role Personal Agent） ------------------------------
+
+  handleIpc('cloud:roles:list', async (_event, options?: { includeArchived?: boolean }) => {
+    const qs = options?.includeArchived ? '?includeArchived=1' : ''
+    const res = await cloudRequest('GET', `/v1/roles${qs}`)
+    if (!res.ok) return { success: false, roles: [], templates: [], error: res.error }
     return {
       success: true,
-      title: typeof res.data.title === 'string' ? res.data.title : undefined,
-      filename: typeof res.data.filename === 'string' ? res.data.filename : undefined,
-      content: typeof res.data.content === 'string' ? res.data.content : '',
+      roles: Array.isArray(res.data.roles) ? res.data.roles : [],
+      templates: Array.isArray(res.data.templates) ? res.data.templates : [],
     }
   })
+
+  handleIpc('cloud:roles:create', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/roles', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, role: res.data.role }
+  })
+
+  handleIpc(
+    'cloud:roles:update',
+    async (_event, input: Record<string, unknown> & { id?: string }) => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) return { success: false, error: 'id is required' }
+      const { id: _ignored, ...payload } = input
+      const res = await cloudRequest('PUT', `/v1/roles/${encodeURIComponent(id)}`, payload)
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, role: res.data.role }
+    }
+  )
+
+  handleIpc(
+    'cloud:roles:delete',
+    async (_event, input: { id: string; deleteMemories?: boolean }) => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) return { success: false, error: 'id is required' }
+      const qs = input?.deleteMemories ? '?deleteMemories=1' : ''
+      const res = await cloudRequest('DELETE', `/v1/roles/${encodeURIComponent(id)}${qs}`)
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true }
+    }
+  )
 
   // ------------------------------ 云端通知配置与测试推送（Phase 1） ------------------------------
 

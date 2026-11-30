@@ -1146,6 +1146,13 @@ export const api = {
   cloudNotificationsSave: createContractApiCall(getBridge, 'cloudNotificationsSave'),
   cloudNotificationsDeleteSub: createContractApiCall(getBridge, 'cloudNotificationsDeleteSub'),
   cloudNotificationsTest: createContractApiCall(getBridge, 'cloudNotificationsTest'),
+  cloudRolesList: createContractApiCall(getBridge, 'cloudRolesList', {
+    fallback: () => ({ success: true, roles: [], templates: [] }),
+    onError: (error) => ({ success: false, roles: [], templates: [], error }),
+  }),
+  cloudRolesCreate: createContractApiCall(getBridge, 'cloudRolesCreate'),
+  cloudRolesUpdate: createContractApiCall(getBridge, 'cloudRolesUpdate'),
+  cloudRolesDelete: createContractApiCall(getBridge, 'cloudRolesDelete'),
   onCloudClientFrame: createContractEventSub(getBridge, 'onCloudClientFrame'),
   onCloudClientState: createContractEventSub(getBridge, 'onCloudClientState'),
 

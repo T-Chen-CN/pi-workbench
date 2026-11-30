@@ -344,6 +344,8 @@ export interface CloudMemoryItemContract {
   tags: string[]
   source: 'auto' | 'dream' | 'manual'
   pinned: boolean
+  /** 角色专属记忆 ID；null/undefined 表示全局共享记忆 */
+  roleId?: string | null
   createdAt: number
   updatedAt: number
 }
@@ -425,6 +427,8 @@ export interface CloudScheduleItemContract {
   timezone: string
   prompt: string
   executionMode?: CloudScheduleExecutionModeContract
+  /** 归属角色 ID，默认 `'default'` */
+  roleId?: string
   enabled: boolean
   lastRunAt: number | null
   nextRunAt: number | null
@@ -454,6 +458,7 @@ export interface CloudScheduleCreateInputContract {
   timezone?: string
   prompt: string
   executionMode?: CloudScheduleExecutionModeContract
+  roleId?: string
   enabled?: boolean
 }
 
@@ -466,6 +471,7 @@ export interface CloudScheduleUpdateInputContract {
   timezone?: string
   prompt?: string
   executionMode?: CloudScheduleExecutionModeContract
+  roleId?: string
   enabled?: boolean
 }
 
@@ -544,6 +550,7 @@ export interface CloudSessionStatsContract {
 }
 
 export interface CloudSessionStatusContract {
+  roleId?: string
   ready: boolean
   sessionId: string | null
   busy: boolean
@@ -561,9 +568,97 @@ export interface CloudSessionStatusContract {
 }
 
 export interface CloudSessionHistoryInputContract {
+  roleId?: string
   before?: number
   limit?: number
   query?: string
+}
+
+/** 云端多角色契约（Multi-Role Personal Agent） */
+export type CloudRoleAvatarContract =
+  | 'sparkles'
+  | 'code'
+  | 'book-open'
+  | 'calendar'
+  | 'pen-tool'
+  | 'compass'
+  | 'briefcase'
+  | 'heart'
+  | 'cpu'
+  | 'shield'
+  | 'globe'
+  | 'layers'
+
+export type CloudRoleMemoryPolicyContract = 'global_plus_role' | 'role_only' | 'global_only'
+export type CloudRoleMcpModeContract = 'all' | 'selected' | 'none'
+
+export interface CloudRoleCapabilitiesContract {
+  webSearch: boolean
+  knowledgeRead: boolean
+  knowledgeWrite: boolean
+  memoryReadWrite: boolean
+  schedules: boolean
+  desktopDispatch: boolean
+  subagents: boolean
+  mcpMode: CloudRoleMcpModeContract
+  mcpServerIds?: string[]
+  allowAsSubagent: boolean
+}
+
+export interface CloudRoleSummaryContract {
+  id: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatarContract
+  description: string
+  isDefault: boolean
+  archived: boolean
+  sortOrder: number
+  modelId: string | null
+  thinkingLevel: string | null
+  memoryPolicy: CloudRoleMemoryPolicyContract
+  knowledgeTags: string[]
+  capabilities: CloudRoleCapabilitiesContract
+  status: 'idle' | 'thinking' | 'replying' | 'error'
+  canStopReply: boolean
+  unreadCount: number
+  lastMessageAt?: number
+  lastMessagePreview?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudRoleDetailContract extends CloudRoleSummaryContract {
+  systemPrompt: string
+  sessionId?: string | null
+}
+
+export interface CloudRoleTemplateContract {
+  key: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatarContract
+  description: string
+  systemPrompt: string
+  memoryPolicy: CloudRoleMemoryPolicyContract
+  knowledgeTags: string[]
+  capabilities: CloudRoleCapabilitiesContract
+}
+
+export interface CloudRoleSaveInputContract {
+  id?: string
+  name: string
+  slug?: string
+  avatar?: CloudRoleAvatarContract
+  description?: string
+  systemPrompt?: string
+  modelId?: string | null
+  thinkingLevel?: string | null
+  memoryPolicy?: CloudRoleMemoryPolicyContract
+  knowledgeTags?: string[]
+  capabilities?: Partial<CloudRoleCapabilitiesContract>
+  archived?: boolean
+  sortOrder?: number
 }
 
 export interface CloudSessionHistoryPageContract {
@@ -635,6 +730,7 @@ export type CloudToolApprovalActionContract = 'allow-once' | 'allow-tool' | 'den
 export interface CloudPendingApprovalContract {
   requestId: string
   toolCallId: string
+  roleId?: string
   toolName: string
   serverId?: string
   serverName?: string
@@ -670,6 +766,9 @@ export interface CloudSubagentStepItemContract {
 export interface CloudSubagentRunItemContract {
   id: string
   title: string
+  callerRoleId?: string
+  targetRoleId?: string
+  targetRoleName?: string
   status: CloudSubagentStatusContract
   currentTool?: string
   turnsCount?: number
@@ -694,21 +793,22 @@ export type CloudClientState =
 
 /** 渲染层能发的客户端帧（不再新增类型：帧格式由 pi-bridge 冻结） */
 export type CloudClientOutgoingFrame =
-  | { type: 'say'; text: string; clientMessageId: string; attachmentIds?: string[] }
-  | { type: 'retry'; clientMessageId?: string }
-  | { type: 'edit_resend'; text: string; clientMessageId?: string }
+  | { type: 'say'; text: string; clientMessageId: string; attachmentIds?: string[]; roleId?: string }
+  | { type: 'retry'; clientMessageId?: string; roleId?: string }
+  | { type: 'edit_resend'; text: string; clientMessageId?: string; roleId?: string }
   | {
       type: 'confirm_plan'
       planText: string
       items: Array<{ deviceId: string; workspacePath: string }>
       quota: number
+      roleId?: string
     }
-  | { type: 'stop_reply' }
+  | { type: 'stop_reply'; roleId?: string }
   | { type: 'stop_task'; taskId: string }
   /** F-19a：结束工作单元（回收工作树）；脏树才会真的保留 */
   | { type: 'close_unit'; unitId: string }
   /** F-52 / C-03c：客户端上报已读游标 */
-  | { type: 'mark_read'; seq?: number; at?: number }
+  | { type: 'mark_read'; seq?: number; at?: number; roleId?: string }
   /** C-03d：向运行中或待回答工单发送追加指令 / 回复 */
   | { type: 'task_message'; taskId: string; text: string; at?: number }
   /** P0-1：响应云端工具审批请求 */
@@ -1978,6 +2078,10 @@ export const IPC_INVOKE_CHANNELS = {
   cloudNotificationsSave: 'cloud:notifications:save',
   cloudNotificationsDeleteSub: 'cloud:notifications:deleteSub',
   cloudNotificationsTest: 'cloud:notifications:test',
+  cloudRolesList: 'cloud:roles:list',
+  cloudRolesCreate: 'cloud:roles:create',
+  cloudRolesUpdate: 'cloud:roles:update',
+  cloudRolesDelete: 'cloud:roles:delete',
 
   // 工作台插件
   pluginsList: 'plugins:list',
@@ -2455,7 +2559,15 @@ export interface IpcInvokeContract {
     }
   }
   'cloud:addMemory': {
-    args: [input: { kind?: string; content: string; tags?: string[]; pinned?: boolean }]
+    args: [
+      input: {
+        kind?: string
+        content: string
+        tags?: string[]
+        pinned?: boolean
+        roleId?: string | null
+      },
+    ]
     result: { success: boolean; memory?: CloudMemoryItemContract; error?: string }
   }
   'cloud:updateMemory': {
@@ -2468,7 +2580,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; doc?: CloudDocItemContract; error?: string }
   }
   'cloud:runDream': {
-    args: []
+    args: [roleId?: string]
     result: { success: boolean; dream?: CloudDreamItemContract | null; error?: string }
   }
   'cloud:mcp:list': { args: []; result: CloudMcpListResult }
@@ -2581,7 +2693,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; error?: string }
   }
   'cloud:session:status': {
-    args: []
+    args: [roleId?: string]
     result: { success: boolean; status?: CloudSessionStatusContract; error?: string }
   }
   'cloud:session:history': {
@@ -2589,7 +2701,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; page?: CloudSessionHistoryPageContract; error?: string }
   }
   'cloud:session:compact': {
-    args: []
+    args: [roleId?: string]
     result: {
       success: boolean
       tokensBefore?: number
@@ -2598,11 +2710,11 @@ export interface IpcInvokeContract {
     }
   }
   'cloud:session:setThinking': {
-    args: [level: string]
+    args: [level: string, roleId?: string]
     result: { success: boolean; thinkingLevel?: string; error?: string }
   }
   'cloud:session:export': {
-    args: [language?: 'zh' | 'en']
+    args: [language?: 'zh' | 'en', roleId?: string]
     result: {
       success: boolean
       title?: string
@@ -2626,6 +2738,27 @@ export interface IpcInvokeContract {
   'cloud:notifications:test': {
     args: [subscriptionId?: string]
     result: { success: boolean; result?: CloudNotificationTestResultContract; error?: string }
+  }
+  'cloud:roles:list': {
+    args: [options?: { includeArchived?: boolean }]
+    result: {
+      success: boolean
+      roles: CloudRoleDetailContract[]
+      templates: CloudRoleTemplateContract[]
+      error?: string
+    }
+  }
+  'cloud:roles:create': {
+    args: [input: CloudRoleSaveInputContract]
+    result: { success: boolean; role?: CloudRoleDetailContract; error?: string }
+  }
+  'cloud:roles:update': {
+    args: [input: CloudRoleSaveInputContract & { id: string }]
+    result: { success: boolean; role?: CloudRoleDetailContract; error?: string }
+  }
+  'cloud:roles:delete': {
+    args: [input: { id: string; deleteMemories?: boolean }]
+    result: { success: boolean; error?: string }
   }
 
   // 工作台插件
@@ -3054,6 +3187,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         timezone: z.string().max(64).optional(),
         prompt: z.string().min(1).max(4000),
         executionMode: z.enum(['main', 'subagent']).optional(),
+        roleId: z.string().min(1).max(64).optional(),
         enabled: z.boolean().optional(),
       }),
     ]),
@@ -3067,6 +3201,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         timezone: z.string().max(64).optional(),
         prompt: z.string().min(1).max(4000).optional(),
         executionMode: z.enum(['main', 'subagent']).optional(),
+        roleId: z.string().min(1).max(64).optional(),
         enabled: z.boolean().optional(),
       }),
     ]),
@@ -3124,14 +3259,16 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:session:history': z.tuple([
       z
         .object({
+          roleId: z.string().min(1).max(64).optional(),
           before: z.number().int().min(0).max(1_000_000).optional(),
-          limit: z.number().int().min(1).max(100).optional(),
+          limit: z.number().int().min(1).max(200).optional(),
           query: z.string().max(256).optional(),
         })
         .optional(),
     ]),
     'cloud:session:setThinking': z.tuple([
       z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+      z.string().min(1).max(64).optional(),
     ]),
     'cloud:notifications:save': z.tuple([
       z.object({
@@ -3148,6 +3285,102 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:notifications:deleteSub': z.tuple([z.string().min(1).max(64)]),
+    'cloud:roles:create': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64).optional(),
+        name: z.string().trim().min(1).max(80),
+        slug: z.string().max(64).optional(),
+        avatar: z
+          .enum([
+            'sparkles',
+            'code',
+            'book-open',
+            'calendar',
+            'pen-tool',
+            'compass',
+            'briefcase',
+            'heart',
+            'cpu',
+            'shield',
+            'globe',
+            'layers',
+          ])
+          .optional(),
+        description: z.string().max(400).optional(),
+        systemPrompt: z.string().max(40_000).optional(),
+        modelId: z.string().max(256).nullable().optional(),
+        thinkingLevel: z.string().max(32).nullable().optional(),
+        memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
+        knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        capabilities: z
+          .object({
+            webSearch: z.boolean().optional(),
+            knowledgeRead: z.boolean().optional(),
+            knowledgeWrite: z.boolean().optional(),
+            memoryReadWrite: z.boolean().optional(),
+            schedules: z.boolean().optional(),
+            desktopDispatch: z.boolean().optional(),
+            subagents: z.boolean().optional(),
+            mcpMode: z.enum(['all', 'selected', 'none']).optional(),
+            mcpServerIds: z.array(z.string().max(64)).max(64).optional(),
+            allowAsSubagent: z.boolean().optional(),
+          })
+          .optional(),
+        archived: z.boolean().optional(),
+        sortOrder: z.number().int().min(0).max(10_000).optional(),
+      }),
+    ]),
+    'cloud:roles:update': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64),
+        name: z.string().trim().min(1).max(80),
+        slug: z.string().max(64).optional(),
+        avatar: z
+          .enum([
+            'sparkles',
+            'code',
+            'book-open',
+            'calendar',
+            'pen-tool',
+            'compass',
+            'briefcase',
+            'heart',
+            'cpu',
+            'shield',
+            'globe',
+            'layers',
+          ])
+          .optional(),
+        description: z.string().max(400).optional(),
+        systemPrompt: z.string().max(40_000).optional(),
+        modelId: z.string().max(256).nullable().optional(),
+        thinkingLevel: z.string().max(32).nullable().optional(),
+        memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
+        knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        capabilities: z
+          .object({
+            webSearch: z.boolean().optional(),
+            knowledgeRead: z.boolean().optional(),
+            knowledgeWrite: z.boolean().optional(),
+            memoryReadWrite: z.boolean().optional(),
+            schedules: z.boolean().optional(),
+            desktopDispatch: z.boolean().optional(),
+            subagents: z.boolean().optional(),
+            mcpMode: z.enum(['all', 'selected', 'none']).optional(),
+            mcpServerIds: z.array(z.string().max(64)).max(64).optional(),
+            allowAsSubagent: z.boolean().optional(),
+          })
+          .optional(),
+        archived: z.boolean().optional(),
+        sortOrder: z.number().int().min(0).max(10_000).optional(),
+      }),
+    ]),
+    'cloud:roles:delete': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64),
+        deleteMemories: z.boolean().optional(),
+      }),
+    ]),
   }
 }
 

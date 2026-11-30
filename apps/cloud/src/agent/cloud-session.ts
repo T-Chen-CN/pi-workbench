@@ -9,9 +9,10 @@
  * 但云端工具全是只读查询与派活，被 auto 放行即可。
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   buildTaskEventMessage,
+  CLOUD_DEFAULT_ROLE_ID,
   CLOUD_EVENT_THROTTLE_MS,
   CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
   CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
@@ -30,7 +31,7 @@ import {
 import type { AgentManager } from 'pi-bridge'
 import type { ChatImageInput } from 'pi-bridge/images'
 import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
-import type { CloudStore } from '../store/store.js'
+import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 import type { AuthorizationRecord } from '../tasks/authorization.js'
@@ -56,6 +57,7 @@ export const CLOUD_TOOL_NAMES = [
   'search_knowledge',
   'read_knowledge_doc',
   'save_knowledge_note',
+  'list_roles',
   'spawn_subtask',
   'list_subtasks',
   'get_subtask',
@@ -63,6 +65,18 @@ export const CLOUD_TOOL_NAMES = [
 ] as const
 
 export interface CloudSessionDeps {
+  /** 本会话归属的角色 ID（缺省 'default'） */
+  roleId?: string
+  /** 本角色专属的 JSONL 落盘目录（新建角色在 `roles/<roleId>/sessions`，default 沿用 `agent/sessions`） */
+  resolveSessionDir?: () => string
+  /** 读取当前角色的最新持久化配置 */
+  getRole?: () => CloudRoleRecord | null
+  /** 在调用 `agent.openSession` / `createSession` 前预登记 `sessionId -> roleId`，避免扩展加载竞态 */
+  onBeforeBindSession?: (sessionId: string) => void
+  /** 会话首次创建或切换 sessionId 后回写 SQLite + `role.json` */
+  onSessionBound?: (sessionId: string) => Promise<void> | void
+  /** 每次读写活动回调（供 CloudSessionPool 更新 LRU 活跃时间戳） */
+  onActivity?: () => void
   agent: AgentManager
   store: CloudStore
   hub: Hub
@@ -132,8 +146,13 @@ interface PendingEvent {
 }
 
 export class CloudSession {
+  readonly roleId: string
   private status: CloudAgentStatus = 'idle'
   private sessionId: string | null = null
+  private unsubscribeTrace: (() => void) | null = null
+  private pendingRoleApply = false
+  private lastPreview: string | undefined
+  private lastMessageAt: number | undefined
   private streamingMessageId: string | null = null
   private streamingText = ''
   private pending = new Map<string, PendingEvent>()
@@ -147,6 +166,7 @@ export class CloudSession {
   private readonly traceCoalescer: StreamCoalescer<AgentTraceEvent>
 
   constructor(private readonly deps: CloudSessionDeps) {
+    this.roleId = deps.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
     this.traceCoalescer = createStreamCoalescer<AgentTraceEvent>(
       (events) => this.emitCoalescedTraces(events),
       {
@@ -161,14 +181,31 @@ export class CloudSession {
     return this.deps.now?.() ?? Date.now()
   }
 
+  private recordMessagePreview(text: string, at: number): void {
+    const cleaned = text.replace(/\s+/g, ' ').trim()
+    if (!cleaned) return
+    this.lastPreview = cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned
+    this.lastMessageAt = at
+  }
+
+  getLastMessageMeta(): { preview?: string; at?: number } {
+    return {
+      ...(this.lastPreview ? { preview: this.lastPreview } : {}),
+      ...(this.lastMessageAt !== undefined ? { at: this.lastMessageAt } : {}),
+    }
+  }
+
   runtimeState(): CloudRuntimeState {
     const busy = this.sessionId ? this.deps.agent.isSessionBusy(this.sessionId) : false
     const config = this.deps.store.getCloudConfig()
+    const role = this.deps.getRole?.()
     return {
       status: this.status,
       canStopReply: busy,
       error: this.error,
-      model: config ? { provider: config.providerId, id: config.model } : undefined,
+      model: config
+        ? { provider: config.providerId, id: role?.modelId || config.model }
+        : undefined,
     }
   }
 
@@ -176,7 +213,7 @@ export class CloudSession {
     return this.sessionId
   }
 
-  /** 是否正在跑一轮；配置轮换要等它为 false（F-13：不许打断进行中的轮次） */
+  /** 是否正在跑一轮；配置轮换与 LRU 回收要等它为 false（F-13：不许打断进行中的轮次） */
   isBusy(): boolean {
     return this.sessionId ? this.deps.agent.isSessionBusy(this.sessionId) : false
   }
@@ -187,23 +224,139 @@ export class CloudSession {
   }
 
   /**
-   * 打开（或继续）唯一会话。
-   * `initialize()` 会无条件 `continueRecent()`，所以这里直接用它的结果：单会话模型下
-   * 重启后继续最近会话就是正确语义。
+   * 打开（或创建并续上）本角色独立会话：
+   * - 若角色已持久化 `sessionId`，按角色独立 `sessionDir` 打开原 JSONL；
+   * - 否则：`default` 角色走 `continueRecent()` 接管既有线上历史，自定义角色在 `roles/<roleId>/sessions/` 下创建独立新 JSONL；
+   * - 创建/打开前先预登记 `sessionId -> roleId`，确保扩展工厂与工具策略在初始化首帧即精准命中本角色。
    */
   async open(): Promise<{ ok: boolean; error?: string }> {
-    const opened = await this.deps.agent.openSession()
+    this.deps.onActivity?.()
+    const role = this.deps.getRole?.()
+    const sessionDir = this.deps.resolveSessionDir?.()
+    const openOpts = sessionDir ? { sessionDir } : undefined
+    let opened: Awaited<ReturnType<AgentManager['openSession']>> | null = null
+
+    if (role?.sessionId) {
+      this.deps.onBeforeBindSession?.(role.sessionId)
+      const attempt = await this.deps.agent.openSession(role.sessionId, openOpts)
+      if (attempt.success && attempt.session) {
+        opened = attempt
+      } else {
+        this.deps.logger.warn(
+          `[cloud] stored session ${role.sessionId} for role "${this.roleId}" not found, creating fresh session`
+        )
+      }
+    }
+
+    if (!opened) {
+      if (this.roleId === CLOUD_DEFAULT_ROLE_ID) {
+        opened = await this.deps.agent.openSession(undefined, openOpts)
+      } else {
+        const freshId = randomUUID()
+        this.deps.onBeforeBindSession?.(freshId)
+        opened = await this.deps.agent.createSession(undefined, {
+          ...(sessionDir ? { sessionDir } : {}),
+          sessionId: freshId,
+        })
+      }
+    }
+
     if (!opened.success || !opened.session) {
-      this.error = opened.error ?? 'Unable to open the cloud session.'
+      this.error = opened.error ?? `Unable to open cloud session for role "${this.roleId}".`
       return { ok: false, error: this.error }
     }
+
+    this.unsubscribeTrace?.()
+    this.unsubscribeTrace = null
     this.sessionId = opened.session.id
-    await this.deps.agent.subscribeTrace(this.sessionId, (event) =>
+    this.deps.onBeforeBindSession?.(this.sessionId)
+    if (!role || role.sessionId !== this.sessionId) {
+      await this.deps.onSessionBound?.(this.sessionId)
+    }
+
+    const unsub = await this.deps.agent.subscribeTrace(this.sessionId, (event) =>
       this.onTrace(event)
     )
+    if (typeof unsub === 'function') {
+      this.unsubscribeTrace = unsub
+    }
+
+    await this.applyRoleSettingsInternal()
+
+    if (opened.history && opened.history.length > 0) {
+      for (let i = opened.history.length - 1; i >= 0; i -= 1) {
+        const msg = opened.history[i]
+        if ((msg.role === 'user' || msg.role === 'assistant') && msg.content?.trim()) {
+          this.recordMessagePreview(msg.content, msg.timestamp || this.now())
+          break
+        }
+      }
+    }
+
     this.status = 'idle'
-    this.deps.logger.info(`[cloud] session ready: ${this.sessionId}`)
+    this.deps.logger.info(`[cloud] session ready (role=${this.roleId}): ${this.sessionId}`)
     return { ok: true }
+  }
+
+  /** 应用本角色最新模型、思考档位与工具白名单（若当前忙碌则挂起至本轮结束生效） */
+  async applyRoleSettings(): Promise<void> {
+    if (!this.sessionId) return
+    if (this.deps.agent.isSessionBusy(this.sessionId)) {
+      this.pendingRoleApply = true
+      return
+    }
+    this.pendingRoleApply = false
+    await this.applyRoleSettingsInternal()
+  }
+
+  private async applyRoleSettingsInternal(): Promise<void> {
+    const sessionId = this.sessionId
+    if (!sessionId) return
+    const role = this.deps.getRole?.()
+    const config = this.deps.store.getCloudConfig()
+    if (typeof this.deps.agent.applySessionToolPolicy === 'function') {
+      this.deps.agent.applySessionToolPolicy(sessionId)
+    }
+    const targetModelId = role?.modelId?.trim() || config?.model
+    if (targetModelId && typeof this.deps.agent.setSessionModel === 'function') {
+      const res = await this.deps.agent.setSessionModel(sessionId, targetModelId).catch(() => ({
+        success: false,
+      }))
+      if (!res.success && role?.modelId && config?.model && role.modelId !== config.model) {
+        // 角色覆盖模型在当前供应商不可用时静默回落全局默认模型
+        await this.deps.agent.setSessionModel(sessionId, config.model).catch(() => undefined)
+      }
+    }
+    if (role?.thinkingLevel?.trim() && typeof this.deps.agent.setSessionThinking === 'function') {
+      await this.deps.agent.setSessionThinking(sessionId, role.thinkingLevel.trim()).catch(() => undefined)
+    }
+  }
+
+  /** 卸载内存会话控制器（LRU 回收或运行时重启前使用；JSONL 完整保留在磁盘上） */
+  async close(): Promise<void> {
+    this.traceCoalescer.flush()
+    this.unsubscribeTrace?.()
+    this.unsubscribeTrace = null
+    const id = this.sessionId
+    this.sessionId = null
+    this.streamingMessageId = null
+    this.streamingText = ''
+    this.interactiveTurn = false
+    this.status = 'idle'
+    if (id && typeof this.deps.agent.closeSession === 'function') {
+      await this.deps.agent.closeSession(id).catch(() => undefined)
+    }
+  }
+
+  /** 标记底层 AgentManager 已销毁（无需再调 closeSession，仅清空本地运行态句柄） */
+  detachAfterAgentDispose(): void {
+    this.unsubscribeTrace?.()
+    this.unsubscribeTrace = null
+    this.sessionId = null
+    this.streamingMessageId = null
+    this.streamingText = ''
+    this.interactiveTurn = false
+    this.status = 'idle'
   }
 
   /** 从会话 JSONL 投影当前活跃分支的全部对话消息（按稳定索引 `h-${index}` 编号） */
@@ -472,13 +625,23 @@ export class CloudSession {
     clientMessageId: string,
     attachments?: CloudAttachmentMeta[]
   ): void {
-    const messageId = `u-${clientMessageId || this.now()}`
-    this.deps.hub.publish({ type: 'message_start', messageId, role: 'user', at: this.now() })
+    const at = this.now()
+    this.deps.onActivity?.()
+    this.recordMessagePreview(body, at)
+    const messageId = `u-${clientMessageId || at}`
+    this.deps.hub.publish({
+      type: 'message_start',
+      roleId: this.roleId,
+      messageId,
+      role: 'user',
+      at,
+    })
     this.deps.hub.publish({
       type: 'message_end',
+      roleId: this.roleId,
       messageId,
       text: body,
-      at: this.now(),
+      at,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
     })
   }
@@ -494,7 +657,12 @@ export class CloudSession {
     })
     if (!result.success) {
       this.error = result.error
-      this.deps.hub.publish({ type: 'cloud_status', status: 'error', error: result.error })
+      this.deps.hub.publish({
+        type: 'cloud_status',
+        roleId: this.roleId,
+        status: 'error',
+        error: result.error,
+      })
     }
     this.endTurn(result.success ? 'idle' : 'error')
   }
@@ -780,8 +948,9 @@ export class CloudSession {
               .join(' -> ')
           : ''
       const hasPartialFindings = run.status !== 'completed' && Boolean(run.summary || run.report)
+      const specialistLabel = run.targetRoleName ? ` · role=${run.targetRoleName}` : ''
       headerLines.push(
-        `- [${run.id}] "${run.title}" · status=${run.status} · turns=${run.turnsCount ?? 0} · tools=${run.toolCallsCount}${run.knowledgeDocId ? ` · kb=${run.knowledgeDocId}` : ''}${run.scheduleId ? ` · schedule=${run.scheduleId}` : ''}`
+        `- [${run.id}] "${run.title}"${specialistLabel} · status=${run.status} · turns=${run.turnsCount ?? 0} · tools=${run.toolCallsCount}${run.knowledgeDocId ? ` · kb=${run.knowledgeDocId}` : ''}${run.scheduleId ? ` · schedule=${run.scheduleId}` : ''}`
       )
       if (stepTraceSummary) {
         headerLines.push(`  steps: ${stepTraceSummary}`)
@@ -1006,8 +1175,9 @@ export class CloudSession {
   // ------------------------------ 内部 ------------------------------
 
   private beginTurn(): void {
+    this.deps.onActivity?.()
     this.status = 'thinking'
-    this.deps.hub.publish({ type: 'cloud_status', status: 'thinking' })
+    this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status: 'thinking' })
   }
 
   private endTurn(status: CloudAgentStatus): void {
@@ -1016,7 +1186,11 @@ export class CloudSession {
     if (this.streamingMessageId) this.finishStreamingMessage()
     this.interactiveTurn = false
     this.status = status
-    this.deps.hub.publish({ type: 'cloud_status', status })
+    this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status })
+    if (this.pendingRoleApply) {
+      this.pendingRoleApply = false
+      void this.applyRoleSettingsInternal().catch(() => undefined)
+    }
   }
 
   /** 流式：经有序合帧器合并 50ms 内的 text_delta / thinking_delta，保护 2000 条 WS outbox */
@@ -1033,9 +1207,10 @@ export class CloudSession {
           this.streamingMessageId = `msg-${this.now()}-${Math.random().toString(36).slice(2, 8)}`
           this.streamingText = ''
           this.status = 'replying'
-          this.deps.hub.publish({ type: 'cloud_status', status: 'replying' })
+          this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status: 'replying' })
           this.deps.hub.publish({
             type: 'message_start',
+            roleId: this.roleId,
             messageId: this.streamingMessageId,
             role: 'assistant',
             at: this.now(),
@@ -1044,6 +1219,7 @@ export class CloudSession {
         this.streamingText += event.delta
         this.deps.hub.publish({
           type: 'text_delta',
+          roleId: this.roleId,
           messageId: this.streamingMessageId,
           delta: event.delta,
         })
@@ -1052,11 +1228,12 @@ export class CloudSession {
 
       if (event.type === 'thinking_delta' && this.status === 'idle') {
         this.status = 'thinking'
-        this.deps.hub.publish({ type: 'cloud_status', status: 'thinking' })
+        this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status: 'thinking' })
       }
       // 思考与工具调用合并后作为有序 trace 帧下发，由桌面云端页与 Web 端折叠渲染（F-45）
       this.deps.hub.publish({
         type: 'trace',
+        roleId: this.roleId,
         messageId: this.streamingMessageId ?? undefined,
         trace: event,
       })
@@ -1067,11 +1244,14 @@ export class CloudSession {
     this.traceCoalescer.flush()
     const id = this.streamingMessageId
     if (!id) return
+    const at = this.now()
+    this.recordMessagePreview(this.streamingText, at)
     this.deps.hub.publish({
       type: 'message_end',
+      roleId: this.roleId,
       messageId: id,
       text: this.streamingText,
-      at: this.now(),
+      at,
     })
     this.streamingMessageId = null
     this.streamingText = ''

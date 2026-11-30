@@ -442,6 +442,7 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
       expect([...tools.keys()].sort()).toEqual([
         'cancel_subtask',
         'get_subtask',
+        'list_roles',
         'list_subtasks',
         'spawn_subtask',
       ])

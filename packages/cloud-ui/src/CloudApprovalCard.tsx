@@ -2,10 +2,11 @@ import React, { useEffect, useState } from 'react'
 import { AlertTriangle, Check, ShieldAlert, ShieldCheck, X } from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import { Button, Caption, DataText, Input, StatusText } from '@pi-workbench/ui'
-import type { CloudPendingApprovalRow, CloudToolApprovalAction } from './types'
+import type { CloudPendingApprovalRow, CloudRoleSummaryRow, CloudToolApprovalAction } from './types'
 
 export interface CloudApprovalCardProps {
   approval: CloudPendingApprovalRow
+  roles?: CloudRoleSummaryRow[]
   language?: Language
   onRespond: (
     requestId: string,
@@ -27,6 +28,7 @@ function formatCountdown(ms: number): string {
  */
 export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
   approval,
+  roles = [],
   language = 'zh',
   onRespond,
 }) => {
@@ -73,6 +75,13 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
             <ShieldAlert size={15} className="flex-shrink-0 text-warning" aria-hidden="true" />
           )}
           <span className="type-label text-ink">{t('cloudApprovalTitle')}</span>
+          {approval.roleId && approval.roleId !== 'default' && (
+            <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
+              {t('cloudRolesApprovalFrom', {
+                name: roles.find((r) => r.id === approval.roleId)?.name ?? approval.roleId,
+              })}
+            </Caption>
+          )}
           {approval.serverName && (
             <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-ink-muted">
               {approval.serverName}

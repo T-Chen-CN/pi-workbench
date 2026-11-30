@@ -221,6 +221,11 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="type-label text-ink">{run.title}</span>
+                        {run.targetRoleName && (
+                          <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
+                            {t('cloudRolesSubagentVia', { name: run.targetRoleName })}
+                          </Caption>
+                        )}
                         <StatusText tone={subtaskStatusTone(run.status)} dot>
                           {subtaskStatusLabel(run.status, t)}
                         </StatusText>

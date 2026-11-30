@@ -8,8 +8,16 @@
 
 import { randomBytes, timingSafeEqual } from 'crypto'
 import {
+  CLOUD_DEFAULT_ROLE_ID,
+  CLOUD_MAX_ACTIVE_ROLES,
   cloudToolApprovalPolicySchema,
+  isCloudRoleAvatar,
   isMcpToolName,
+  isValidCloudRoleId,
+  normalizeCloudRoleCapabilities,
+  type CloudRoleAvatar,
+  type CloudRoleMemoryPolicy,
+  type CloudRoleSummary,
   type CloudSnapshot,
   type CloudWorkspaceInfo,
   type McpServerConfig,
@@ -62,6 +70,18 @@ import {
   type AuthorizationRecord,
 } from '../tasks/authorization.js'
 import type { CloudSession } from '../agent/cloud-session.js'
+import type { CloudSessionPool } from '../agent/session-pool.js'
+import {
+  CLOUD_ROLE_TEMPLATES,
+  allocateRoleId,
+  sanitizeRoleSlug,
+} from '../roles/role-policy.js'
+import {
+  deleteRoleFiles,
+  readRoleSoulFromDisk,
+  writeRoleFiles,
+} from '../roles/role-files.js'
+import type { CloudRoleRecord } from '../store/store.js'
 import {
   CLOUD_DOC_MAX_BYTES,
   isWhitelistedDocName,
@@ -111,6 +131,12 @@ export interface RouteDeps {
   store: CloudStore
   dispatcher: TaskDispatcher
   session: CloudSession
+  /** 多角色会话池（缺省时退回单会话 session，兼容仅测单会话 HTTP 的单测） */
+  sessionPool?: CloudSessionPool
+  /** 角色列表汇总回调（含实时状态与单角色未读数） */
+  listRoleSummaries?: (includeArchived?: boolean) => CloudRoleSummary[]
+  /** 角色增删改后广播 roles_updated 事件 */
+  onRolesChanged?: () => void
   loginLimiter: AttemptLimiter
   pairLimiter: AttemptLimiter
   snapshot: () => Promise<CloudSnapshot>
@@ -124,12 +150,15 @@ export interface RouteDeps {
   onWorkspacesUpdated?: (deviceId: string) => void
   /** 管理员登出后立即断开在线 Web 客户端 WS */
   onLogout?: () => void
-  /** 客户端上报已读游标（F-52 / C-03c） */
-  onMarkRead?: (seq?: number) => Promise<{ lastReadSeq: number; unreadCount: number }>
+  /** 客户端上报已读游标（F-52 / C-03c；多角色支持按 roleId 清零） */
+  onMarkRead?: (
+    seq?: number,
+    roleId?: string
+  ) => Promise<{ lastReadSeq: number; unreadCount: number; roleId?: string; roleUnreadCount?: number }>
   /** 云端记忆与留存文档存储（C-03a） */
   memoryStore?: CloudMemoryStore
-  /** 手动触发一次梦境整理（F-41 / C-03a） */
-  onRunDream?: () => Promise<CloudDreamRecord | null>
+  /** 手动触发一次梦境整理（F-41 / C-03a；可选指定 roleId） */
+  onRunDream?: (roleId?: string | null) => Promise<CloudDreamRecord | null>
   /** 获取云端 Agent 当前已连接的 MCP 运行期状态（Phase F） */
   getMcpStatuses?: () => McpServerStatus[]
   /** 云端 MCP 配置变更通知（空闲立即热重载，忙时延后到下一轮边界） */
@@ -593,9 +622,12 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/read', async (ctx) => {
     requireUser(ctx)
-    const body = await ctx.json<{ seq?: number }>().catch(() => ({}) as { seq?: number })
+    const body = await ctx
+      .json<{ seq?: number; roleId?: string }>()
+      .catch(() => ({}) as { seq?: number; roleId?: string })
     const seq = typeof body.seq === 'number' && Number.isFinite(body.seq) ? body.seq : undefined
-    if (deps.onMarkRead) return deps.onMarkRead(seq)
+    const roleId = typeof body.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : undefined
+    if (deps.onMarkRead) return deps.onMarkRead(seq, roleId)
     const now = Date.now()
     const nextSeq = Math.max(0, Math.floor(seq ?? 0))
     await deps.store.setReadState(nextSeq, now)
@@ -671,7 +703,13 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.get('/v1/memories', (ctx) => {
     requireUser(ctx)
-    return { memories: requireMemoryStore().listMemories() }
+    const rawScope = ctx.url.searchParams.get('scope') ?? 'all'
+    const scope: 'all' | 'global' | 'role' | 'global_plus_role' =
+      rawScope === 'global' || rawScope === 'role' || rawScope === 'global_plus_role'
+        ? rawScope
+        : 'all'
+    const roleId = ctx.url.searchParams.get('roleId')?.trim() || undefined
+    return { memories: requireMemoryStore().listMemories({ scope, roleId }) }
   })
 
   router.post('/v1/memories', async (ctx) => {
@@ -681,14 +719,21 @@ export function buildRouter(deps: RouteDeps): Router {
       content?: string
       tags?: string[]
       pinned?: boolean
+      roleId?: string | null
     }>()
     const content = String(body.content ?? '').trim()
     if (!content) throw new HttpError(400, 'content is required')
+    const roleId =
+      typeof body.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : null
+    if (roleId && !deps.store.getRole(roleId)) {
+      throw new HttpError(400, `Unknown role: ${roleId}`)
+    }
     const item = await requireMemoryStore().addMemory({
       kind: body.kind,
       content,
       tags: body.tags,
       pinned: body.pinned,
+      roleId,
       source: 'manual',
     })
     return { memory: item }
@@ -701,7 +746,11 @@ export function buildRouter(deps: RouteDeps): Router {
       content?: string
       tags?: string[]
       pinned?: boolean
+      roleId?: string | null
     }>()
+    if (typeof body.roleId === 'string' && body.roleId.trim() && !deps.store.getRole(body.roleId.trim())) {
+      throw new HttpError(400, `Unknown role: ${body.roleId.trim()}`)
+    }
     try {
       const updated = await requireMemoryStore().updateMemory(ctx.params.id, body)
       if (!updated) throw new HttpError(404, 'Memory not found')
@@ -743,6 +792,20 @@ export function buildRouter(deps: RouteDeps): Router {
     if (typeof body.content !== 'string') throw new HttpError(400, 'content must be a string')
     try {
       const doc = await requireMemoryStore().writeDoc(name, body.content)
+      // 向后兼容：通过旧版文档页编辑 SOUL.md 时同步回写默认主管家角色人设与磁盘文件
+      if (name === 'SOUL.md') {
+        const defaultRole = deps.store.getRole(CLOUD_DEFAULT_ROLE_ID)
+        if (defaultRole) {
+          const nextRole: CloudRoleRecord = {
+            ...defaultRole,
+            systemPrompt: body.content,
+            updatedAt: Date.now(),
+          }
+          deps.store.upsertRole(nextRole)
+          await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, nextRole).catch(() => undefined)
+          deps.onRolesChanged?.()
+        }
+      }
       return { doc }
     } catch (error) {
       throw new HttpError(400, error instanceof Error ? error.message : 'Failed to write document')
@@ -757,7 +820,16 @@ export function buildRouter(deps: RouteDeps): Router {
   router.post('/v1/dreams/run', async (ctx) => {
     requireUser(ctx)
     if (!deps.onRunDream) throw new HttpError(503, 'Dream runner unavailable')
-    const dream = await deps.onRunDream()
+    const body = await ctx
+      .json<{ roleId?: string | null }>(4 * 1024)
+      .catch(() => ({}) as { roleId?: string | null })
+    const roleId =
+      body.roleId === undefined
+        ? undefined
+        : typeof body.roleId === 'string' && body.roleId.trim()
+          ? body.roleId.trim()
+          : null
+    const dream = await deps.onRunDream(roleId)
     return { ok: true, dream }
   })
 
@@ -1171,17 +1243,314 @@ export function buildRouter(deps: RouteDeps): Router {
     return { ok: true }
   })
 
-  // ------------------------------ 云端单会话控制（压缩 / 思考档位 / 导出 · Phase 2） ------------------------------
+  // ------------------------------ 云端角色管理（Personal Agent Multi-Role） ------------------------------
 
   const ALLOWED_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
+  const normalizeKnowledgeTags = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const item of raw) {
+      if (typeof item !== 'string') continue
+      const clean = item.trim().slice(0, 32)
+      if (!clean) continue
+      const key = clean.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(clean)
+      if (out.length >= 20) break
+    }
+    return out
+  }
+
+  const normalizeRoleMemoryPolicy = (raw: unknown, fallback: CloudRoleMemoryPolicy = 'global_plus_role'): CloudRoleMemoryPolicy =>
+    raw === 'role_only' || raw === 'global_only' || raw === 'global_plus_role' ? raw : fallback
+
+  const serializeRoleDetail = async (role: CloudRoleRecord, summary?: CloudRoleSummary) => {
+    const soulText = await readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
+    return {
+      ...(summary ?? {
+        id: role.id,
+        slug: role.slug,
+        name: role.name,
+        avatar: role.avatar,
+        description: role.description,
+        isDefault: role.isDefault,
+        archived: role.archived,
+        sortOrder: role.sortOrder,
+        modelId: role.modelId,
+        thinkingLevel: role.thinkingLevel,
+        capabilities: role.capabilities,
+        memoryPolicy: role.memoryPolicy,
+        knowledgeTags: role.knowledgeTags,
+        status: 'idle' as const,
+        canStopReply: false,
+        unreadCount: 0,
+        createdAt: role.createdAt,
+        updatedAt: role.updatedAt,
+      }),
+      systemPrompt: soulText,
+      sessionId: role.sessionId,
+    }
+  }
+
+  const resolveRoleSession = (rawRoleId?: string | null): CloudSession => {
+    const roleId = typeof rawRoleId === 'string' && rawRoleId.trim() ? rawRoleId.trim() : CLOUD_DEFAULT_ROLE_ID
+    if (!deps.sessionPool) return deps.session
+    const role = deps.store.getRole(roleId)
+    if (!role) throw new HttpError(404, `Role not found: ${roleId}`)
+    return deps.sessionPool.getOrCreate(role.id)
+  }
+
+  router.get('/v1/roles', async (ctx) => {
+    requireUser(ctx)
+    const includeArchived = ctx.url.searchParams.get('includeArchived') === '1'
+    const records = deps.store.listRoles({ includeArchived })
+    const summaryMap = new Map(
+      (deps.listRoleSummaries?.(includeArchived) ?? []).map((item) => [item.id, item])
+    )
+    const roles = await Promise.all(
+      records.map((record) => serializeRoleDetail(record, summaryMap.get(record.id)))
+    )
+    return { roles, templates: CLOUD_ROLE_TEMPLATES }
+  })
+
+  router.post('/v1/roles', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{
+      name?: unknown
+      slug?: unknown
+      avatar?: unknown
+      description?: unknown
+      systemPrompt?: unknown
+      modelId?: unknown
+      thinkingLevel?: unknown
+      capabilities?: unknown
+      memoryPolicy?: unknown
+      knowledgeTags?: unknown
+      sortOrder?: unknown
+    }>(CLOUD_DOC_MAX_BYTES + 16 * 1024)
+
+    const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 80) : ''
+    if (!name) throw new HttpError(400, 'Role name is required')
+    if (deps.store.countActiveRoles() >= CLOUD_MAX_ACTIVE_ROLES) {
+      throw new HttpError(400, `Maximum of ${CLOUD_MAX_ACTIVE_ROLES} active roles reached.`)
+    }
+
+    const existingAll = deps.store.listRoles({ includeArchived: true })
+    const existingIds = new Set(existingAll.map((item) => item.id))
+    const rawSlug = typeof body?.slug === 'string' ? body.slug.trim() : ''
+    const cleanSlug = rawSlug ? sanitizeRoleSlug(rawSlug) : sanitizeRoleSlug(name)
+    const id = allocateRoleId(cleanSlug, existingIds)
+    let slug = cleanSlug || id
+    if (deps.store.findRoleBySlug(slug)) {
+      slug = id
+    }
+
+    const avatar: CloudRoleAvatar = isCloudRoleAvatar(body?.avatar) ? body.avatar : 'sparkles'
+    const description =
+      typeof body?.description === 'string' ? body.description.trim().slice(0, 400) : ''
+    const systemPrompt =
+      typeof body?.systemPrompt === 'string' ? body.systemPrompt.slice(0, 32_000) : ''
+    const modelId =
+      typeof body?.modelId === 'string' && body.modelId.trim() ? body.modelId.trim().slice(0, 256) : null
+    const rawThinking =
+      typeof body?.thinkingLevel === 'string' && body.thinkingLevel.trim()
+        ? body.thinkingLevel.trim().toLowerCase()
+        : null
+    if (rawThinking && !ALLOWED_THINKING_LEVELS.has(rawThinking)) {
+      throw new HttpError(400, 'Invalid thinkingLevel')
+    }
+    const maxSort = existingAll.reduce((acc, r) => Math.max(acc, r.sortOrder), 0)
+    const sortOrder =
+      typeof body?.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+        ? Math.floor(body.sortOrder)
+        : maxSort + 10
+    const now = Date.now()
+    const record: CloudRoleRecord = {
+      id,
+      slug,
+      name,
+      avatar,
+      description,
+      systemPrompt,
+      sessionId: null,
+      modelId,
+      thinkingLevel: rawThinking,
+      capabilities: normalizeCloudRoleCapabilities(body?.capabilities),
+      memoryPolicy: normalizeRoleMemoryPolicy(body?.memoryPolicy),
+      knowledgeTags: normalizeKnowledgeTags(body?.knowledgeTags),
+      isDefault: false,
+      archived: false,
+      sortOrder,
+      createdAt: now,
+      updatedAt: now,
+    }
+    deps.store.upsertRole(record)
+    await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, record)
+    deps.logger.info(`[cloud] role created: ${record.id} (${record.name})`)
+    deps.onRolesChanged?.()
+    const summary = deps.listRoleSummaries?.(true).find((item) => item.id === record.id)
+    return { role: await serializeRoleDetail(record, summary) }
+  })
+
+  router.put('/v1/roles/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    const existing = deps.store.getRole(id)
+    if (!existing) throw new HttpError(404, 'Role not found')
+
+    const body = await ctx.json<{
+      name?: unknown
+      slug?: unknown
+      avatar?: unknown
+      description?: unknown
+      systemPrompt?: unknown
+      modelId?: unknown
+      thinkingLevel?: unknown
+      capabilities?: unknown
+      memoryPolicy?: unknown
+      knowledgeTags?: unknown
+      archived?: unknown
+      sortOrder?: unknown
+    }>(CLOUD_DOC_MAX_BYTES + 16 * 1024)
+
+    const nextName =
+      body?.name !== undefined
+        ? typeof body.name === 'string'
+          ? body.name.trim().slice(0, 80)
+          : ''
+        : existing.name
+    if (!nextName) throw new HttpError(400, 'Role name cannot be empty')
+
+    let nextSlug = existing.slug
+    if (typeof body?.slug === 'string' && body.slug.trim()) {
+      const cleaned = sanitizeRoleSlug(body.slug)
+      if (!cleaned) throw new HttpError(400, 'Invalid role slug')
+      const owner = deps.store.findRoleBySlug(cleaned)
+      if (owner && owner.id !== existing.id) {
+        throw new HttpError(409, `Role slug "${cleaned}" is already in use.`)
+      }
+      nextSlug = cleaned
+    }
+
+    const nextArchived =
+      typeof body?.archived === 'boolean'
+        ? existing.isDefault
+          ? false
+          : body.archived
+        : existing.archived
+    if (existing.isDefault && body?.archived === true) {
+      throw new HttpError(400, 'The built-in chief role cannot be archived.')
+    }
+    if (existing.archived && !nextArchived && deps.store.countActiveRoles() >= CLOUD_MAX_ACTIVE_ROLES) {
+      throw new HttpError(400, `Maximum of ${CLOUD_MAX_ACTIVE_ROLES} active roles reached.`)
+    }
+
+    const rawThinking =
+      body?.thinkingLevel === undefined
+        ? existing.thinkingLevel
+        : typeof body.thinkingLevel === 'string' && body.thinkingLevel.trim()
+          ? body.thinkingLevel.trim().toLowerCase()
+          : null
+    if (rawThinking && !ALLOWED_THINKING_LEVELS.has(rawThinking)) {
+      throw new HttpError(400, 'Invalid thinkingLevel')
+    }
+
+    const nextModelId =
+      body?.modelId === undefined
+        ? existing.modelId
+        : typeof body.modelId === 'string' && body.modelId.trim()
+          ? body.modelId.trim().slice(0, 256)
+          : null
+
+    const updated: CloudRoleRecord = {
+      ...existing,
+      slug: nextSlug,
+      name: nextName,
+      avatar:
+        body?.avatar !== undefined && isCloudRoleAvatar(body.avatar)
+          ? body.avatar
+          : existing.avatar,
+      description:
+        typeof body?.description === 'string'
+          ? body.description.trim().slice(0, 400)
+          : existing.description,
+      systemPrompt:
+        typeof body?.systemPrompt === 'string'
+          ? body.systemPrompt.slice(0, 32_000)
+          : existing.systemPrompt,
+      modelId: nextModelId,
+      thinkingLevel: rawThinking,
+      capabilities:
+        body?.capabilities !== undefined
+          ? normalizeCloudRoleCapabilities(body.capabilities, existing.capabilities)
+          : existing.capabilities,
+      memoryPolicy:
+        body?.memoryPolicy !== undefined
+          ? normalizeRoleMemoryPolicy(body.memoryPolicy, existing.memoryPolicy)
+          : existing.memoryPolicy,
+      knowledgeTags:
+        body?.knowledgeTags !== undefined
+          ? normalizeKnowledgeTags(body.knowledgeTags)
+          : existing.knowledgeTags,
+      archived: nextArchived,
+      sortOrder:
+        typeof body?.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+          ? Math.floor(body.sortOrder)
+          : existing.sortOrder,
+      updatedAt: Date.now(),
+    }
+
+    deps.store.upsertRole(updated)
+    await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updated, {
+      syncLegacySoulDoc: deps.memoryStore,
+    })
+    await deps.sessionPool?.applyRoleUpdate(updated.id)
+    deps.logger.info(`[cloud] role updated: ${updated.id} (${updated.name})`)
+    deps.onRolesChanged?.()
+    const summary = deps.listRoleSummaries?.(true).find((item) => item.id === updated.id)
+    return { role: await serializeRoleDetail(updated, summary) }
+  })
+
+  router.delete('/v1/roles/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (id === CLOUD_DEFAULT_ROLE_ID) {
+      throw new HttpError(400, 'The built-in chief role cannot be deleted.')
+    }
+    const existing = deps.store.getRole(id)
+    if (!existing) throw new HttpError(404, 'Role not found')
+    if (deps.sessionPool?.isRoleBusy(id)) {
+      throw new HttpError(409, 'Role is currently replying; wait for it to finish or stop it first.')
+    }
+    await deps.sessionPool?.removeRole(id)
+    if (ctx.url.searchParams.get('deleteMemories') === '1' && deps.memoryStore) {
+      await deps.memoryStore.deleteRoleMemories(id)
+    }
+    deps.store.deleteRole(id)
+    await deleteRoleFiles(deps.config.dataDir, id).catch((err) => {
+      deps.logger.warn(`[cloud] failed to remove role directory for "${id}":`, err)
+    })
+    deps.logger.info(`[cloud] role deleted: ${id}`)
+    deps.onRolesChanged?.()
+    return { ok: true }
+  })
+
+  // ------------------------------ 云端会话控制（按 roleId 路由：压缩 / 思考档位 / 导出 / 历史） ------------------------------
+
   router.get('/v1/session/status', async (ctx) => {
     requireUser(ctx)
-    return deps.session.getSessionStatus()
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
+    return targetSession.getSessionStatus()
   })
 
   router.get('/v1/session/history', async (ctx) => {
     requireUser(ctx)
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
     const rawBefore = ctx.url.searchParams.get('before')
     const rawLimit = ctx.url.searchParams.get('limit')
     const query = ctx.url.searchParams.get('q') ?? undefined
@@ -1193,7 +1562,7 @@ export function buildRouter(deps: RouteDeps): Router {
       rawLimit !== null && rawLimit.trim() !== '' && Number.isFinite(Number(rawLimit))
         ? Number(rawLimit)
         : undefined
-    return deps.session.getHistoryPage({
+    return targetSession.getHistoryPage({
       ...(before !== undefined ? { before } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(query !== undefined ? { query } : {}),
@@ -1202,7 +1571,11 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/session/compact', async (ctx) => {
     requireUser(ctx)
-    const result = await deps.session.compactSession()
+    const body = await ctx
+      .json<{ roleId?: string }>(4 * 1024)
+      .catch(() => ({}) as { roleId?: string })
+    const targetSession = resolveRoleSession(body?.roleId ?? ctx.url.searchParams.get('roleId'))
+    const result = await targetSession.compactSession()
     if (!result.ok) {
       throw new HttpError(result.busy ? 409 : 400, result.error ?? 'Context compaction failed')
     }
@@ -1215,7 +1588,7 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.put('/v1/session/thinking', async (ctx) => {
     requireUser(ctx)
-    const body = await ctx.json<{ level?: unknown }>(4 * 1024)
+    const body = await ctx.json<{ roleId?: string; level?: unknown }>(4 * 1024)
     const level = typeof body?.level === 'string' ? body.level.trim().toLowerCase() : ''
     if (!ALLOWED_THINKING_LEVELS.has(level)) {
       throw new HttpError(
@@ -1223,18 +1596,33 @@ export function buildRouter(deps: RouteDeps): Router {
         'level must be one of: off, minimal, low, medium, high, xhigh, max'
       )
     }
-    const result = await deps.session.setThinkingLevel(level)
+    const roleId = typeof body?.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : CLOUD_DEFAULT_ROLE_ID
+    const targetSession = resolveRoleSession(roleId)
+    const result = await targetSession.setThinkingLevel(level)
     if (!result.ok) {
       throw new HttpError(400, result.error ?? 'Failed to update thinking level')
+    }
+    // 同步持久化至角色配置与 role.json，重启后自动保留
+    const role = deps.store.getRole(roleId)
+    if (role) {
+      const updatedRole: CloudRoleRecord = {
+        ...role,
+        thinkingLevel: result.thinkingLevel ?? level,
+        updatedAt: Date.now(),
+      }
+      deps.store.upsertRole(updatedRole)
+      await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updatedRole).catch(() => undefined)
+      deps.onRolesChanged?.()
     }
     return { ok: true, thinkingLevel: result.thinkingLevel ?? level }
   })
 
   router.get('/v1/session/export', async (ctx) => {
     requireUser(ctx)
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
     const rawLang = ctx.url.searchParams.get('lang')
     const language: 'zh' | 'en' = rawLang === 'en' ? 'en' : 'zh'
-    const exported = await deps.session.exportMarkdown(language)
+    const exported = await targetSession.exportMarkdown(language)
     if (!exported.ok || typeof exported.content !== 'string') {
       throw new HttpError(400, exported.error ?? 'Failed to export cloud session')
     }

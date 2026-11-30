@@ -10,14 +10,16 @@
 
 import { randomBytes } from 'node:crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
-import type {
-  CloudSubagentRunSnapshot,
-  EphemeralPromptOptions,
-  EphemeralPromptResult,
+import {
+  CLOUD_DEFAULT_ROLE_ID,
+  type CloudSubagentRunSnapshot,
+  type EphemeralPromptOptions,
+  type EphemeralPromptResult,
 } from 'pi-bridge'
 import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
 import type { CloudKnowledgeService } from '../knowledge/knowledge-service.js'
-import type { CloudStore, CloudSubagentRunRecord } from '../store/store.js'
+import { compileRoleSubagentPolicy } from '../roles/role-policy.js'
+import type { CloudRoleRecord, CloudStore, CloudSubagentRunRecord } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 
 export const MAX_CONCURRENT_SUBAGENTS = 3
@@ -52,6 +54,12 @@ const SUBAGENT_SYSTEM_PROMPT = [
 export interface SpawnSubagentInput {
   title: string
   prompt: string
+  /** 发起该后台子任务的调用方角色 ID（缺省 'default'） */
+  callerRoleId?: string
+  /** 可选：按 slug 或 id 点名委派的专家角色 */
+  targetRoleRef?: string
+  /** 仅定时任务显式绑定该角色以 subagent 模式执行时置 true */
+  allowDirectScheduleTarget?: boolean
   saveToKnowledge?: boolean
   scheduleId?: string
 }
@@ -68,9 +76,11 @@ export interface CloudSubagentRunnerDeps {
   ensureReady: () => Promise<boolean>
   /** 执行一次纯内存隔离会话（默认委托给 `agent.runEphemeralPrompt`） */
   runPrompt: (options: EphemeralPromptOptions) => Promise<EphemeralPromptResult>
-  /** 构造子任务允许挂载的只读工具与守卫扩展 */
-  buildExtensionFactories: () => ExtensionFactory[]
-  /** 子任务结束（完成或失败）后异步唤醒主会话汇报 */
+  /** 构造子任务允许挂载的只读工具与守卫扩展（支持按目标角色传入记忆与知识标签策略） */
+  buildExtensionFactories: (targetRole?: CloudRoleRecord | null) => ExtensionFactory[]
+  /** 可选：读取目标角色磁盘上的最新 SOUL.md 人设 */
+  readRoleSoul?: (role: CloudRoleRecord) => Promise<string>
+  /** 子任务结束（完成或失败）后异步唤醒调用方角色会话汇报 */
   onCompleted?: (run: CloudSubagentRunSnapshot) => Promise<void> | void
   /** 所有后台子任务归零时触发（用于放行等待中的配置 / MCP 重载） */
   onAllIdle?: () => void
@@ -84,6 +94,8 @@ export interface CloudSubagentRunnerDeps {
 
 interface ActiveSubagentEntry {
   record: CloudSubagentRunRecord
+  targetRole: CloudRoleRecord | null
+  targetRoleSoul: string
   controller: AbortController
   currentTool?: string
   cancelledByUser: boolean
@@ -97,11 +109,15 @@ function buildSubagentSummary(report: string): string {
 
 function toSnapshot(
   record: CloudSubagentRunRecord,
-  currentTool?: string
+  currentTool?: string,
+  targetRoleName?: string
 ): CloudSubagentRunSnapshot {
   return {
     id: record.id,
     title: record.title,
+    ...(record.callerRoleId ? { callerRoleId: record.callerRoleId } : {}),
+    ...(record.targetRoleId ? { targetRoleId: record.targetRoleId } : {}),
+    ...(targetRoleName ? { targetRoleName } : {}),
     status: record.status,
     ...(currentTool && record.status === 'running' ? { currentTool } : {}),
     ...(typeof record.turnsCount === 'number' && record.turnsCount > 0
@@ -160,18 +176,32 @@ export class CloudSubagentRunner {
     return this.active.size
   }
 
+  private resolveRoleDisplayName(roleId?: string | null): string | undefined {
+    if (!roleId) return undefined
+    return this.deps.store.getRole(roleId)?.name ?? roleId
+  }
+
   list(limit = 30): CloudSubagentRunSnapshot[] {
     return this.deps.store.listSubagentRuns(limit).map((record) => {
       const live = this.active.get(record.id)
-      return toSnapshot(live?.record ?? record, live?.currentTool)
+      const effective = live?.record ?? record
+      const targetName =
+        live?.targetRole?.name ?? this.resolveRoleDisplayName(effective.targetRoleId)
+      return toSnapshot(effective, live?.currentTool, targetName)
     })
   }
 
   get(id: string): CloudSubagentRunSnapshot | null {
     const live = this.active.get(id)
-    if (live) return toSnapshot(live.record, live.currentTool)
+    if (live) {
+      return toSnapshot(
+        live.record,
+        live.currentTool,
+        live.targetRole?.name ?? this.resolveRoleDisplayName(live.record.targetRoleId)
+      )
+    }
     const record = this.deps.store.getSubagentRun(id)
-    return record ? toSnapshot(record) : null
+    return record ? toSnapshot(record, undefined, this.resolveRoleDisplayName(record.targetRoleId)) : null
   }
 
   /** 非阻塞派发后台子任务：立即入库、推流并返回 runId，执行过程完全在后台隔离上下文中推进 */
@@ -185,6 +215,31 @@ export class CloudSubagentRunner {
     const prompt = String(input.prompt ?? '').trim().slice(0, 12_000)
     if (!title) return { ok: false, error: 'Subtask title is required.' }
     if (!prompt) return { ok: false, error: 'Subtask prompt is required.' }
+
+    const callerRoleId =
+      typeof input.callerRoleId === 'string' && input.callerRoleId.trim()
+        ? input.callerRoleId.trim()
+        : CLOUD_DEFAULT_ROLE_ID
+
+    let targetRole: CloudRoleRecord | null = null
+    let targetRoleSoul = ''
+    if (typeof input.targetRoleRef === 'string' && input.targetRoleRef.trim()) {
+      const ref = input.targetRoleRef.trim()
+      const found = this.deps.store.findRoleByIdOrSlug(ref)
+      if (!found || found.archived) {
+        return { ok: false, error: `Unknown or archived specialist role: "${ref}".` }
+      }
+      if (!found.capabilities.allowAsSubagent && !input.allowDirectScheduleTarget) {
+        return {
+          ok: false,
+          error: `Role "${found.name}" (${found.slug}) is not enabled for background delegation.`,
+        }
+      }
+      targetRole = found
+      targetRoleSoul = this.deps.readRoleSoul
+        ? await this.deps.readRoleSoul(found)
+        : found.systemPrompt
+    }
 
     if (this.active.size >= this.maxConcurrent()) {
       return {
@@ -211,6 +266,8 @@ export class CloudSubagentRunner {
       id,
       title,
       prompt,
+      callerRoleId,
+      targetRoleId: targetRole?.id ?? null,
       status: 'running',
       summary: null,
       report: null,
@@ -230,13 +287,17 @@ export class CloudSubagentRunner {
     const controller = new AbortController()
     const entry: ActiveSubagentEntry = {
       record,
+      targetRole,
+      targetRoleSoul,
       controller,
       cancelledByUser: false,
     }
     this.active.set(id, entry)
 
-    const snapshot = toSnapshot(record)
-    this.deps.logger.info(`[cloud] background subtask started: ${id} (${title})`)
+    const snapshot = toSnapshot(record, undefined, targetRole?.name)
+    this.deps.logger.info(
+      `[cloud] background subtask started: ${id} (${title}${targetRole ? `, role=${targetRole.slug}` : ''}, caller=${callerRoleId})`
+    )
     this.deps.hub.publish({ type: 'subagent_run', run: snapshot })
 
     void this.execute(entry)
@@ -260,14 +321,33 @@ export class CloudSubagentRunner {
   }
 
   private async execute(entry: ActiveSubagentEntry): Promise<void> {
-    const { record, controller } = entry
+    const { record, targetRole, targetRoleSoul, controller } = entry
+    const targetRoleName = targetRole?.name
     try {
+      const rolePolicy = targetRole ? compileRoleSubagentPolicy(targetRole) : null
+      const roleHeaderParts = targetRole
+        ? [
+            `You are acting as the configured specialist role "${targetRole.name}" (slug: ${targetRole.slug}).`,
+            ...(targetRole.description ? [`Role summary: ${targetRole.description}`] : []),
+            ...(targetRoleSoul.trim() ? ['', '## Specialist Persona', targetRoleSoul.trim().slice(0, 4_000)] : []),
+          ]
+        : []
+      const effectiveSystemPrompt =
+        roleHeaderParts.length > 0
+          ? `${SUBAGENT_SYSTEM_PROMPT}\n\n${roleHeaderParts.join('\n')}`
+          : SUBAGENT_SYSTEM_PROMPT
+
       const result = await this.deps.runPrompt({
         prompt: record.prompt,
-        systemPrompt: SUBAGENT_SYSTEM_PROMPT,
-        allowedToolNames: SUBAGENT_READONLY_TOOL_NAMES,
-        includeReadOnlyMcp: true,
-        extensionFactories: this.deps.buildExtensionFactories(),
+        systemPrompt: effectiveSystemPrompt,
+        ...(targetRole?.modelId ? { modelId: targetRole.modelId } : {}),
+        ...(targetRole?.thinkingLevel ? { thinkingLevel: targetRole.thinkingLevel } : {}),
+        allowedToolNames: rolePolicy ? rolePolicy.allowedToolNames : SUBAGENT_READONLY_TOOL_NAMES,
+        includeReadOnlyMcp: rolePolicy ? rolePolicy.includeReadOnlyMcp : true,
+        ...(rolePolicy?.allowedMcpServerIds
+          ? { allowedMcpServerIds: rolePolicy.allowedMcpServerIds }
+          : {}),
+        extensionFactories: this.deps.buildExtensionFactories(targetRole),
         maxTurns: this.deps.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS,
         maxToolCalls: this.deps.maxToolCalls ?? DEFAULT_SUBAGENT_MAX_TOOL_CALLS,
         timeoutMs: this.deps.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
@@ -280,7 +360,7 @@ export class CloudSubagentRunner {
           entry.currentTool = currentTool
           this.deps.hub.publish({
             type: 'subagent_run',
-            run: toSnapshot(record, currentTool),
+            run: toSnapshot(record, currentTool, targetRoleName),
           })
         },
       })
@@ -305,7 +385,11 @@ export class CloudSubagentRunner {
             const archived = this.deps.knowledge.addNote({
               title: `[研究报告] ${record.title}`,
               content: report,
-              tags: record.scheduleId ? ['subagent', 'schedule'] : ['subagent'],
+              tags: [
+                'subagent',
+                ...(record.scheduleId ? ['schedule'] : []),
+                ...(targetRole ? [targetRole.slug] : []),
+              ],
             })
             knowledgeDocId = archived.doc.id
           } catch (error) {
@@ -373,7 +457,7 @@ export class CloudSubagentRunner {
         this.deps.logger.warn(`[cloud] failed to persist subtask ${record.id}:`, error)
       }
 
-      const finalSnapshot = toSnapshot(record)
+      const finalSnapshot = toSnapshot(record, undefined, targetRoleName)
       this.deps.hub.publish({ type: 'subagent_run', run: finalSnapshot })
       const durationSec =
         record.startedAt && record.finishedAt

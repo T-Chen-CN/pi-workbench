@@ -15,6 +15,7 @@ import {
   CloudUnitCard,
   TaskResultSection,
   getCloudTaskStatusLabel,
+  type CloudRoleSummaryRow,
 } from '@pi-workbench/cloud-ui'
 import type {
   CloudAuthorizationRow,
@@ -345,6 +346,8 @@ export const MemoryTab: React.FC<{
   dreams: CloudDreamItem[]
   busy: boolean
   docDrafts: Record<string, string>
+  roles?: CloudRoleSummaryRow[]
+  activeRoleId?: string
   language?: Language
   onDocDraftChange: (name: string, content: string) => void
   onClearDocDraft: (name: string) => void
@@ -358,6 +361,8 @@ export const MemoryTab: React.FC<{
   dreams,
   busy,
   docDrafts,
+  roles = [],
+  activeRoleId,
   language = 'zh',
   onDocDraftChange,
   onClearDocDraft,
@@ -371,6 +376,8 @@ export const MemoryTab: React.FC<{
     docs={docs}
     dreams={dreams}
     docDrafts={docDrafts}
+    roles={roles}
+    activeRoleId={activeRoleId}
     loading={busy}
     language={language}
     layout="cards"
@@ -378,11 +385,11 @@ export const MemoryTab: React.FC<{
     showKindFilter
     onDocDraftChange={(name, val) => onDocDraftChange(name, val)}
     onRefresh={onRefresh}
-    onAddMemory={async ({ kind, content }) => {
+    onAddMemory={async ({ kind, content, roleId }) => {
       const res = await request<{ memory?: CloudMemoryItem; error?: string }>(
         'POST',
         '/v1/memories',
-        { kind, content }
+        { kind, content, ...(roleId !== undefined ? { roleId } : {}) }
       )
       if (res.ok && res.payload?.memory) {
         onMemoriesChange([res.payload.memory, ...memories])

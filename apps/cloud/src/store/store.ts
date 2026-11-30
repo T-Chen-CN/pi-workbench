@@ -15,13 +15,20 @@ import type {
   DatabaseSync as SqliteDatabaseSync,
   StatementSync as SqliteStatementSync,
 } from 'node:sqlite'
-import type {
-  CloudSubagentStatus,
-  CloudSubagentStepSnapshot,
-  CloudToolApprovalPolicy,
-  CloudWorkspaceInfo,
-  CloudTaskResult,
-  CloudTaskSnapshot,
+import {
+  CLOUD_DEFAULT_ROLE_ID,
+  DEFAULT_CLOUD_ROLE_CAPABILITIES,
+  isCloudRoleAvatar,
+  normalizeCloudRoleCapabilities,
+  type CloudRoleAvatar,
+  type CloudRoleCapabilities,
+  type CloudRoleMemoryPolicy,
+  type CloudSubagentStatus,
+  type CloudSubagentStepSnapshot,
+  type CloudToolApprovalPolicy,
+  type CloudWorkspaceInfo,
+  type CloudTaskResult,
+  type CloudTaskSnapshot,
 } from 'pi-bridge'
 import { readJson } from './atomic.js'
 import { extractTokenKid, verifyToken, type TokenHash } from '../auth/credentials.js'
@@ -121,9 +128,10 @@ export type CloudScheduleRunStatus = 'triggered' | 'completed' | 'failed' | 'ski
 export type CloudScheduleCreator = 'user' | 'agent'
 export type CloudScheduleExecutionMode = 'main' | 'subagent'
 
-/** 定时任务 / 提醒持久化记录（Schema v4 + v6 executionMode） */
+/** 定时任务 / 提醒持久化记录（Schema v4 + v6 executionMode + v9 roleId） */
 export interface CloudScheduleRecord {
   id: string
+  roleId?: string
   title: string
   kind: CloudScheduleKind
   cronExpr: string | null
@@ -148,11 +156,13 @@ export interface CloudToolApprovalPolicyRecord {
   updatedAt: number
 }
 
-/** 后台 Sub-Agent 运行记录（Schema v6/v7） */
+/** 后台 Sub-Agent 运行记录（Schema v6/v7/v9） */
 export interface CloudSubagentRunRecord {
   id: string
   title: string
   prompt: string
+  callerRoleId?: string
+  targetRoleId?: string | null
   status: CloudSubagentStatus
   summary: string | null
   report: string | null
@@ -166,6 +176,34 @@ export interface CloudSubagentRunRecord {
   createdAt: number
   startedAt: number | null
   finishedAt: number | null
+}
+
+/** 多角色定义持久化记录（Schema v9；同步落盘 `${dataDir}/roles/<id>/role.json` + `SOUL.md`） */
+export interface CloudRoleRecord {
+  id: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatar
+  description: string
+  systemPrompt: string
+  sessionId: string | null
+  modelId: string | null
+  thinkingLevel: string | null
+  capabilities: CloudRoleCapabilities
+  memoryPolicy: CloudRoleMemoryPolicy
+  knowledgeTags: string[]
+  isDefault: boolean
+  archived: boolean
+  sortOrder: number
+  createdAt: number
+  updatedAt: number
+}
+
+/** 单角色已读游标记录（Schema v9） */
+export interface CloudRoleReadStateRecord {
+  roleId: string
+  lastReadSeq: number
+  lastReadAt: number
 }
 
 /** 客户端推送订阅类型：当前支持浏览器 PWA Web Push，同时预留自有原生 App 的 APNs / FCM */
@@ -333,7 +371,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 8
+export const CLOUD_DB_SCHEMA_VERSION = 9
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -388,8 +426,68 @@ interface MemoryDbRow {
   tags_json: string
   source: string
   pinned: number
+  role_id?: string | null
   created_at: number
   updated_at: number
+}
+
+interface RoleDbRow {
+  id: string
+  slug: string
+  name: string
+  avatar: string
+  description: string
+  system_prompt: string
+  session_id: string | null
+  model_id: string | null
+  thinking_level: string | null
+  capabilities_json: string
+  memory_policy: string
+  knowledge_tags_json: string
+  is_default: number
+  archived: number
+  sort_order: number
+  created_at: number
+  updated_at: number
+}
+
+interface RoleReadStateDbRow {
+  role_id: string
+  last_read_seq: number
+  last_read_at: number
+}
+
+function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
+  const memoryPolicy: CloudRoleMemoryPolicy =
+    row.memory_policy === 'role_only' || row.memory_policy === 'global_only'
+      ? row.memory_policy
+      : 'global_plus_role'
+  const rawTags = parseJsonSafe<unknown>(row.knowledge_tags_json, [])
+  const knowledgeTags = Array.isArray(rawTags)
+    ? rawTags
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().slice(0, 32))
+        .slice(0, 20)
+    : []
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    avatar: isCloudRoleAvatar(row.avatar) ? row.avatar : 'sparkles',
+    description: row.description ?? '',
+    systemPrompt: row.system_prompt ?? '',
+    sessionId: row.session_id ?? null,
+    modelId: row.model_id ?? null,
+    thinkingLevel: row.thinking_level ?? null,
+    capabilities: normalizeCloudRoleCapabilities(parseJsonSafe<unknown>(row.capabilities_json, {})),
+    memoryPolicy,
+    knowledgeTags,
+    isDefault: Boolean(row.is_default),
+    archived: Boolean(row.archived),
+    sortOrder: Number(row.sort_order ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
 }
 
 interface DreamDbRow {
@@ -424,6 +522,7 @@ function rowToMcpServerRecord(row: McpServerDbRow): CloudMcpServerRecord {
 
 interface ScheduleDbRow {
   id: string
+  role_id?: string | null
   title: string
   kind: string
   cron_expr: string | null
@@ -451,6 +550,8 @@ interface SubagentRunDbRow {
   id: string
   title: string
   prompt: string
+  caller_role_id?: string | null
+  target_role_id?: string | null
   status: string
   summary: string | null
   report: string | null
@@ -510,6 +611,7 @@ interface ScheduleRunDbRow {
 function rowToScheduleRecord(row: ScheduleDbRow): CloudScheduleRecord {
   return {
     id: row.id,
+    roleId: row.role_id?.trim() || CLOUD_DEFAULT_ROLE_ID,
     title: row.title,
     kind: row.kind === 'once' ? 'once' : 'cron',
     cronExpr: row.cron_expr,
@@ -561,6 +663,8 @@ function rowToSubagentRunRecord(row: SubagentRunDbRow): CloudSubagentRunRecord {
     id: row.id,
     title: row.title,
     prompt: row.prompt,
+    callerRoleId: row.caller_role_id?.trim() || CLOUD_DEFAULT_ROLE_ID,
+    targetRoleId: row.target_role_id?.trim() || null,
     status,
     summary: row.summary,
     report: row.report,
@@ -695,6 +799,7 @@ function rowToMemoryItem(row: MemoryDbRow): CloudMemoryItem {
     tags: parseJsonSafe<string[]>(row.tags_json, []),
     source: row.source as CloudMemorySource,
     pinned: Boolean(row.pinned),
+    roleId: row.role_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -763,6 +868,7 @@ interface PreparedStatements {
   countMemories: SqliteStatementSync
   upsertMemory: SqliteStatementSync
   deleteMemory: SqliteStatementSync
+  deleteMemoriesByRole: SqliteStatementSync
   clearMemories: SqliteStatementSync
 
   listDreams: SqliteStatementSync
@@ -824,6 +930,20 @@ interface PreparedStatements {
   markPushSubscriptionDelivered: SqliteStatementSync
   deletePushSubscription: SqliteStatementSync
   deletePushSubscriptionByEndpoint: SqliteStatementSync
+
+  listRolesActive: SqliteStatementSync
+  listRolesAll: SqliteStatementSync
+  getRole: SqliteStatementSync
+  findRoleBySlug: SqliteStatementSync
+  countActiveRoles: SqliteStatementSync
+  upsertRole: SqliteStatementSync
+  updateRoleSessionId: SqliteStatementSync
+  deleteRole: SqliteStatementSync
+
+  listRoleReadStates: SqliteStatementSync
+  getRoleReadState: SqliteStatementSync
+  upsertRoleReadState: SqliteStatementSync
+  deleteRoleReadState: SqliteStatementSync
 }
 
 function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
@@ -885,7 +1005,7 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       "SELECT id FROM tasks WHERE status NOT IN ('queued', 'assigned', 'running', 'waiting_human') ORDER BY updated_at DESC LIMIT -1 OFFSET ?"
     ),
     upsertTask: db.prepare(
-      'INSERT INTO tasks (id, device_id, status, idempotency_key, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET device_id = excluded.device_id, status = excluded.status, idempotency_key = excluded.idempotency_key, created_at = excluded.created_at, updated_at = excluded.updated_at, data_json = excluded.data_json'
+      'INSERT INTO tasks (id, device_id, status, idempotency_key, created_at, updated_at, role_id, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET device_id = excluded.device_id, status = excluded.status, idempotency_key = excluded.idempotency_key, created_at = excluded.created_at, updated_at = excluded.updated_at, role_id = excluded.role_id, data_json = excluded.data_json'
     ),
     deleteTask: db.prepare('DELETE FROM tasks WHERE id = ?'),
     upsertTaskDiff: db.prepare(
@@ -922,16 +1042,17 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     ),
 
     listMemories: db.prepare(
-      'SELECT id, kind, content, tags_json, source, pinned, created_at, updated_at FROM memories ORDER BY pinned DESC, updated_at DESC'
+      'SELECT id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at FROM memories ORDER BY pinned DESC, updated_at DESC'
     ),
     getMemory: db.prepare(
-      'SELECT id, kind, content, tags_json, source, pinned, created_at, updated_at FROM memories WHERE id = ?'
+      'SELECT id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at FROM memories WHERE id = ?'
     ),
     countMemories: db.prepare('SELECT COUNT(*) AS cnt FROM memories'),
     upsertMemory: db.prepare(
-      'INSERT INTO memories (id, kind, content, tags_json, source, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content, tags_json = excluded.tags_json, source = excluded.source, pinned = excluded.pinned, created_at = excluded.created_at, updated_at = excluded.updated_at'
+      'INSERT INTO memories (id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content, tags_json = excluded.tags_json, source = excluded.source, pinned = excluded.pinned, role_id = excluded.role_id, created_at = excluded.created_at, updated_at = excluded.updated_at'
     ),
     deleteMemory: db.prepare('DELETE FROM memories WHERE id = ?'),
+    deleteMemoriesByRole: db.prepare('DELETE FROM memories WHERE role_id = ?'),
     clearMemories: db.prepare('DELETE FROM memories'),
 
     listDreams: db.prepare(
@@ -958,14 +1079,14 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deleteMcpServer: db.prepare('DELETE FROM mcp_servers WHERE id = ?'),
 
     listSchedules: db.prepare(
-      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC'
+      'SELECT id, role_id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC'
     ),
     getSchedule: db.prepare(
-      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules WHERE id = ?'
+      'SELECT id, role_id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules WHERE id = ?'
     ),
     countEnabledSchedules: db.prepare('SELECT COUNT(*) AS cnt FROM schedules WHERE enabled = 1'),
     upsertSchedule: db.prepare(
-      'INSERT INTO schedules (id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, execution_mode = excluded.execution_mode, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
+      'INSERT INTO schedules (id, role_id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role_id = excluded.role_id, title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, execution_mode = excluded.execution_mode, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
     ),
     deleteSchedule: db.prepare('DELETE FROM schedules WHERE id = ?'),
 
@@ -1057,13 +1178,13 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deleteToolApprovalPolicy: db.prepare('DELETE FROM tool_approval_policies WHERE tool_name = ?'),
 
     listSubagentRuns: db.prepare(
-      'SELECT id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
+      'SELECT id, title, prompt, caller_role_id, target_role_id, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
     ),
     getSubagentRun: db.prepare(
-      'SELECT id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs WHERE id = ?'
+      'SELECT id, title, prompt, caller_role_id, target_role_id, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs WHERE id = ?'
     ),
     upsertSubagentRun: db.prepare(
-      'INSERT INTO subagent_runs (id, title, prompt, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, summary = excluded.summary, report = excluded.report, error = excluded.error, turns_count = excluded.turns_count, tool_calls_count = excluded.tool_calls_count, steps_json = excluded.steps_json, knowledge_doc_id = excluded.knowledge_doc_id, started_at = excluded.started_at, finished_at = excluded.finished_at'
+      'INSERT INTO subagent_runs (id, title, prompt, caller_role_id, target_role_id, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, caller_role_id = excluded.caller_role_id, target_role_id = excluded.target_role_id, status = excluded.status, summary = excluded.summary, report = excluded.report, error = excluded.error, turns_count = excluded.turns_count, tool_calls_count = excluded.tool_calls_count, steps_json = excluded.steps_json, knowledge_doc_id = excluded.knowledge_doc_id, started_at = excluded.started_at, finished_at = excluded.finished_at'
     ),
     markRunningSubagentRunsInterrupted: db.prepare(
       "UPDATE subagent_runs SET status = 'interrupted', error = COALESCE(error, ?), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'"
@@ -1086,6 +1207,36 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     ),
     deletePushSubscription: db.prepare('DELETE FROM push_subscriptions WHERE id = ?'),
     deletePushSubscriptionByEndpoint: db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?'),
+
+    listRolesActive: db.prepare(
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
+    ),
+    listRolesAll: db.prepare(
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
+    ),
+    getRole: db.prepare(
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE id = ?'
+    ),
+    findRoleBySlug: db.prepare(
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
+    ),
+    countActiveRoles: db.prepare('SELECT COUNT(*) AS cnt FROM roles WHERE archived = 0'),
+    upsertRole: db.prepare(
+      'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
+    ),
+    updateRoleSessionId: db.prepare('UPDATE roles SET session_id = ?, updated_at = ? WHERE id = ?'),
+    deleteRole: db.prepare('DELETE FROM roles WHERE id = ? AND is_default = 0'),
+
+    listRoleReadStates: db.prepare(
+      'SELECT role_id, last_read_seq, last_read_at FROM role_read_state'
+    ),
+    getRoleReadState: db.prepare(
+      'SELECT role_id, last_read_seq, last_read_at FROM role_read_state WHERE role_id = ?'
+    ),
+    upsertRoleReadState: db.prepare(
+      'INSERT INTO role_read_state (role_id, last_read_seq, last_read_at) VALUES (?, ?, ?) ON CONFLICT(role_id) DO UPDATE SET last_read_seq = excluded.last_read_seq, last_read_at = excluded.last_read_at'
+    ),
+    deleteRoleReadState: db.prepare('DELETE FROM role_read_state WHERE role_id = ?'),
   }
 }
 
@@ -1144,6 +1295,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 8) {
         CloudStore.applyMigrationV8(db)
+      }
+
+      if (readSchemaVersion(db) < 9) {
+        CloudStore.applyMigrationV9(db)
       }
 
       return new CloudStore(db)
@@ -1599,6 +1754,127 @@ export class CloudStore {
 
         PRAGMA user_version = 8;
       `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /**
+   * v8 → v9：多角色 Personal Agent 底座（`roles` / `role_read_state` + 既有表增量 `role_id` 列）。
+   * 全部新增列带默认值或允许 NULL，并自动写入内置 `default`（主管家）角色，确保现网数据 100% 无损升级。
+   */
+  private static applyMigrationV9(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS roles (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          avatar TEXT NOT NULL DEFAULT 'sparkles',
+          description TEXT NOT NULL DEFAULT '',
+          system_prompt TEXT NOT NULL DEFAULT '',
+          session_id TEXT,
+          model_id TEXT,
+          thinking_level TEXT,
+          capabilities_json TEXT NOT NULL,
+          memory_policy TEXT NOT NULL DEFAULT 'global_plus_role',
+          knowledge_tags_json TEXT NOT NULL DEFAULT '[]',
+          is_default INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_roles_archived_sort
+          ON roles(archived ASC, is_default DESC, sort_order ASC, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS role_read_state (
+          role_id TEXT PRIMARY KEY,
+          last_read_seq INTEGER NOT NULL DEFAULT 0,
+          last_read_at INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+
+      const hasCol = (table: string, col: string): boolean => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+        return cols.some((c) => c.name === col)
+      }
+
+      if (!hasCol('memories', 'role_id')) {
+        db.exec('ALTER TABLE memories ADD COLUMN role_id TEXT')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_memories_role_pinned ON memories(role_id, pinned DESC, updated_at DESC)')
+
+      if (!hasCol('schedules', 'role_id')) {
+        db.exec("ALTER TABLE schedules ADD COLUMN role_id TEXT NOT NULL DEFAULT 'default'")
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_schedules_role ON schedules(role_id, enabled DESC)')
+
+      if (!hasCol('subagent_runs', 'caller_role_id')) {
+        db.exec("ALTER TABLE subagent_runs ADD COLUMN caller_role_id TEXT NOT NULL DEFAULT 'default'")
+      }
+      if (!hasCol('subagent_runs', 'target_role_id')) {
+        db.exec('ALTER TABLE subagent_runs ADD COLUMN target_role_id TEXT')
+      }
+
+      if (!hasCol('tasks', 'role_id')) {
+        db.exec("ALTER TABLE tasks ADD COLUMN role_id TEXT NOT NULL DEFAULT 'default'")
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_role ON tasks(role_id, created_at DESC)')
+
+      const now = Date.now()
+      db.prepare(
+        `INSERT OR IGNORE INTO roles (
+          id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level,
+          capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        CLOUD_DEFAULT_ROLE_ID,
+        'chief',
+        '主管家',
+        'sparkles',
+        '全能云端个人总管家，统筹日常对话、定时提醒、知识沉淀与专家委派。',
+        '',
+        null,
+        null,
+        null,
+        JSON.stringify(DEFAULT_CLOUD_ROLE_CAPABILITIES),
+        'global_plus_role',
+        '[]',
+        1,
+        0,
+        0,
+        now,
+        now
+      )
+
+      const clientStateRow = db.prepare('SELECT value_json FROM kv_state WHERE key = ?').get(KV_CLIENT_STATE) as
+        | { value_json?: string }
+        | undefined
+      const clientState = parseJsonSafe<ClientStateFile>(clientStateRow?.value_json, {
+        lastClientLeftAt: null,
+      })
+      const initialLastReadSeq =
+        typeof clientState.lastReadSeq === 'number' && Number.isFinite(clientState.lastReadSeq)
+          ? Math.max(0, Math.floor(clientState.lastReadSeq))
+          : 0
+      const initialLastReadAt =
+        typeof clientState.lastReadAt === 'number' && Number.isFinite(clientState.lastReadAt)
+          ? clientState.lastReadAt
+          : 0
+      db.prepare(
+        'INSERT OR IGNORE INTO role_read_state (role_id, last_read_seq, last_read_at) VALUES (?, ?, ?)'
+      ).run(CLOUD_DEFAULT_ROLE_ID, initialLastReadSeq, initialLastReadAt)
+
+      db.exec('PRAGMA user_version = 9;')
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -2181,6 +2457,7 @@ export class CloudStore {
         storedTask.idempotencyKey ?? null,
         storedTask.createdAt,
         storedTask.updatedAt,
+        storedTask.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID,
         JSON.stringify(storedTask)
       )
 
@@ -2471,6 +2748,7 @@ export class CloudStore {
           JSON.stringify(item.tags),
           item.source,
           item.pinned ? 1 : 0,
+          item.roleId ?? null,
           item.createdAt,
           item.updatedAt
         )
@@ -2487,6 +2765,7 @@ export class CloudStore {
         JSON.stringify(item.tags),
         item.source,
         item.pinned ? 1 : 0,
+        item.roleId ?? null,
         item.createdAt,
         item.updatedAt
       )
@@ -2497,6 +2776,13 @@ export class CloudStore {
     return this.runTransaction(() => {
       const info = this.stmts.deleteMemory.run(id)
       return Number(info.changes) > 0
+    })
+  }
+
+  deleteMemoriesByRole(roleId: string): number {
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteMemoriesByRole.run(roleId)
+      return Number(info.changes)
     })
   }
 
@@ -2608,6 +2894,7 @@ export class CloudStore {
     this.runTransaction(() => {
       this.stmts.upsertSchedule.run(
         record.id,
+        record.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID,
         record.title,
         record.kind,
         record.cronExpr ?? null,
@@ -2938,6 +3225,8 @@ export class CloudStore {
         record.id,
         record.title,
         record.prompt,
+        record.callerRoleId?.trim() || CLOUD_DEFAULT_ROLE_ID,
+        record.targetRoleId ?? null,
         record.status,
         record.summary ?? null,
         record.report ?? null,
@@ -3039,6 +3328,110 @@ export class CloudStore {
   saveVapidKeys(record: CloudVapidKeysRecord): void {
     this.runTransaction(() => {
       this.upsertKv(KV_VAPID_KEYS, record)
+    })
+  }
+
+  // ------------------------------ 多角色定义与单角色已读游标（Schema v9） ------------------------------
+
+  listRoles(options?: { includeArchived?: boolean }): CloudRoleRecord[] {
+    if (this.closed) return []
+    const rows = (
+      options?.includeArchived ? this.stmts.listRolesAll.all() : this.stmts.listRolesActive.all()
+    ) as unknown as RoleDbRow[]
+    return rows.map(rowToRoleRecord)
+  }
+
+  getRole(id: string): CloudRoleRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getRole.get(id) as unknown as RoleDbRow | undefined
+    return row ? rowToRoleRecord(row) : null
+  }
+
+  findRoleBySlug(slug: string): CloudRoleRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.findRoleBySlug.get(slug) as unknown as RoleDbRow | undefined
+    return row ? rowToRoleRecord(row) : null
+  }
+
+  findRoleByIdOrSlug(ref: string): CloudRoleRecord | null {
+    const cleaned = ref.trim()
+    if (!cleaned) return null
+    return this.getRole(cleaned) ?? this.findRoleBySlug(cleaned)
+  }
+
+  countActiveRoles(): number {
+    if (this.closed) return 0
+    const row = this.stmts.countActiveRoles.get() as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
+  upsertRole(role: CloudRoleRecord): void {
+    this.runTransaction(() => {
+      this.stmts.upsertRole.run(
+        role.id,
+        role.slug,
+        role.name,
+        role.avatar,
+        role.description,
+        role.systemPrompt,
+        role.sessionId ?? null,
+        role.modelId ?? null,
+        role.thinkingLevel ?? null,
+        JSON.stringify(normalizeCloudRoleCapabilities(role.capabilities)),
+        role.memoryPolicy,
+        JSON.stringify(role.knowledgeTags),
+        role.isDefault ? 1 : 0,
+        role.archived ? 1 : 0,
+        Math.floor(role.sortOrder),
+        role.createdAt,
+        role.updatedAt
+      )
+    })
+  }
+
+  updateRoleSessionId(id: string, sessionId: string | null, updatedAt = Date.now()): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.updateRoleSessionId.run(sessionId, updatedAt, id)
+    })
+  }
+
+  deleteRole(id: string): boolean {
+    if (this.closed || id === CLOUD_DEFAULT_ROLE_ID) return false
+    return this.runTransaction(() => {
+      this.stmts.deleteRoleReadState.run(id)
+      const info = this.stmts.deleteRole.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  listRoleReadStates(): CloudRoleReadStateRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listRoleReadStates.all() as unknown as RoleReadStateDbRow[]
+    return rows.map((row) => ({
+      roleId: row.role_id,
+      lastReadSeq: Number(row.last_read_seq ?? 0),
+      lastReadAt: Number(row.last_read_at ?? 0),
+    }))
+  }
+
+  getRoleReadState(roleId: string): CloudRoleReadStateRecord {
+    if (this.closed) return { roleId, lastReadSeq: 0, lastReadAt: 0 }
+    const row = this.stmts.getRoleReadState.get(roleId) as unknown as RoleReadStateDbRow | undefined
+    return row
+      ? {
+          roleId: row.role_id,
+          lastReadSeq: Number(row.last_read_seq ?? 0),
+          lastReadAt: Number(row.last_read_at ?? 0),
+        }
+      : { roleId, lastReadSeq: 0, lastReadAt: 0 }
+  }
+
+  setRoleReadState(roleId: string, lastReadSeq: number, lastReadAt: number): void {
+    if (this.closed) return
+    const normalizedSeq = Math.max(0, Math.floor(lastReadSeq))
+    this.runTransaction(() => {
+      this.stmts.upsertRoleReadState.run(roleId, normalizedSeq, lastReadAt)
     })
   }
 

@@ -20,12 +20,16 @@ import {
 } from '@pi-workbench/ui'
 import {
   Button,
+  CLOUD_DEFAULT_ROLE_ID,
   Caption,
   CloudApprovalCard,
   CloudChatComposer,
   CloudKnowledgeManager,
   CloudMcpManager,
   CloudNotificationSettings,
+  CloudRoleEditorModal,
+  CloudRoleMobileBar,
+  CloudRoleSidebar,
   CloudScheduleManager,
   CloudSessionControls,
   CloudSubtaskManager,
@@ -41,13 +45,19 @@ import {
   cloudMcpStatusToInput,
   extractEarliestHistoryIndex,
   hydrateCloudMessage,
-  prependCloudHistoryMessages,
+  hydrateCloudRoleHistory,
+  prependCloudRoleHistory,
+  switchCloudActiveRole,
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudKnowledgeSearchHitItem,
   type CloudNotificationConfigView,
   type CloudNotificationPrefs,
   type CloudNotificationTestResult,
+  type CloudRoleDetailRow,
+  type CloudRoleSaveInput,
+  type CloudRoleSummaryRow,
+  type CloudRoleTemplateRow,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
   type CloudSessionHistoryPage,
@@ -165,6 +175,7 @@ const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
 const WebChatMessageRow = React.memo(function WebChatMessageRow({
   message,
   language,
+  assistantLabel = 'CLOUD',
   canRetry,
   canEdit,
   onRetry,
@@ -172,6 +183,7 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
 }: {
   message: CloudChatRow
   language: Language
+  assistantLabel?: string
   canRetry?: boolean
   canEdit?: boolean
   onRetry?: () => void
@@ -202,7 +214,7 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
       }
     >
       <div className="flex items-center gap-2 type-caption text-ink-muted">
-        <span className="type-eyebrow">{isUser ? 'YOU' : 'CLOUD'}</span>
+        <span className="type-eyebrow">{isUser ? 'YOU' : assistantLabel}</span>
         <span className="type-data">{formatTime(message.at)}</span>
         {message.streaming && (
           <span
@@ -594,6 +606,12 @@ export const CloudWebApp: React.FC = () => {
   const [sessionStatusBusy, setSessionStatusBusy] = useState(false)
   const [loadingEarlierHistory, setLoadingEarlierHistory] = useState(false)
 
+  const [roleDetails, setRoleDetails] = useState<CloudRoleDetailRow[]>([])
+  const [roleTemplates, setRoleTemplates] = useState<CloudRoleTemplateRow[]>([])
+  const [roleEditorOpen, setRoleEditorOpen] = useState(false)
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null)
+  const [roleEditorModels, setRoleEditorModels] = useState<WebCatalogModel[]>([])
+
   const [notifyConfig, setNotifyConfig] = useState<CloudNotificationConfigView | null>(null)
   const [notifyBusy, setNotifyBusy] = useState(false)
   const [notifyLoaded, setNotifyLoaded] = useState(false)
@@ -616,7 +634,7 @@ export const CloudWebApp: React.FC = () => {
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectDelayRef = useRef(1000)
   const lastSeqRef = useRef(0)
-  const unreadRef = useRef(0)
+  const sessionRef = useRef<WebSessionState>(session)
   const tabRef = useRef<WebTab>(tab)
   const authenticatedRef = useRef(false)
   const languageRef = useRef<Language>(language)
@@ -626,7 +644,7 @@ export const CloudWebApp: React.FC = () => {
 
   tabRef.current = tab
   lastSeqRef.current = session.lastSeq
-  unreadRef.current = session.unreadCount
+  sessionRef.current = session
   authenticatedRef.current = view === 'app'
   languageRef.current = language
 
@@ -703,18 +721,52 @@ export const CloudWebApp: React.FC = () => {
     [pushLocalNotice]
   )
 
-  const markRead = useCallback(() => {
-    const seq = lastSeqRef.current
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return
-    if (unreadRef.current <= 0) return
-    unreadRef.current = 0
-    setSession((prev) => ({
-      ...prev,
-      unreadCount: 0,
-      lastReadSeq: Math.max(prev.lastReadSeq, seq),
-    }))
-    wsRef.current.send(JSON.stringify({ v: 1, type: 'mark_read', seq, at: Date.now() }))
+  const computeClearableUnread = useCallback((state: WebSessionState, targetRoleId?: string) => {
+    const roleId = targetRoleId?.trim() || state.activeRoleId || CLOUD_DEFAULT_ROLE_ID
+    const otherUnread = state.roles.reduce(
+      (sum, role) => (role.id === roleId ? sum : sum + role.unreadCount),
+      0
+    )
+    const activeUnread = state.roles.find((role) => role.id === roleId)?.unreadCount ?? 0
+    return {
+      roleId,
+      otherUnread,
+      clearable: Math.max(activeUnread, state.unreadCount - otherUnread),
+    }
   }, [])
+
+  const markRead = useCallback(
+    (targetRoleId?: string) => {
+      const current = sessionRef.current
+      const seq = current.lastSeq
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return
+      const { roleId, otherUnread, clearable } = computeClearableUnread(current, targetRoleId)
+      if (clearable <= 0) return
+      setSession((prev) => ({
+        ...prev,
+        roles: prev.roles.map((role) =>
+          role.id === roleId ? { ...role, unreadCount: 0 } : role
+        ),
+        unreadCount: otherUnread,
+        lastReadSeq: Math.max(prev.lastReadSeq, seq),
+      }))
+      wsRef.current.send(
+        JSON.stringify({ v: 1, type: 'mark_read', seq, roleId, at: Date.now() })
+      )
+    },
+    [computeClearableUnread]
+  )
+
+  const loadRoles = useCallback(async () => {
+    const res = await request<{
+      roles?: CloudRoleDetailRow[]
+      templates?: CloudRoleTemplateRow[]
+    }>('GET', '/v1/roles?includeArchived=1')
+    if (res.ok && res.payload) {
+      if (Array.isArray(res.payload.roles)) setRoleDetails(res.payload.roles)
+      if (Array.isArray(res.payload.templates)) setRoleTemplates(res.payload.templates)
+    }
+  }, [request])
 
   const loadAuxiliary = useCallback(async () => {
     const [devicesRes, authRes, configRes] = await Promise.all([
@@ -830,17 +882,77 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [request])
 
-  const loadSessionStatus = useCallback(async () => {
-    setSessionStatusBusy(true)
-    try {
-      const res = await request<CloudSessionStatusView>('GET', '/v1/session/status')
-      if (res.ok && res.payload) {
-        setSessionStatus(res.payload)
+  const loadSessionStatus = useCallback(
+    async (targetRoleId?: string) => {
+      const roleId = targetRoleId?.trim() || sessionRef.current.activeRoleId || CLOUD_DEFAULT_ROLE_ID
+      setSessionStatusBusy(true)
+      try {
+        const res = await request<CloudSessionStatusView>(
+          'GET',
+          `/v1/session/status?roleId=${encodeURIComponent(roleId)}`
+        )
+        if (res.ok && res.payload) {
+          setSessionStatus(res.payload)
+        }
+      } finally {
+        setSessionStatusBusy(false)
       }
-    } finally {
-      setSessionStatusBusy(false)
-    }
-  }, [request])
+    },
+    [request]
+  )
+
+  const selectRole = useCallback(
+    async (roleId: string, options?: { syncUrl?: boolean }) => {
+      const targetId = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+      setSession((prev) => switchCloudActiveRole(prev, targetId))
+      if (options?.syncUrl !== false && typeof window !== 'undefined') {
+        try {
+          const url = new URL(window.location.href)
+          if (targetId === CLOUD_DEFAULT_ROLE_ID) url.searchParams.delete('role')
+          else url.searchParams.set('role', targetId)
+          window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+        } catch {
+          // 忽略 URL 更新异常
+        }
+      }
+      const slice = sessionRef.current.roleChats[targetId]
+      if (!slice?.loadedHistory) {
+        const res = await request<{ messages?: unknown[] }>(
+          'GET',
+          `/v1/session/history?roleId=${encodeURIComponent(targetId)}&limit=200`
+        )
+        if (res.ok && Array.isArray(res.payload?.messages)) {
+          const hydrated = res.payload.messages.map((item) => hydrateCloudMessage(item))
+          setSession((prev) => hydrateCloudRoleHistory(prev, targetId, hydrated))
+        }
+      }
+      void loadSessionStatus(targetId)
+      markRead(targetId)
+    },
+    [request, loadSessionStatus, markRead]
+  )
+
+  const openRoleEditor = useCallback(
+    async (roleId: string | null) => {
+      setEditingRoleId(roleId)
+      setRoleEditorOpen(true)
+      await loadRoles()
+      if (!mcpLoaded && !mcpBusy) {
+        void loadMcpServers()
+      }
+      const providerId = config?.providerId
+      if (providerId) {
+        const catRes = await request<{ models?: WebCatalogModel[] }>(
+          'GET',
+          `/v1/cloud-config/catalog?providerId=${encodeURIComponent(providerId)}`
+        )
+        if (catRes.ok && Array.isArray(catRes.payload?.models)) {
+          setRoleEditorModels(catRes.payload.models)
+        }
+      }
+    },
+    [loadRoles, mcpLoaded, mcpBusy, loadMcpServers, config?.providerId, request]
+  )
 
   const earliestHistoryIndex = useMemo(
     () => extractEarliestHistoryIndex(session.messages),
@@ -849,6 +961,7 @@ export const CloudWebApp: React.FC = () => {
 
   const loadEarlierHistory = useCallback(async () => {
     if (earliestHistoryIndex === null || earliestHistoryIndex <= 0 || loadingEarlierHistory) return
+    const targetRoleId = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
     setLoadingEarlierHistory(true)
     try {
       const res = await request<{
@@ -856,28 +969,32 @@ export const CloudWebApp: React.FC = () => {
         messages?: unknown[]
         hasMore?: boolean
         nextBefore?: number | null
-      }>('GET', `/v1/session/history?before=${earliestHistoryIndex}&limit=50`)
+      }>(
+        'GET',
+        `/v1/session/history?roleId=${encodeURIComponent(targetRoleId)}&before=${earliestHistoryIndex}&limit=50`
+      )
       if (res.ok && Array.isArray(res.payload?.messages)) {
         const hydrated = res.payload.messages.map((item) => hydrateCloudMessage(item))
-        setSession((prev) => ({
-          ...prev,
-          messages: prependCloudHistoryMessages(prev.messages, hydrated),
-        }))
+        setSession((prev) => prependCloudRoleHistory(prev, targetRoleId, hydrated))
       }
     } finally {
       setLoadingEarlierHistory(false)
     }
-  }, [earliestHistoryIndex, loadingEarlierHistory, request])
+  }, [earliestHistoryIndex, loadingEarlierHistory, request, session.activeRoleId])
 
   const searchHistory = useCallback(
     async (query: string): Promise<CloudSessionHistoryPage | null> => {
+      const targetRoleId = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
       const res = await request<{
         total?: number
         messages?: unknown[]
         hasMore?: boolean
         nextBefore?: number | null
         query?: string
-      }>('GET', `/v1/session/history?q=${encodeURIComponent(query)}&limit=30`)
+      }>(
+        'GET',
+        `/v1/session/history?roleId=${encodeURIComponent(targetRoleId)}&q=${encodeURIComponent(query)}&limit=30`
+      )
       if (!res.ok || !res.payload) return null
       return {
         total: typeof res.payload.total === 'number' ? res.payload.total : 0,
@@ -889,7 +1006,7 @@ export const CloudWebApp: React.FC = () => {
         query: res.payload.query ?? query,
       }
     },
-    [request]
+    [request, session.activeRoleId]
   )
 
   const refreshBrowserPushState = useCallback(async () => {
@@ -1078,13 +1195,7 @@ export const CloudWebApp: React.FC = () => {
       }
       // 状态更新器保持纯函数（不在 updater 内发 WS 帧，避免 React 19 StrictMode 双调导致重复 mark_read）；
       // 前台可见会话页的已读回执统一交给下方的 visibility/unread effect 在提交后上报。
-      setSession((current) => {
-        const applied = applyWebFrame(current, frame)
-        if (applied.unreadWorthy) {
-          return { ...applied.state, unreadCount: applied.state.unreadCount + 1 }
-        }
-        return applied.state
-      })
+      setSession((current) => applyWebFrame(current, frame).state)
     })
 
     socket.addEventListener('close', () => {
@@ -1136,28 +1247,46 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [])
 
-  // 进入主界面后建连并拉辅助数据与会话控制状态
+  // 进入主界面后建连并拉辅助数据、角色清单与会话控制状态
   useEffect(() => {
     if (view !== 'app') return
     connectSocket()
     void loadAuxiliary()
-    void loadSessionStatus()
+    void loadRoles()
+    const initialRoleParam =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('role')?.trim() || ''
+        : ''
+    if (initialRoleParam && initialRoleParam !== CLOUD_DEFAULT_ROLE_ID) {
+      void selectRole(initialRoleParam, { syncUrl: false })
+    } else {
+      void loadSessionStatus(CLOUD_DEFAULT_ROLE_ID)
+    }
     return () => closeSocket()
-  }, [view, connectSocket, loadAuxiliary, loadSessionStatus, closeSocket])
+  }, [view, connectSocket, loadAuxiliary, loadRoles, selectRole, loadSessionStatus, closeSocket])
 
-  // 响应推送点击哈希定位（例如 `/#subtasks` 直达后台任务页）
+  // 响应推送点击哈希与角色查询参数定位（例如 `/#subtasks` 或 `/?role=architect`）
   useEffect(() => {
     if (view !== 'app') return
-    const syncHashTab = () => {
+    const syncLocationTarget = () => {
       if (window.location.hash === '#subtasks') {
         setTab('subtasks')
         void loadSubtasks()
       }
+      const roleParam = new URLSearchParams(window.location.search).get('role')?.trim()
+      if (roleParam && roleParam !== sessionRef.current.activeRoleId) {
+        setTab('chat')
+        void selectRole(roleParam, { syncUrl: false })
+      }
     }
-    syncHashTab()
-    window.addEventListener('hashchange', syncHashTab)
-    return () => window.removeEventListener('hashchange', syncHashTab)
-  }, [view, loadSubtasks])
+    syncLocationTarget()
+    window.addEventListener('hashchange', syncLocationTarget)
+    window.addEventListener('popstate', syncLocationTarget)
+    return () => {
+      window.removeEventListener('hashchange', syncLocationTarget)
+      window.removeEventListener('popstate', syncLocationTarget)
+    }
+  }, [view, loadSubtasks, selectRole])
 
   // 助手回复结束时刷新上下文占用与思考档位状态
   const prevCanStopReplyRef = useRef(false)
@@ -1215,12 +1344,16 @@ export const CloudWebApp: React.FC = () => {
 
   useEffect(() => {
     if (view !== 'app') return
-    if (tab === 'chat' && !document.hidden && session.unreadCount > 0) {
-      markRead()
+    if (tab === 'chat' && !document.hidden && computeClearableUnread(sessionRef.current).clearable > 0) {
+      markRead(sessionRef.current.activeRoleId)
     }
     const onVisible = () => {
-      if (!document.hidden && tabRef.current === 'chat' && unreadRef.current > 0) {
-        markRead()
+      if (
+        !document.hidden &&
+        tabRef.current === 'chat' &&
+        computeClearableUnread(sessionRef.current).clearable > 0
+      ) {
+        markRead(sessionRef.current.activeRoleId)
       }
     }
     document.addEventListener('visibilitychange', onVisible)
@@ -1229,7 +1362,17 @@ export const CloudWebApp: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
-  }, [view, tab, wsStatus, session.unreadCount, session.lastSeq, markRead])
+  }, [
+    view,
+    tab,
+    wsStatus,
+    session.unreadCount,
+    session.activeRoleId,
+    session.roles,
+    session.lastSeq,
+    computeClearableUnread,
+    markRead,
+  ])
 
   const toggleTheme = () => {
     const next: WebTheme = theme === 'dark' ? 'light' : 'dark'
@@ -1270,10 +1413,12 @@ export const CloudWebApp: React.FC = () => {
     const body = draft.trim()
     const attachmentIds = pendingAttachments.map((item) => item.id)
     if (!body && attachmentIds.length === 0) return
+    const roleId = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const ok = sendFrame({
       type: 'say',
       text: body,
       clientMessageId: `c-${Date.now().toString(36)}`,
+      roleId,
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!ok) return
@@ -1282,6 +1427,29 @@ export const CloudWebApp: React.FC = () => {
     setSession((prev) => ({ ...prev, awaySummary: null }))
     transcriptRef.current?.scrollToBottom()
   }
+
+  const activeRolesList = useMemo<CloudRoleSummaryRow[]>(() => {
+    if (session.roles.length > 0) return session.roles.filter((r) => !r.archived)
+    return roleDetails.filter((r) => !r.archived)
+  }, [session.roles, roleDetails])
+
+  const archivedRolesList = useMemo<CloudRoleSummaryRow[]>(
+    () => roleDetails.filter((r) => r.archived),
+    [roleDetails]
+  )
+
+  const activeRoleSummary = useMemo(
+    () =>
+      activeRolesList.find((r) => r.id === session.activeRoleId) ??
+      roleDetails.find((r) => r.id === session.activeRoleId) ??
+      null,
+    [activeRolesList, roleDetails, session.activeRoleId]
+  )
+
+  const editingRoleDetail = useMemo(
+    () => (editingRoleId ? (roleDetails.find((r) => r.id === editingRoleId) ?? null) : null),
+    [editingRoleId, roleDetails]
+  )
 
   const stopTask = (taskId: string) => {
     if (!sendFrame({ type: 'stop_task', taskId })) return
@@ -1386,7 +1554,7 @@ export const CloudWebApp: React.FC = () => {
                   label={labelWithBadge}
                   onSelect={() => {
                     setTab(item.id)
-                    if (item.id === 'chat' && session.unreadCount > 0) markRead()
+                    if (item.id === 'chat') markRead(session.activeRoleId)
                     if (item.id === 'subtasks') void loadSubtasks()
                   }}
                 />
@@ -1472,24 +1640,43 @@ export const CloudWebApp: React.FC = () => {
       <main className="flex min-h-0 flex-1 overflow-hidden">
         {tab === 'chat' ? (
           <>
+            <CloudRoleSidebar
+              className="hidden md:flex"
+              roles={activeRolesList}
+              archivedRoles={archivedRolesList}
+              activeRoleId={session.activeRoleId}
+              language={language}
+              onSelectRole={(roleId) => void selectRole(roleId)}
+              onCreateRole={() => void openRoleEditor(null)}
+              onEditRole={(roleId) => void openRoleEditor(roleId)}
+            />
             <section className="chat flex min-h-0 min-w-0 flex-1 flex-col">
+              <CloudRoleMobileBar
+                roles={activeRolesList}
+                archivedRoles={archivedRolesList}
+                activeRoleId={session.activeRoleId}
+                language={language}
+                onSelectRole={(roleId) => void selectRole(roleId)}
+                onCreateRole={() => void openRoleEditor(null)}
+                onEditRole={(roleId) => void openRoleEditor(roleId)}
+              />
               <CloudSessionControls
                 status={sessionStatus}
                 loading={sessionStatusBusy}
                 busy={session.canStopReply}
                 language={language}
-                onRefresh={loadSessionStatus}
+                onRefresh={() => loadSessionStatus(session.activeRoleId)}
                 onCompact={async () => {
                   const res = await request<{ ok?: boolean; error?: string }>(
                     'POST',
                     '/v1/session/compact',
-                    {}
+                    { roleId: session.activeRoleId }
                   )
                   if (!res.ok) {
                     return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
                   }
                   pushLocalNotice('info', t('cloudSessionCompacted'))
-                  await loadSessionStatus()
+                  await loadSessionStatus(session.activeRoleId)
                   return { ok: true }
                 }}
                 onChangeThinking={async (level) => {
@@ -1497,7 +1684,7 @@ export const CloudWebApp: React.FC = () => {
                     ok?: boolean
                     thinkingLevel?: string
                     error?: string
-                  }>('PUT', '/v1/session/thinking', { level })
+                  }>('PUT', '/v1/session/thinking', { level, roleId: session.activeRoleId })
                   if (!res.ok) {
                     return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
                   }
@@ -1513,7 +1700,10 @@ export const CloudWebApp: React.FC = () => {
                     filename?: string
                     content?: string
                     error?: string
-                  }>('GET', `/v1/session/export?lang=${language}`)
+                  }>(
+                    'GET',
+                    `/v1/session/export?lang=${language}&roleId=${encodeURIComponent(session.activeRoleId)}`
+                  )
                   if (!res.ok || typeof res.payload?.content !== 'string') {
                     return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
                   }
@@ -1546,7 +1736,7 @@ export const CloudWebApp: React.FC = () => {
                     </Button>
                   </div>
                 )}
-                {session.awaySummary?.text && (
+                {session.awaySummary?.text && session.activeRoleId === CLOUD_DEFAULT_ROLE_ID && (
                   <div role="status" className="border border-rule-divide bg-panel px-3 py-2">
                     <p className="m-0 type-label text-ink">{t('cloudAwaySummaryTitle')}</p>
                     <p className="m-0 mt-0.5 whitespace-pre-wrap type-caption text-ink-muted">
@@ -1557,8 +1747,8 @@ export const CloudWebApp: React.FC = () => {
                 {session.messages.length === 0 ? (
                   <EmptyState
                     icon={Cloud}
-                    title={t('cloudWebTitle')}
-                    description={t('cloudSessionEmpty')}
+                    title={activeRoleSummary?.name || t('cloudWebTitle')}
+                    description={activeRoleSummary?.description || t('cloudSessionEmpty')}
                   />
                 ) : (
                   (() => {
@@ -1571,6 +1761,7 @@ export const CloudWebApp: React.FC = () => {
                     }
                     const canRewindNow =
                       !session.canStopReply && wsStatus === 'open' && lastUserIndex >= 0
+                    const roleLabel = activeRoleSummary?.name || 'CLOUD'
                     return session.messages.map((message, index) => {
                       const isLastUser = index === lastUserIndex
                       const isLastMessage = index === session.messages.length - 1
@@ -1579,6 +1770,7 @@ export const CloudWebApp: React.FC = () => {
                           key={message.id}
                           message={message}
                           language={language}
+                          assistantLabel={roleLabel}
                           canEdit={canRewindNow && isLastUser}
                           canRetry={canRewindNow && isLastMessage}
                           onRetry={() => {
@@ -1586,6 +1778,7 @@ export const CloudWebApp: React.FC = () => {
                               sendFrame({
                                 type: 'retry',
                                 clientMessageId: `c-${Date.now().toString(36)}`,
+                                roleId: session.activeRoleId,
                               })
                             ) {
                               transcriptRef.current?.scrollToBottom()
@@ -1597,6 +1790,7 @@ export const CloudWebApp: React.FC = () => {
                                 type: 'edit_resend',
                                 text: nextText,
                                 clientMessageId: `c-${Date.now().toString(36)}`,
+                                roleId: session.activeRoleId,
                               })
                             ) {
                               transcriptRef.current?.scrollToBottom()
@@ -1616,6 +1810,7 @@ export const CloudWebApp: React.FC = () => {
                     <CloudApprovalCard
                       key={approval.requestId}
                       approval={approval}
+                      roles={activeRolesList}
                       language={language}
                       onRespond={(requestId, action, reason) => {
                         sendFrame({
@@ -1647,7 +1842,9 @@ export const CloudWebApp: React.FC = () => {
                 onChange={setDraft}
                 onSend={sendChat}
                 canStopReply={session.canStopReply}
-                onStopReply={() => sendFrame({ type: 'stop_reply' })}
+                onStopReply={() =>
+                  sendFrame({ type: 'stop_reply', roleId: session.activeRoleId })
+                }
                 agentStatus={session.agentStatus}
                 agentStatusText={
                   session.agentStatus === 'thinking' || session.agentStatus === 'replying'
@@ -1845,6 +2042,8 @@ export const CloudWebApp: React.FC = () => {
                 <CloudScheduleManager
                   schedules={schedules}
                   recentRuns={scheduleRuns}
+                  roles={activeRolesList}
+                  defaultRoleId={session.activeRoleId}
                   loading={schedulesBusy}
                   language={language}
                   onRefresh={loadSchedules}
@@ -1999,6 +2198,8 @@ export const CloudWebApp: React.FC = () => {
                   dreams={dreams}
                   busy={memoryBusy}
                   docDrafts={docDrafts}
+                  roles={activeRolesList}
+                  activeRoleId={session.activeRoleId}
                   language={language}
                   onDocDraftChange={(name, val) =>
                     setDocDrafts((prev) => ({ ...prev, [name]: val }))
@@ -2242,7 +2443,63 @@ export const CloudWebApp: React.FC = () => {
         devices={session.devices}
         language={language}
         onClose={() => setConfirmPlanOpen(false)}
-        onSubmit={(payload) => sendFrame({ type: 'confirm_plan', ...payload })}
+        onSubmit={(payload) =>
+          sendFrame({ type: 'confirm_plan', ...payload, roleId: session.activeRoleId })
+        }
+      />
+
+      <CloudRoleEditorModal
+        open={roleEditorOpen}
+        role={editingRoleDetail}
+        templates={roleTemplates}
+        catalogModels={roleEditorModels}
+        mcpServers={mcpServers.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled }))}
+        language={language}
+        onClose={() => setRoleEditorOpen(false)}
+        onSave={async (input: CloudRoleSaveInput, existingId?: string) => {
+          const res = existingId
+            ? await request<{ role?: CloudRoleDetailRow; error?: string }>(
+                'PUT',
+                `/v1/roles/${encodeURIComponent(existingId)}`,
+                input
+              )
+            : await request<{ role?: CloudRoleDetailRow; error?: string }>(
+                'POST',
+                '/v1/roles',
+                input
+              )
+          if (!res.ok || !res.payload?.role) {
+            return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+          }
+          pushLocalNotice('info', t('cloudRolesSaved'))
+          await loadRoles()
+          if (!existingId && !res.payload.role.archived) {
+            void selectRole(res.payload.role.id)
+          } else if (
+            existingId &&
+            res.payload.role.archived &&
+            existingId === session.activeRoleId
+          ) {
+            void selectRole(CLOUD_DEFAULT_ROLE_ID)
+          }
+          return { ok: true }
+        }}
+        onDelete={async (roleId, options) => {
+          const qs = options?.deleteMemories ? '?deleteMemories=1' : ''
+          const res = await request<{ ok?: boolean; error?: string }>(
+            'DELETE',
+            `/v1/roles/${encodeURIComponent(roleId)}${qs}`
+          )
+          if (!res.ok) {
+            return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+          }
+          pushLocalNotice('info', t('cloudRolesDeleted'))
+          await loadRoles()
+          if (roleId === session.activeRoleId) {
+            void selectRole(CLOUD_DEFAULT_ROLE_ID)
+          }
+          return { ok: true }
+        }}
       />
     </div>
   )

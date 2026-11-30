@@ -14,6 +14,7 @@ import {
   createAgentSession,
   type ExtensionFactory,
 } from '@earendil-works/pi-coding-agent'
+import { mkdir } from 'fs/promises'
 import * as path from 'path'
 import { AgentCatalogService, isPiOffline, normalizePiOfflineEnv } from './agent-catalog.js'
 import {
@@ -25,6 +26,7 @@ import {
   effectiveLimits,
   normalizePathForCompare,
   sanitizeAgentShellEnv,
+  thinkingLevelsOf,
   type SessionRuntime,
 } from './agent-runtime-types.js'
 import { AgentTitleService } from './agent-title-service.js'
@@ -99,6 +101,7 @@ export type {
   SessionBeforeCompactInfo,
   SessionOpenResult,
   SessionSummary,
+  SessionToolPolicy,
   SkillInfo,
   ToolResultMeta,
 } from './types.js'
@@ -124,10 +127,16 @@ export interface EphemeralPromptProgress {
 export interface EphemeralPromptOptions {
   prompt: string
   systemPrompt?: string
+  /** 可选覆盖模型 ID（必须在当前已配置供应商下可用；不可用时静默回落全局默认模型） */
+  modelId?: string
+  /** 可选覆盖思考档位（模型支持时生效） */
+  thinkingLevel?: string
   /** 严格允许暴露并执行的内置工具名白名单（子 Agent 不允许递归或写操作） */
   allowedToolNames: readonly string[]
   /** 是否同时注入当前已连接的只读 MCP 工具（仅 readOnly === true） */
   includeReadOnlyMcp?: boolean
+  /** 当 includeReadOnlyMcp 为 true 时，可选按 serverId 白名单进一步收敛只读 MCP 工具 */
+  allowedMcpServerIds?: readonly string[]
   /** 附加扩展工厂（如云端只读知识库/记忆/设备查询工具与 URL 守卫） */
   extensionFactories?: ExtensionFactory[]
   /** 覆盖联网扩展路径；未传时复用主配置 */
@@ -525,16 +534,20 @@ export class AgentManager {
     return creation
   }
 
-  private async ensureController(sessionId: string): Promise<SessionController> {
+  private async ensureController(
+    sessionId: string,
+    preferredSessionDir?: string
+  ): Promise<SessionController> {
     const rebinding = this.rebindingPromises.get(sessionId)
     if (rebinding) await rebinding.catch(() => undefined)
     return this.trackControllerCreation(sessionId, async () => {
       const config = this.config
       if (!config) throw new Error('Agent not initialized.')
       const root = config.resolveSessionRoot?.(sessionId) ?? config.workspaceDir
-      const file = await this.repository.findSessionFile(sessionId, root)
+      const targetSessionDir = this.repository.resolveSessionDir(sessionId, preferredSessionDir)
+      const file = await this.repository.findSessionFile(sessionId, root, targetSessionDir)
       if (!file) throw new Error('Session not found.')
-      const manager = SessionManager.open(file, this.sessionDir, root)
+      const manager = SessionManager.open(file, targetSessionDir, root)
       return await this.createController(manager)
     })
   }
@@ -645,18 +658,27 @@ export class AgentManager {
   // 会话生命周期 API
   // ---------------------------------------------------------------------------
 
-  async openSession(sessionId?: string): Promise<SessionOpenResult> {
+  async openSession(
+    sessionId?: string,
+    options?: { sessionDir?: string }
+  ): Promise<SessionOpenResult> {
     try {
       if (!this.modelRuntime || !this.config) {
         return { success: false, error: 'Agent not initialized.' }
       }
       let controller: SessionController
       if (sessionId) {
-        controller = await this.ensureController(sessionId)
-      } else if (this.lastSessionId && this.controllers.has(this.lastSessionId)) {
+        controller = await this.ensureController(sessionId, options?.sessionDir)
+      } else if (!options?.sessionDir && this.lastSessionId && this.controllers.has(this.lastSessionId)) {
         controller = this.controllers.get(this.lastSessionId)!
       } else {
-        const manager = SessionManager.continueRecent(this.config.workspaceDir, this.sessionDir)
+        const targetSessionDir = options?.sessionDir?.trim()
+          ? path.resolve(options.sessionDir)
+          : this.sessionDir
+        if (options?.sessionDir?.trim()) {
+          await mkdir(targetSessionDir, { recursive: true })
+        }
+        const manager = SessionManager.continueRecent(this.config.workspaceDir, targetSessionDir)
         const recentId = manager.getSessionId()
         const rebinding = this.rebindingPromises.get(recentId)
         if (rebinding) await rebinding.catch(() => undefined)
@@ -673,7 +695,7 @@ export class AgentManager {
 
   async createSession(
     root?: string,
-    options?: { permission?: SessionPermission }
+    options?: { permission?: SessionPermission; sessionDir?: string; sessionId?: string }
   ): Promise<SessionOpenResult> {
     try {
       if (!this.modelRuntime || !this.config) {
@@ -681,7 +703,15 @@ export class AgentManager {
       }
       const targetRoot =
         typeof root === 'string' && root.trim() ? path.resolve(root) : this.config.workspaceDir
-      const manager = SessionManager.create(targetRoot, this.sessionDir)
+      const targetSessionDir = options?.sessionDir?.trim()
+        ? path.resolve(options.sessionDir)
+        : this.sessionDir
+      if (options?.sessionDir?.trim()) {
+        await mkdir(targetSessionDir, { recursive: true })
+      }
+      const manager = options?.sessionId?.trim()
+        ? SessionManager.create(targetRoot, targetSessionDir, { id: options.sessionId.trim() })
+        : SessionManager.create(targetRoot, targetSessionDir)
       if (options?.permission) {
         this.seedPermissions.set(
           manager.getSessionId(),
@@ -1049,6 +1079,14 @@ export class AgentManager {
     return this.withController(sessionId, (c) => c.setSessionThinking(level))
   }
 
+  /** 对已打开的活跃会话立即刷新按会话工具与 MCP 白名单策略（未打开的会话下次打开时自动应用） */
+  applySessionToolPolicy(sessionId: string): { success: boolean; error?: string } {
+    const controller = this.controllers.get(sessionId)
+    if (!controller) return { success: true }
+    controller.refreshToolPolicy()
+    return { success: true }
+  }
+
   listPromptResources(
     sessionId: string
   ): Promise<{
@@ -1217,7 +1255,11 @@ export class AgentManager {
     if (this.disposed || !runtime || !config) {
       return { success: false, turnsCount: 0, toolCallsCount: 0, steps: [], error: 'Agent is not initialized.' }
     }
+    const requestedModel = options.modelId?.trim()
+      ? runtime.getModel(config.apiConfig.providerId as never, options.modelId.trim() as never)
+      : undefined
     const model =
+      requestedModel ??
       this.catalogService.resolveActiveModel() ??
       runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
     if (!model) {
@@ -1300,10 +1342,13 @@ export class AgentManager {
     }
 
     const allowedSet = new Set<string>(options.allowedToolNames)
+    const allowedMcpServerSet = Array.isArray(options.allowedMcpServerIds)
+      ? new Set(options.allowedMcpServerIds)
+      : null
     const readOnlyMcpNames: string[] = []
     if (options.includeReadOnlyMcp && this.mcpHost) {
       for (const tool of this.mcpHost.getTools()) {
-        if (tool.readOnly) {
+        if (tool.readOnly && (!allowedMcpServerSet || allowedMcpServerSet.has(tool.serverId))) {
           allowedSet.add(tool.qualifiedName)
           readOnlyMcpNames.push(tool.qualifiedName)
         }
@@ -1477,6 +1522,18 @@ export class AgentManager {
         .map((tool) => tool.name)
       const activeToolNames = registeredNames.filter((name) => allowedSet.has(name))
       session.setActiveToolsByName(activeToolNames)
+
+      if (options.thinkingLevel?.trim()) {
+        try {
+          const supported = thinkingLevelsOf(model)
+          const requested = options.thinkingLevel.trim()
+          if (supported.includes(requested)) {
+            session.setThinkingLevel(requested as any)
+          }
+        } catch {
+          // 模型不支持思考档位时忽略
+        }
+      }
 
       const abortSession = () => {
         if (!session) return

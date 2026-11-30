@@ -3,7 +3,9 @@
  */
 
 import {
+  CLOUD_DEFAULT_ROLE_ID,
   CLOUD_PROTOCOL_VERSION,
+  CLOUD_ROLE_AVATAR_KEYS,
   isCloudTaskActiveStatus,
   type CloudAgentStatusName,
   type CloudAttachmentRow,
@@ -14,6 +16,11 @@ import {
   type CloudDeviceRow,
   type CloudNotice,
   type CloudPendingApprovalRow,
+  type CloudRoleAvatarName,
+  type CloudRoleCapabilitiesRow,
+  type CloudRoleChatSlice,
+  type CloudRoleMemoryPolicyName,
+  type CloudRoleSummaryRow,
   type CloudSecretHitRow,
   type CloudSessionState,
   type CloudSubagentRunRow,
@@ -36,6 +43,228 @@ export function extractEarliestHistoryIndex(messages: readonly CloudChatRow[]): 
     if (match) return Number(match[1])
   }
   return null
+}
+
+/** 获取指定角色的本地聊天切片（若无缓存且为当前激活角色，则回落顶层投影） */
+export function getCloudRoleChatSlice(
+  state: CloudSessionState,
+  roleId: string
+): CloudRoleChatSlice {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const cached = state.roleChats[id]
+  if (cached) {
+    // 若外部（如旧单测或状态重置）直接覆写了顶层 messages/agentStatus，与激活角色切片对齐避免陈旧缓存回流
+    if (
+      id === state.activeRoleId &&
+      (cached.messages !== state.messages ||
+        cached.agentStatus !== state.agentStatus ||
+        cached.canStopReply !== state.canStopReply)
+    ) {
+      return {
+        ...cached,
+        messages: state.messages,
+        agentStatus: state.agentStatus,
+        canStopReply: state.canStopReply,
+      }
+    }
+    return cached
+  }
+  if (id === state.activeRoleId) {
+    return {
+      messages: state.messages,
+      loadedHistory: state.messages.length > 0 || id === CLOUD_DEFAULT_ROLE_ID,
+      agentStatus: state.agentStatus,
+      canStopReply: state.canStopReply,
+    }
+  }
+  const summary = state.roles.find((r) => r.id === id)
+  return {
+    messages: [],
+    loadedHistory: false,
+    agentStatus: summary?.status ?? 'idle',
+    canStopReply: summary?.canStopReply ?? false,
+  }
+}
+
+function commitCloudRoleSlice(
+  state: CloudSessionState,
+  roleId: string,
+  slice: CloudRoleChatSlice,
+  rolePatch?: Partial<CloudRoleSummaryRow>
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const roleChats: Record<string, CloudRoleChatSlice> = {
+    ...state.roleChats,
+    [id]: slice,
+  }
+  const hasRoleEntry = state.roles.some((r) => r.id === id)
+  const roles = hasRoleEntry
+    ? state.roles.map((r) =>
+        r.id === id
+          ? {
+              ...r,
+              status: slice.agentStatus,
+              canStopReply: slice.canStopReply,
+              ...(rolePatch ?? {}),
+            }
+          : r
+      )
+    : state.roles
+  const isActive = state.activeRoleId === id
+  return {
+    ...state,
+    roles,
+    roleChats,
+    ...(isActive
+      ? {
+          messages: slice.messages,
+          agentStatus: slice.agentStatus,
+          canStopReply: slice.canStopReply,
+        }
+      : {}),
+  }
+}
+
+/** 切换当前激活角色，立即将顶层投影切到对应角色切片 */
+export function switchCloudActiveRole(
+  state: CloudSessionState,
+  roleId: string
+): CloudSessionState {
+  const targetId = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  if (targetId === state.activeRoleId) return state
+  const slice = getCloudRoleChatSlice(state, targetId)
+  return {
+    ...state,
+    activeRoleId: targetId,
+    roleChats: {
+      ...state.roleChats,
+      [targetId]: slice,
+    },
+    messages: slice.messages,
+    agentStatus: slice.agentStatus,
+    canStopReply: slice.canStopReply,
+  }
+}
+
+/** 按需拉回某个非默认角色的历史后写入该角色缓存（并合并已到达的实时流式尾巴） */
+export function hydrateCloudRoleHistory(
+  state: CloudSessionState,
+  roleId: string,
+  historyRows: readonly CloudChatRow[]
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const current = getCloudRoleChatSlice(state, id)
+  const historyIds = new Set(historyRows.map((row) => row.id))
+  // 保留拉历史期间已到达的实时流式消息或本地乐观气泡，避免覆盖进行中的回复
+  const liveTail = current.messages.filter(
+    (row) => !historyIds.has(row.id) && (row.streaming || row.id.startsWith('c-'))
+  )
+  const merged = [...historyRows, ...liveTail].slice(-MAX_CLOUD_CHAT_ROWS)
+  return commitCloudRoleSlice(state, id, {
+    ...current,
+    messages: merged,
+    loadedHistory: true,
+  })
+}
+
+/** 向前翻页后将更早历史前置到指定角色的消息切片 */
+export function prependCloudRoleHistory(
+  state: CloudSessionState,
+  roleId: string,
+  older: readonly CloudChatRow[]
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const current = getCloudRoleChatSlice(state, id)
+  return commitCloudRoleSlice(state, id, {
+    ...current,
+    messages: prependCloudHistoryMessages(current.messages, older),
+  })
+}
+
+/** 向指定角色追加乐观用户消息（桌面端发送前即时上屏） */
+export function appendCloudRoleOptimisticMessage(
+  state: CloudSessionState,
+  roleId: string,
+  row: CloudChatRow
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const current = getCloudRoleChatSlice(state, id)
+  return commitCloudRoleSlice(state, id, {
+    ...current,
+    messages: [...current.messages, row].slice(-MAX_CLOUD_CHAT_ROWS),
+  })
+}
+
+function normalizeRoleAvatar(raw: unknown): CloudRoleAvatarName {
+  return typeof raw === 'string' && (CLOUD_ROLE_AVATAR_KEYS as readonly string[]).includes(raw)
+    ? (raw as CloudRoleAvatarName)
+    : 'sparkles'
+}
+
+function normalizeRoleMemoryPolicy(raw: unknown): CloudRoleMemoryPolicyName {
+  return raw === 'role_only' || raw === 'global_only' ? raw : 'global_plus_role'
+}
+
+function normalizeRoleCapabilities(raw: unknown): CloudRoleCapabilitiesRow {
+  const obj = asRecord(raw) ?? {}
+  const mcpMode =
+    obj.mcpMode === 'selected' || obj.mcpMode === 'none' ? obj.mcpMode : ('all' as const)
+  const mcpServerIds = Array.isArray(obj.mcpServerIds)
+    ? obj.mcpServerIds.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+    : undefined
+  return {
+    webSearch: obj.webSearch !== false,
+    knowledgeRead: obj.knowledgeRead !== false,
+    knowledgeWrite: obj.knowledgeWrite !== false,
+    memoryReadWrite: obj.memoryReadWrite !== false,
+    schedules: obj.schedules !== false,
+    desktopDispatch: obj.desktopDispatch !== false,
+    subagents: obj.subagents !== false,
+    mcpMode,
+    ...(mcpMode === 'selected' ? { mcpServerIds: mcpServerIds ?? [] } : {}),
+    allowAsSubagent: Boolean(obj.allowAsSubagent),
+  }
+}
+
+export function normalizeCloudRoleSummary(
+  raw: unknown,
+  now = Date.now()
+): CloudRoleSummaryRow | null {
+  const obj = asRecord(raw)
+  if (!obj) return null
+  const id = String(obj.id ?? '').trim()
+  if (!id) return null
+  return {
+    id,
+    slug: String(obj.slug ?? id).trim() || id,
+    name: String(obj.name ?? id).trim() || id,
+    avatar: normalizeRoleAvatar(obj.avatar),
+    description: typeof obj.description === 'string' ? obj.description : '',
+    isDefault: Boolean(obj.isDefault) || id === CLOUD_DEFAULT_ROLE_ID,
+    archived: Boolean(obj.archived),
+    sortOrder: Number(obj.sortOrder ?? 0),
+    modelId: typeof obj.modelId === 'string' && obj.modelId.trim() ? obj.modelId.trim() : null,
+    thinkingLevel:
+      typeof obj.thinkingLevel === 'string' && obj.thinkingLevel.trim()
+        ? obj.thinkingLevel.trim()
+        : null,
+    capabilities: normalizeRoleCapabilities(obj.capabilities),
+    memoryPolicy: normalizeRoleMemoryPolicy(obj.memoryPolicy),
+    knowledgeTags: Array.isArray(obj.knowledgeTags)
+      ? obj.knowledgeTags.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+      : [],
+    status: normalizeAgentStatus(obj.status),
+    canStopReply: Boolean(obj.canStopReply),
+    unreadCount: Math.max(0, Number(obj.unreadCount ?? 0)),
+    ...(typeof obj.lastMessagePreview === 'string' && obj.lastMessagePreview
+      ? { lastMessagePreview: obj.lastMessagePreview }
+      : {}),
+    ...(typeof obj.lastMessageAt === 'number' && Number.isFinite(obj.lastMessageAt)
+      ? { lastMessageAt: obj.lastMessageAt }
+      : {}),
+    createdAt: Number(obj.createdAt ?? now),
+    updatedAt: Number(obj.updatedAt ?? now),
+  }
 }
 
 /** 将向前翻页拉回的较早历史消息去重并前置拼接到当前消息列表（保持原有顺序与最新消息上限） */
@@ -268,6 +497,7 @@ function normalizePendingApproval(raw: unknown, now = Date.now()): CloudPendingA
   if (!requestId || !toolName) return null
   return {
     requestId,
+    ...(typeof obj.roleId === 'string' && obj.roleId.trim() ? { roleId: obj.roleId.trim() } : {}),
     toolCallId: String(obj.toolCallId ?? ''),
     toolName,
     ...(typeof obj.serverId === 'string' && obj.serverId ? { serverId: obj.serverId } : {}),
@@ -331,6 +561,15 @@ function normalizeSubagentRun(raw: unknown, now = Date.now()): CloudSubagentRunR
   return {
     id,
     title: String(obj.title ?? id),
+    ...(typeof obj.callerRoleId === 'string' && obj.callerRoleId.trim()
+      ? { callerRoleId: obj.callerRoleId.trim() }
+      : {}),
+    ...(typeof obj.targetRoleId === 'string' && obj.targetRoleId.trim()
+      ? { targetRoleId: obj.targetRoleId.trim() }
+      : {}),
+    ...(typeof obj.targetRoleName === 'string' && obj.targetRoleName.trim()
+      ? { targetRoleName: obj.targetRoleName.trim() }
+      : {}),
     status: normalizeSubagentStatus(obj.status),
     ...(typeof obj.currentTool === 'string' && obj.currentTool
       ? { currentTool: obj.currentTool }
@@ -399,12 +638,60 @@ export function applyCloudFrame(
               : [],
           }
         : null
+    const defaultMessages = Array.isArray(snap.messages)
+      ? snap.messages.map((item: unknown) => hydrateCloudMessage(item, now))
+      : []
+    const defaultStatus = normalizeAgentStatus(cloudMeta?.status)
+    const defaultCanStop = Boolean(cloudMeta?.canStopReply)
+    const roles = Array.isArray(snap.roles)
+      ? snap.roles
+          .map((item: unknown) => normalizeCloudRoleSummary(item, now))
+          .filter((row: CloudRoleSummaryRow | null): row is CloudRoleSummaryRow => row !== null)
+      : prev.roles
+    const snapActiveRole =
+      typeof snap.activeRoleId === 'string' && snap.activeRoleId.trim()
+        ? snap.activeRoleId.trim()
+        : CLOUD_DEFAULT_ROLE_ID
+    const preferredActiveRole =
+      prev.activeRoleId &&
+      (roles.length === 0 || roles.some((r) => r.id === prev.activeRoleId && !r.archived))
+        ? prev.activeRoleId
+        : snapActiveRole
+    const nextRoleChats: Record<string, CloudRoleChatSlice> = {}
+    for (const [rid, slice] of Object.entries(prev.roleChats)) {
+      if (rid !== CLOUD_DEFAULT_ROLE_ID && (roles.length === 0 || roles.some((r) => r.id === rid))) {
+        const meta = roles.find((r) => r.id === rid)
+        nextRoleChats[rid] = {
+          ...slice,
+          agentStatus: meta?.status ?? slice.agentStatus,
+          canStopReply: meta?.canStopReply ?? slice.canStopReply,
+        }
+      }
+    }
+    nextRoleChats[CLOUD_DEFAULT_ROLE_ID] = {
+      messages: defaultMessages,
+      loadedHistory: true,
+      agentStatus: defaultStatus,
+      canStopReply: defaultCanStop,
+    }
+    for (const role of roles) {
+      if (!nextRoleChats[role.id]) {
+        nextRoleChats[role.id] = {
+          messages: [],
+          loadedHistory: false,
+          agentStatus: role.status,
+          canStopReply: role.canStopReply,
+        }
+      }
+    }
+    const activeSlice = nextRoleChats[preferredActiveRole] ?? nextRoleChats[CLOUD_DEFAULT_ROLE_ID]
     const next: CloudSessionState = {
       ...prev,
       lastSeq: nextSeq,
-      messages: Array.isArray(snap.messages)
-        ? snap.messages.map((item: unknown) => hydrateCloudMessage(item, now))
-        : [],
+      roles,
+      activeRoleId: preferredActiveRole,
+      roleChats: nextRoleChats,
+      messages: activeSlice.messages,
       tasks: Array.isArray(snap.tasks)
         ? snap.tasks
             .map((item: unknown) => normalizeCloudTask(item, now))
@@ -443,8 +730,8 @@ export function applyCloudFrame(
       lastReadSeq: Number(snap.lastReadSeq ?? 0),
       unreadCount,
       stoppingTaskIds: {},
-      agentStatus: normalizeAgentStatus(cloudMeta?.status),
-      canStopReply: Boolean(cloudMeta?.canStopReply),
+      agentStatus: activeSlice.agentStatus,
+      canStopReply: activeSlice.canStopReply,
     }
     return { state: next, unreadWorthy: false, snapshotUnread: unreadCount > 0 }
   }
@@ -476,35 +763,48 @@ export function applyCloudFrame(
 
   const event = asRecord(frame.event) ?? {}
   const base = nextSeq === prev.lastSeq ? prev : { ...prev, lastSeq: nextSeq }
+  const eventRoleId =
+    typeof event.roleId === 'string' && event.roleId.trim()
+      ? event.roleId.trim()
+      : CLOUD_DEFAULT_ROLE_ID
 
   switch (event.type) {
     case 'message': {
       const msg = event.message
       if (!msg) return { state: base, unreadWorthy: false, snapshotUnread: false }
       const hydrated = hydrateCloudMessage(msg, now)
-      const index = base.messages.findIndex((row) => row.id === hydrated.id)
-      const messages = base.messages.slice()
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const index = slice.messages.findIndex((row) => row.id === hydrated.id)
+      const messages = slice.messages.slice()
       if (index >= 0) messages[index] = { ...messages[index], ...hydrated }
       else messages.push(hydrated)
       return {
-        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
+        state: commitCloudRoleSlice(base, eventRoleId, {
+          ...slice,
+          messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
+        }),
         unreadWorthy: false,
         snapshotUnread: false,
       }
     }
     case 'message_start': {
       const id = String(event.messageId || fallbackMessageId(now))
-      if (base.messages.some((row) => row.id === id)) {
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      if (slice.messages.some((row) => row.id === id)) {
         return { state: base, unreadWorthy: false, snapshotUnread: false }
       }
       const isUser = event.role === 'user'
-      const messages = base.messages.slice()
+      const messages = slice.messages.slice()
       if (isUser && options.matchOptimisticUserEcho && id.startsWith(USER_ECHO_PREFIX)) {
         const localId = id.slice(USER_ECHO_PREFIX.length)
         const idx = messages.findIndex((row) => row.id === localId)
         if (idx >= 0) {
           messages[idx] = { ...messages[idx], id }
-          return { state: { ...base, messages }, unreadWorthy: false, snapshotUnread: false }
+          return {
+            state: commitCloudRoleSlice(base, eventRoleId, { ...slice, messages }),
+            unreadWorthy: false,
+            snapshotUnread: false,
+          }
         }
       }
       if (!isUser) {
@@ -519,7 +819,11 @@ export function applyCloudFrame(
             streaming: true,
             pendingTrace: false,
           }
-          return { state: { ...base, messages }, unreadWorthy: false, snapshotUnread: false }
+          return {
+            state: commitCloudRoleSlice(base, eventRoleId, { ...slice, messages }),
+            unreadWorthy: false,
+            snapshotUnread: false,
+          }
         }
       }
       messages.push({
@@ -531,7 +835,10 @@ export function applyCloudFrame(
         traces: [],
       })
       return {
-        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
+        state: commitCloudRoleSlice(base, eventRoleId, {
+          ...slice,
+          messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
+        }),
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -539,7 +846,8 @@ export function applyCloudFrame(
     case 'text_delta': {
       const delta = String(event.delta ?? '')
       if (!delta) return { state: base, unreadWorthy: false, snapshotUnread: false }
-      const messages = base.messages.slice()
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const messages = slice.messages.slice()
       const targetId = String(event.messageId ?? '')
       // 流式期间用户插话会把 user 气泡插在末尾；优先按 messageId 匹配避免复制同 id 气泡
       let targetIndex = -1
@@ -582,14 +890,18 @@ export function applyCloudFrame(
         })
       }
       return {
-        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
+        state: commitCloudRoleSlice(base, eventRoleId, {
+          ...slice,
+          messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
+        }),
         unreadWorthy: false,
         snapshotUnread: false,
       }
     }
     case 'message_end': {
       const targetId = String(event.messageId ?? '')
-      const messages = base.messages.slice()
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const messages = slice.messages.slice()
       const finalize = (row: CloudChatRow): CloudChatRow => {
         const thinkingDurationMs =
           row.thinkingStartedAt && row.thinkingDurationMs === undefined
@@ -617,13 +929,29 @@ export function applyCloudFrame(
         }
       }
       if (idx >= 0) messages[idx] = finalize(messages[idx])
+      const textStr = String(event.text ?? '')
+      const preview = textStr.replace(/\s+/g, ' ').trim().slice(0, 140)
       const unreadWorthy =
-        !targetId.startsWith(USER_ECHO_PREFIX) && String(event.text ?? '').trim().length > 0
+        !targetId.startsWith(USER_ECHO_PREFIX) && textStr.trim().length > 0
+      const roleEntry = base.roles.find((r) => r.id === eventRoleId)
+      const bumpRoleUnread =
+        unreadWorthy && (incrementUnread || eventRoleId !== base.activeRoleId)
+      const committed = commitCloudRoleSlice(
+        base,
+        eventRoleId,
+        { ...slice, messages },
+        {
+          ...(preview ? { lastMessagePreview: preview, lastMessageAt: Number(event.at ?? now) } : {}),
+          ...(bumpRoleUnread && roleEntry ? { unreadCount: roleEntry.unreadCount + 1 } : {}),
+        }
+      )
       return {
         state: {
-          ...base,
-          messages,
-          unreadCount: incrementUnread && unreadWorthy ? base.unreadCount + 1 : base.unreadCount,
+          ...committed,
+          unreadCount:
+            (incrementUnread || eventRoleId !== base.activeRoleId) && unreadWorthy
+              ? base.unreadCount + 1
+              : base.unreadCount,
         },
         unreadWorthy,
         snapshotUnread: false,
@@ -641,7 +969,8 @@ export function applyCloudFrame(
       ) {
         return { state: base, unreadWorthy: false, snapshotUnread: false }
       }
-      const messages = base.messages.slice()
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const messages = slice.messages.slice()
       const targetId = String(event.messageId ?? '')
       let rowIndex = -1
       if (targetId) {
@@ -727,19 +1056,23 @@ export function applyCloudFrame(
       if (rowIndex >= 0) messages[rowIndex] = updated
       else messages.push(updated)
       return {
-        state: { ...base, messages: messages.slice(-MAX_CLOUD_CHAT_ROWS) },
+        state: commitCloudRoleSlice(base, eventRoleId, {
+          ...slice,
+          messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
+        }),
         unreadWorthy: false,
         snapshotUnread: false,
       }
     }
     case 'cloud_status': {
       const status = normalizeAgentStatus(event.status)
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
       return {
-        state: {
-          ...base,
+        state: commitCloudRoleSlice(base, eventRoleId, {
+          ...slice,
           agentStatus: status,
           canStopReply: status === 'thinking' || status === 'replying',
-        },
+        }),
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -813,8 +1146,42 @@ export function applyCloudFrame(
         unreadCount === 0 && typeof frame.seq === 'number'
           ? Math.max(reportedReadSeq, frame.seq)
           : reportedReadSeq
+      const scopedRoleId =
+        typeof event.roleId === 'string' && event.roleId.trim() ? event.roleId.trim() : null
+      const roleUnreadCount =
+        typeof event.roleUnreadCount === 'number' && Number.isFinite(event.roleUnreadCount)
+          ? Math.max(0, event.roleUnreadCount)
+          : 0
+      const roles = scopedRoleId
+        ? base.roles.map((r) =>
+            r.id === scopedRoleId ? { ...r, unreadCount: roleUnreadCount } : r
+          )
+        : unreadCount === 0
+          ? base.roles.map((r) => (r.unreadCount > 0 ? { ...r, unreadCount: 0 } : r))
+          : base.roles
       return {
-        state: { ...base, lastReadSeq: nextLastReadSeq, unreadCount },
+        state: { ...base, roles, lastReadSeq: nextLastReadSeq, unreadCount },
+        unreadWorthy: false,
+        snapshotUnread: false,
+      }
+    }
+    case 'roles_updated': {
+      const incoming = Array.isArray(event.roles)
+        ? event.roles
+            .map((item: unknown) => normalizeCloudRoleSummary(item, now))
+            .filter((row: CloudRoleSummaryRow | null): row is CloudRoleSummaryRow => row !== null)
+        : []
+      const activeStillPresent =
+        incoming.length === 0 ||
+        incoming.some((r) => r.id === base.activeRoleId && !r.archived)
+      const nextState: CloudSessionState = {
+        ...base,
+        roles: incoming,
+      }
+      return {
+        state: activeStillPresent
+          ? nextState
+          : switchCloudActiveRole(nextState, CLOUD_DEFAULT_ROLE_ID),
         unreadWorthy: false,
         snapshotUnread: false,
       }

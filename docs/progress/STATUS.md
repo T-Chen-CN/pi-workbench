@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力（P0 审批与多轮 Sub-Agent + Phase 1 自有客户端主动通知/PWA Web Push/桌面原生云端通知 + Phase 2 知识库阅读编辑/会话控制/孤儿清理/并行防抖聚合）：Node 24 `node:sqlite` (WAL) v8 关系化索引 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent/推送订阅入库 + `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力（P0 审批与多轮 Sub-Agent + Phase 1 自有客户端主动通知/PWA Web Push/桌面原生云端通知 + Phase 2 知识库阅读编辑/会话控制/孤儿清理/并行防抖聚合 + Multi-Role 多角色独立对话/独立文件资产/分层共享记忆/后台专家委派）：Node 24 `node:sqlite` (WAL) v9 关系化索引 + 角色目录与独立 `roles/<id>/` 文件资产 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent/推送订阅入库 + `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Personal Agent · Multi-Role 多角色与后台专家协同（2026-12-01）**：零新增 npm 依赖，SQLite 升级至 Schema v9（`roles` / `role_read_state` + `memories`/`schedules`/`tasks`/`subagent_runs` 角色归属列，现网数据 100% 无损升级）与 WS v1 `multi-role` 能力——① 独立角色对话与独立落盘资产：内置 `default` 主管家（原地承接 `agent/sessions/` 与 `memory/SOUL.md`）+ 最多 50 个活跃自定义角色（4 个一键启动模板），每角色拥有独立目录 `roles/<id>/{role.json,SOUL.md,sessions/}`、独立会话历史、独立模型/思考档位覆写、独立能力白名单（含 MCP `all`/`selected`/`none`）、独立未读角标与 `/?role=<id>` 推送深链，服务端 `CloudSessionPool` 懒加载并按 LRU 6 淘汰空闲控制器保护 VPS 内存；② 后台专家委派：支持 `list_roles` 与 `spawn_subtask({ role })` 点名任意启用 `allowAsSubagent` 的专家角色，继承其人设/模型/知识库标签并强制取「角色能力 ∩ 严格只读边界」交集（Depth=1）；③ 分层共享记忆（`global_plus_role` / `role_only` / `global_only` 与按作用域隔离的梦境整理），以及桌面端（`cloud:roles:*` IPC + `CloudView`）与 Web/PWA 共享的 `CloudRoleSidebar` / `CloudRoleMobileBar` / `CloudRoleEditorModal`。
 
 - **Cloud Personal Agent Phase 1 & 2 · 自有客户端主动通知、可安装 PWA 与知识库/会话控制升级（2026-11-30）**：① 专注自有客户端（零第三方外部推送）：新增可安装 PWA（`manifest.webmanifest`、仅处理推送的 `sw.js` + `Service-Worker-Allowed: /` + 图标）、基于 `@block65/webcrypto-web-push` 的 RFC 8291/8292 Web Push 引擎（加密 ES256 VAPID、Node 24 原生 `fetch()` 代理兼容、SQLite Schema v8 `push_subscriptions` 表预留 `apns`/`fcm`、4 类事件开关、跨午夜免打扰与审批穿透、404/410 自动清理、120 字锁屏安全摘要）、桌面端 `NotificationRouter` 云端系统通知与点击直达云端页，以及双端共享 `CloudNotificationSettings`；② 新增知识库全文阅读器（`StreamdownView` + `.md` 导出）、笔记编辑重索引（`GET/PUT /v1/knowledge/:id`）与主会话专属 `save_knowledge_note` 工具、云端单会话控制栏 `CloudSessionControls`（`/v1/session/{status,history,compact,thinking,export}` 含累计 Token/费用统计、超 200 条历史向前翻页与全量关键词检索）、`sweeper` 每 6 小时孤儿附件清理，以及 `CloudSession` 并行子任务完成 2.5 秒防抖聚合。
 

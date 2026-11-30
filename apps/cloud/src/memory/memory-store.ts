@@ -27,7 +27,7 @@ export const CLOUD_DOC_WHITELIST = ['AGENTS.md', 'SOUL.md'] as const
 export type CloudDocName = (typeof CLOUD_DOC_WHITELIST)[number]
 
 export const CLOUD_DOC_MAX_BYTES = 64 * 1024
-const MAX_MEMORIES = 200
+const MAX_MEMORIES = 500
 const MAX_DREAMS = 50
 const MAX_CONTENT_LEN = 600
 
@@ -38,6 +38,8 @@ export interface CloudMemoryItem {
   tags: string[]
   source: CloudMemorySource
   pinned: boolean
+  /** 作用域：`null` 或缺省表示全局共享记忆，非空表示归属特定角色的私有记忆 */
+  roleId?: string | null
   createdAt: number
   updatedAt: number
 }
@@ -254,12 +256,24 @@ export class CloudMemoryStore {
 
   // ------------------------------ 结构化记忆 ------------------------------
 
-  listMemories(): CloudMemoryItem[] {
-    if (this.cloudStore) return this.cloudStore.listMemories()
-    return [...this.memories].sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-      return b.updatedAt - a.updatedAt
-    })
+  listMemories(options?: {
+    roleId?: string
+    scope?: 'all' | 'global' | 'role' | 'global_plus_role'
+  }): CloudMemoryItem[] {
+    const all = this.cloudStore
+      ? this.cloudStore.listMemories()
+      : [...this.memories].sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+          return b.updatedAt - a.updatedAt
+        })
+    const scope = options?.scope ?? 'all'
+    if (scope === 'all') return all
+    if (scope === 'global') return all.filter((item) => !item.roleId)
+    const targetRole = options?.roleId?.trim() || ''
+    if (scope === 'role') {
+      return targetRole ? all.filter((item) => item.roleId === targetRole) : []
+    }
+    return all.filter((item) => !item.roleId || (targetRole && item.roleId === targetRole))
   }
 
   findMemory(id: string): CloudMemoryItem | undefined {
@@ -273,11 +287,14 @@ export class CloudMemoryStore {
     tags?: unknown
     source?: CloudMemorySource
     pinned?: boolean
+    roleId?: string | null
     now?: number
   }): Promise<CloudMemoryItem> {
     const content = input.content.trim().slice(0, MAX_CONTENT_LEN)
     if (!content) throw new Error('Memory content cannot be empty')
     const now = input.now ?? Date.now()
+    const normalizedRoleId =
+      typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : null
     const item: CloudMemoryItem = {
       id: `mem-${randomBytes(4).toString('hex')}`,
       kind: normalizeMemoryKind(input.kind),
@@ -285,6 +302,7 @@ export class CloudMemoryStore {
       tags: normalizeTags(input.tags),
       source: input.source ?? 'manual',
       pinned: Boolean(input.pinned),
+      ...(normalizedRoleId ? { roleId: normalizedRoleId } : { roleId: null }),
       createdAt: now,
       updatedAt: now,
     }
@@ -297,7 +315,13 @@ export class CloudMemoryStore {
   /** 用户手工编辑记忆时自动提升为 source='manual'，避免后续被自动抽取或梦境覆盖（F-39） */
   async updateMemory(
     id: string,
-    patch: { kind?: unknown; content?: string; tags?: unknown; pinned?: boolean },
+    patch: {
+      kind?: unknown
+      content?: string
+      tags?: unknown
+      pinned?: boolean
+      roleId?: string | null
+    },
     now = Date.now()
   ): Promise<CloudMemoryItem | null> {
     return this.mutateMemories((items) => {
@@ -309,12 +333,19 @@ export class CloudMemoryStore {
           ? patch.content.trim().slice(0, MAX_CONTENT_LEN)
           : current.content
       if (!nextContent) throw new Error('Memory content cannot be empty')
+      const nextRoleId =
+        patch.roleId === undefined
+          ? (current.roleId ?? null)
+          : typeof patch.roleId === 'string' && patch.roleId.trim()
+            ? patch.roleId.trim()
+            : null
       const updated: CloudMemoryItem = {
         ...current,
         kind: patch.kind !== undefined ? normalizeMemoryKind(patch.kind) : current.kind,
         content: nextContent,
         tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
         pinned: typeof patch.pinned === 'boolean' ? patch.pinned : current.pinned,
+        roleId: nextRoleId,
         source: 'manual',
         updatedAt: now,
       }
@@ -336,19 +367,36 @@ export class CloudMemoryStore {
     })
   }
 
+  async deleteRoleMemories(roleId: string): Promise<number> {
+    if (this.cloudStore) {
+      return this.cloudStore.deleteMemoriesByRole(roleId)
+    }
+    return this.mutateMemories((items) => {
+      const next = items.filter((item) => item.roleId !== roleId)
+      const removed = items.length - next.length
+      return { next, result: removed, changed: removed > 0 }
+    })
+  }
+
   /**
    * 合并自动抽取候选条目（压缩前调用）：
-   * - 按归一化文本去重；
+   * - 按作用域 + 归一化文本去重；
    * - 绝不覆盖或删除 `source === 'manual'` 的手工条目；
    * - 超出上限时优先淘汰最旧的非置顶自动条目。
    */
   async mergeAutoMemories(
     candidates: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>,
     source: 'auto' | 'dream' = 'auto',
-    now = Date.now()
+    now = Date.now(),
+    roleId: string | null = null
   ): Promise<CloudMemoryItem[]> {
+    const normalizedRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : null
     return this.mutateMemories((items) => {
-      const existingKeys = new Set(items.map((item) => normalizeTextKey(item.content)))
+      const existingKeys = new Set(
+        items
+          .filter((item) => (item.roleId ?? null) === normalizedRoleId || !item.roleId)
+          .map((item) => normalizeTextKey(item.content))
+      )
       const added: CloudMemoryItem[] = []
       for (const candidate of candidates) {
         if (typeof candidate.content !== 'string') continue
@@ -363,6 +411,7 @@ export class CloudMemoryStore {
           tags: normalizeTags(candidate.tags),
           source,
           pinned: false,
+          roleId: normalizedRoleId,
           createdAt: now,
           updatedAt: now,
         })
@@ -376,24 +425,36 @@ export class CloudMemoryStore {
   }
 
   /**
-   * 应用梦境整理结果：硬保护所有 `source === 'manual'` 条目，绝不允许梦境删除或覆盖手工记忆。
+   * 应用梦境整理结果：硬保护所有 `source === 'manual'` 条目，绝不允许梦境删除或覆盖手工记忆，
+   * 且严格限制在同一作用域（全局或单角色）内整理，绝不跨角色误合并。
    */
   async applyDreamConsolidation(
     input: {
       removeIds: string[]
       upsert: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>
     },
-    now = Date.now()
+    now = Date.now(),
+    scopeRoleId: string | null = null
   ): Promise<{ added: number; removed: number }> {
+    const normalizedScope =
+      typeof scopeRoleId === 'string' && scopeRoleId.trim() ? scopeRoleId.trim() : null
     return this.mutateMemories((items) => {
       const removable = new Set(
-        items.filter((item) => item.source !== 'manual').map((item) => item.id)
+        items
+          .filter(
+            (item) => item.source !== 'manual' && (item.roleId ?? null) === normalizedScope
+          )
+          .map((item) => item.id)
       )
       const toRemove = new Set(input.removeIds.filter((id) => removable.has(id)))
       const kept = toRemove.size > 0 ? items.filter((item) => !toRemove.has(item.id)) : items
       const removed = items.length - kept.length
 
-      const existingKeys = new Set(kept.map((item) => normalizeTextKey(item.content)))
+      const existingKeys = new Set(
+        kept
+          .filter((item) => (item.roleId ?? null) === normalizedScope)
+          .map((item) => normalizeTextKey(item.content))
+      )
       const added: CloudMemoryItem[] = []
       for (const candidate of input.upsert) {
         if (typeof candidate.content !== 'string') continue
@@ -408,6 +469,7 @@ export class CloudMemoryStore {
           tags: normalizeTags(candidate.tags),
           source: 'dream',
           pinned: false,
+          roleId: normalizedScope,
           createdAt: now,
           updatedAt: now,
         })

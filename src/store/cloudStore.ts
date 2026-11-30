@@ -7,9 +7,13 @@
 
 import { create } from 'zustand'
 import {
+  CLOUD_DEFAULT_ROLE_ID,
   INITIAL_CLOUD_SESSION_STATE,
+  appendCloudRoleOptimisticMessage,
   applyCloudFrame,
-  prependCloudHistoryMessages,
+  hydrateCloudRoleHistory,
+  prependCloudRoleHistory,
+  switchCloudActiveRole,
   type CloudSessionState,
 } from '@pi-workbench/cloud-ui'
 import { api } from '../api'
@@ -63,15 +67,19 @@ interface CloudState extends CloudSessionState {
   answerQuestion: (taskId: string, text: string) => Promise<void>
   /** 向运行中/等待回答的工单直接发送追加指令或回复（C-03d） */
   sendTaskMessage: (taskId: string, text: string) => Promise<boolean>
-  /** 上报已读游标并多端清零未读数（F-52 / C-03c） */
-  markRead: () => Promise<void>
+  /** 上报已读游标并多端清零未读数（F-52 / C-03c + Multi-Role 分角色已读） */
+  markRead: (roleId?: string) => Promise<void>
+  /** 切换当前激活角色 */
+  selectRole: (roleId: string) => void
+  /** 将按需拉回的角色历史写入对应角色切片 */
+  hydrateRoleHistory: (roleId: string, messages: CloudChatRow[]) => void
   confirmPlan: (input: {
     planText: string
     items: Array<{ deviceId: string; workspacePath: string }>
     quota: number
   }) => Promise<boolean>
   applyFrame: (frame: unknown) => void
-  prependHistory: (older: CloudChatRow[]) => void
+  prependHistory: (older: CloudChatRow[], roleId?: string) => void
   applyDeviceState: (state: CloudDeviceState) => void
   applyClientState: (state: CloudClientState) => void
 }
@@ -96,6 +104,9 @@ function messageId(): string {
 
 function pickSessionSlice(state: CloudState): CloudSessionState {
   return {
+    roles: state.roles,
+    activeRoleId: state.activeRoleId,
+    roleChats: state.roleChats,
     messages: state.messages,
     tasks: state.tasks,
     devices: state.devices,
@@ -230,50 +241,48 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     const attachmentIds = attachments.map((item) => item.id).filter(Boolean)
     if (!body && attachmentIds.length === 0) return
     const id = messageId()
+    const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const displayBody =
       body || (attachments.length > 0 ? attachments.map((a) => `[${a.filename}]`).join(' ') : '')
     set((state) => ({
+      ...appendCloudRoleOptimisticMessage(pickSessionSlice(state), roleId, {
+        id,
+        role: 'user' as const,
+        text: displayBody,
+        at: Date.now(),
+        traces: [],
+        ...(attachments.length > 0 ? { attachments } : {}),
+      }),
       awaySummary: null,
-      messages: [
-        ...state.messages,
-        {
-          id,
-          role: 'user' as const,
-          text: displayBody,
-          at: Date.now(),
-          traces: [],
-          ...(attachments.length > 0 ? { attachments } : {}),
-        },
-      ].slice(-2_000),
     }))
     const result = await api.cloudClientSend({
       type: 'say',
       text: body,
       clientMessageId: id,
+      roleId,
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!result.success) {
-      set((state) => ({
-        messages: [
-          ...state.messages,
-          {
-            id: messageId(),
-            role: 'assistant',
-            text: '',
-            at: Date.now(),
-            traces: [],
-            error: result.error ?? '消息未送达',
-          },
-        ],
-      }))
+      set((state) =>
+        appendCloudRoleOptimisticMessage(pickSessionSlice(state), roleId, {
+          id: messageId(),
+          role: 'assistant',
+          text: '',
+          at: Date.now(),
+          traces: [],
+          error: result.error ?? '消息未送达',
+        })
+      )
     }
   },
 
   retryLast: async () => {
     const id = messageId()
+    const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const result = await api.cloudClientSend({
       type: 'retry',
       clientMessageId: id,
+      roleId,
     })
     if (!result.success && result.error) {
       set({ error: result.error })
@@ -286,10 +295,12 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     const body = text.trim()
     if (!body) return false
     const id = messageId()
+    const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const result = await api.cloudClientSend({
       type: 'edit_resend',
       text: body,
       clientMessageId: id,
+      roleId,
     })
     if (!result.success && result.error) {
       set({ error: result.error })
@@ -299,7 +310,8 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   },
 
   stopReply: async () => {
-    await api.cloudClientSend({ type: 'stop_reply' })
+    const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
+    await api.cloudClientSend({ type: 'stop_reply', roleId })
   },
 
   stopTask: async (taskId) => {
@@ -369,21 +381,44 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     return true
   },
 
-  markRead: async () => {
-    const { lastSeq, unreadCount, lastReadSeq, clientState } = get()
+  markRead: async (targetRoleId) => {
+    const { lastSeq, unreadCount, lastReadSeq, clientState, roles, activeRoleId } = get()
     if (clientState.status !== 'open') return
-    // 只在确实存在未读时上报：read_state 广播自身会递增 seq，按 lastSeq > lastReadSeq 触发会造成无限循环风暴
-    if (unreadCount <= 0) return
-    set({ unreadCount: 0, lastReadSeq: Math.max(lastReadSeq, lastSeq) })
-    await api.cloudClientSend({ type: 'mark_read', seq: lastSeq, at: Date.now() })
+    const roleId = targetRoleId?.trim() || activeRoleId || CLOUD_DEFAULT_ROLE_ID
+    const otherRolesUnread = roles.reduce(
+      (sum, role) => (role.id === roleId ? sum : sum + role.unreadCount),
+      0
+    )
+    const activeRoleUnread = roles.find((role) => role.id === roleId)?.unreadCount ?? 0
+    const clearableUnread = Math.max(activeRoleUnread, unreadCount - otherRolesUnread)
+    // 只在当前角色或全局非角色事件确实存在未读时上报，避免 read_state 广播自身递增 seq 引发风暴
+    if (clearableUnread <= 0) return
+    set((state) => ({
+      roles: state.roles.map((role) =>
+        role.id === roleId ? { ...role, unreadCount: 0 } : role
+      ),
+      unreadCount: otherRolesUnread,
+      lastReadSeq: Math.max(lastReadSeq, lastSeq),
+    }))
+    await api.cloudClientSend({ type: 'mark_read', seq: lastSeq, roleId, at: Date.now() })
+  },
+
+  selectRole: (roleId) => {
+    set((state) => switchCloudActiveRole(pickSessionSlice(state), roleId))
+  },
+
+  hydrateRoleHistory: (roleId, messages) => {
+    set((state) => hydrateCloudRoleHistory(pickSessionSlice(state), roleId, messages))
   },
 
   confirmPlan: async (input) => {
+    const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const result = await api.cloudClientSend({
       type: 'confirm_plan',
       planText: input.planText,
       items: input.items,
       quota: input.quota,
+      roleId,
     })
     if (!result.success) {
       set({ error: result.error ?? '确认未送达' })
@@ -416,10 +451,11 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     })
   },
 
-  prependHistory: (older) => {
-    set((state) => ({
-      messages: prependCloudHistoryMessages(state.messages, older),
-    }))
+  prependHistory: (older, targetRoleId) => {
+    set((state) => {
+      const roleId = targetRoleId?.trim() || state.activeRoleId || CLOUD_DEFAULT_ROLE_ID
+      return prependCloudRoleHistory(pickSessionSlice(state), roleId, older)
+    })
   },
 
   applyDeviceState: (state) => set({ deviceState: state }),

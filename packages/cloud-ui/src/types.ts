@@ -168,6 +168,7 @@ export interface CloudMemoryItem {
   tags: string[]
   source: 'auto' | 'dream' | 'manual'
   pinned: boolean
+  roleId?: string | null
   createdAt: number
   updatedAt: number
 }
@@ -195,6 +196,7 @@ export type CloudScheduleExecutionMode = 'main' | 'subagent'
 
 export interface CloudScheduleItem {
   id: string
+  roleId?: string
   title: string
   kind: CloudScheduleKind
   cronExpr: string | null
@@ -224,6 +226,7 @@ export interface CloudScheduleRunItem {
 }
 
 export interface CloudScheduleCreateInput {
+  roleId?: string
   title: string
   kind: CloudScheduleKind
   cronExpr?: string | null
@@ -235,6 +238,7 @@ export interface CloudScheduleCreateInput {
 }
 
 export interface CloudScheduleUpdateInput {
+  roleId?: string
   title?: string
   kind?: CloudScheduleKind
   cronExpr?: string | null
@@ -250,6 +254,7 @@ export type CloudToolApprovalAction = 'allow-once' | 'allow-tool' | 'deny'
 
 export interface CloudPendingApprovalRow {
   requestId: string
+  roleId?: string
   toolCallId: string
   toolName: string
   serverId?: string
@@ -288,6 +293,9 @@ export interface CloudSubagentStepRow {
 export interface CloudSubagentRunRow {
   id: string
   title: string
+  callerRoleId?: string
+  targetRoleId?: string
+  targetRoleName?: string
   status: CloudSubagentStatusName
   currentTool?: string
   turnsCount?: number
@@ -427,8 +435,107 @@ export interface CloudCatalogModel {
 
 export type CloudAgentStatusName = 'idle' | 'thinking' | 'replying' | 'error'
 
+export const CLOUD_DEFAULT_ROLE_ID = 'default'
+
+export const CLOUD_ROLE_AVATAR_KEYS = [
+  'sparkles',
+  'code',
+  'book-open',
+  'calendar',
+  'pen-tool',
+  'compass',
+  'briefcase',
+  'heart',
+  'cpu',
+  'shield',
+  'globe',
+  'layers',
+] as const
+
+export type CloudRoleAvatarName = (typeof CLOUD_ROLE_AVATAR_KEYS)[number]
+export type CloudRoleMemoryPolicyName = 'global_plus_role' | 'role_only' | 'global_only'
+export type CloudRoleMcpModeName = 'all' | 'selected' | 'none'
+
+export interface CloudRoleCapabilitiesRow {
+  webSearch: boolean
+  knowledgeRead: boolean
+  knowledgeWrite: boolean
+  memoryReadWrite: boolean
+  schedules: boolean
+  desktopDispatch: boolean
+  subagents: boolean
+  mcpMode: CloudRoleMcpModeName
+  mcpServerIds?: string[]
+  allowAsSubagent: boolean
+}
+
+export interface CloudRoleSummaryRow {
+  id: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatarName
+  description: string
+  isDefault: boolean
+  archived: boolean
+  sortOrder: number
+  modelId: string | null
+  thinkingLevel: string | null
+  capabilities: CloudRoleCapabilitiesRow
+  memoryPolicy: CloudRoleMemoryPolicyName
+  knowledgeTags: string[]
+  status: CloudAgentStatusName
+  canStopReply: boolean
+  unreadCount: number
+  lastMessagePreview?: string
+  lastMessageAt?: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudRoleDetailRow extends CloudRoleSummaryRow {
+  systemPrompt: string
+  sessionId?: string | null
+}
+
+export interface CloudRoleTemplateRow {
+  key: string
+  slug: string
+  name: string
+  avatar: CloudRoleAvatarName
+  description: string
+  systemPrompt: string
+  memoryPolicy: CloudRoleMemoryPolicyName
+  knowledgeTags: string[]
+  capabilities: CloudRoleCapabilitiesRow
+}
+
+export interface CloudRoleSaveInput {
+  name: string
+  slug?: string
+  avatar?: CloudRoleAvatarName
+  description?: string
+  systemPrompt?: string
+  modelId?: string | null
+  thinkingLevel?: string | null
+  capabilities?: Partial<CloudRoleCapabilitiesRow>
+  memoryPolicy?: CloudRoleMemoryPolicyName
+  knowledgeTags?: string[]
+  archived?: boolean
+  sortOrder?: number
+}
+
+export interface CloudRoleChatSlice {
+  messages: CloudChatRow[]
+  loadedHistory: boolean
+  agentStatus: CloudAgentStatusName
+  canStopReply: boolean
+}
+
 export interface CloudSessionState {
   messages: CloudChatRow[]
+  roles: CloudRoleSummaryRow[]
+  activeRoleId: string
+  roleChats: Record<string, CloudRoleChatSlice>
   tasks: CloudTaskRow[]
   devices: CloudDeviceRow[]
   units: CloudUnitRow[]
@@ -447,6 +554,9 @@ export interface CloudSessionState {
 
 export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
   messages: [],
+  roles: [],
+  activeRoleId: CLOUD_DEFAULT_ROLE_ID,
+  roleChats: {},
   tasks: [],
   devices: [],
   units: [],

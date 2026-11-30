@@ -245,7 +245,7 @@ export async function apiUploadBinary<T = unknown>(
 export function applyWebFrame(prev: WebSessionState, frame: unknown): FrameApplyResult {
   return applyCloudFrame(prev, frame, {
     matchOptimisticUserEcho: false,
-    incrementUnreadOnEvents: false,
+    incrementUnreadOnEvents: true,
   })
 }
 

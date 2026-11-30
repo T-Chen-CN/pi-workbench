@@ -15,7 +15,13 @@ import {
 } from '@pi-workbench/ui'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import { formatCloudTime, parseCloudTagsInput } from './format'
-import type { CloudDocItem, CloudDreamItem, CloudMemoryItem, CloudMemoryKind } from './types'
+import type {
+  CloudDocItem,
+  CloudDreamItem,
+  CloudMemoryItem,
+  CloudMemoryKind,
+  CloudRoleSummaryRow,
+} from './types'
 
 export const CLOUD_MEMORY_KINDS: readonly CloudMemoryKind[] = [
   'fact',
@@ -56,6 +62,8 @@ export interface CloudMemoryManagerProps {
   docs: CloudDocItem[]
   dreams: CloudDreamItem[]
   docDrafts: Record<string, string>
+  roles?: CloudRoleSummaryRow[]
+  activeRoleId?: string
   loading?: boolean
   language?: Language
   /** `tabs` 用于桌面端弹窗；`cards` 用于云端 Web 独立标签页 */
@@ -67,6 +75,7 @@ export interface CloudMemoryManagerProps {
   onAddMemory: (input: {
     kind: CloudMemoryKind
     content: string
+    roleId?: string | null
   }) => Promise<CloudMemoryMutationResult>
   onUpdateMemory: (input: {
     id: string
@@ -92,6 +101,8 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   docs,
   dreams,
   docDrafts,
+  roles = [],
+  activeRoleId = 'default',
   loading = false,
   language = 'zh',
   layout = 'cards',
@@ -108,6 +119,8 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   const [tab, setTab] = useState<'memories' | 'docs' | 'dreams'>('memories')
   const [kindFilter, setKindFilter] = useState<'all' | CloudMemoryKind>('all')
   const [kind, setKind] = useState<CloudMemoryKind>('fact')
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'global' | 'role'>('all')
+  const [targetRoleScope, setTargetRoleScope] = useState<'global' | 'role'>('global')
   const [content, setContent] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [memoryFeedback, setMemoryFeedback] = useState<FeedbackState>(null)
@@ -126,10 +139,19 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   const [dreamRunning, setDreamRunning] = useState(false)
   const [dreamFeedback, setDreamFeedback] = useState<FeedbackState>(null)
 
-  const filteredMemories = useMemo(
-    () => (kindFilter === 'all' ? memories : memories.filter((item) => item.kind === kindFilter)),
-    [memories, kindFilter]
-  )
+  const hasMultipleRoles = roles.length > 1
+  const currentRoleName = roles.find((r) => r.id === activeRoleId)?.name ?? activeRoleId
+  const resolveRoleLabel = (rid?: string | null): string | null => {
+    if (!rid) return null
+    return roles.find((r) => r.id === rid)?.name ?? rid
+  }
+
+  const filteredMemories = useMemo(() => {
+    let list = memories
+    if (scopeFilter === 'global') list = list.filter((item) => !item.roleId)
+    else if (scopeFilter === 'role') list = list.filter((item) => item.roleId === activeRoleId)
+    return kindFilter === 'all' ? list : list.filter((item) => item.kind === kindFilter)
+  }, [memories, kindFilter, scopeFilter, activeRoleId])
 
   const currentDocMeta = docs.find((doc) => doc.name === selectedDoc)
   const currentDocValue =
@@ -148,7 +170,15 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
     if (!trimmed) return
     setSubmitting(true)
     try {
-      const res = await onAddMemory({ kind, content: trimmed })
+      const roleId =
+        hasMultipleRoles && activeRoleId !== 'default' && targetRoleScope === 'role'
+          ? activeRoleId
+          : null
+      const res = await onAddMemory({
+        kind,
+        content: trimmed,
+        ...(hasMultipleRoles ? { roleId } : {}),
+      })
       if (res.ok) {
         setContent('')
         setMemoryFeedback({ text: translate(language, 'cloudWebMemoryAdded'), tone: 'info' })
@@ -250,7 +280,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
 
   const memorySectionBody = (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <div className="w-28 flex-shrink-0">
           <Select
             aria-label={translate(language, 'cloudWebMemoryKindAria')}
@@ -264,6 +294,20 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
             ))}
           </Select>
         </div>
+        {hasMultipleRoles && activeRoleId !== 'default' && (
+          <div className="w-32 flex-shrink-0">
+            <Select
+              aria-label={translate(language, 'cloudRolesMemoryTargetScope')}
+              value={targetRoleScope}
+              onChange={(event) =>
+                setTargetRoleScope(event.target.value === 'role' ? 'role' : 'global')
+              }
+            >
+              <option value="global">{translate(language, 'cloudRolesMemoryScopeGlobal')}</option>
+              <option value="role">{currentRoleName}</option>
+            </Select>
+          </div>
+        )}
         <Input
           aria-label={translate(language, 'cloudWebMemoryAddAria')}
           placeholder={translate(
@@ -295,6 +339,34 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
           {translate(language, 'cloudMemoryAdd')}
         </Button>
       </div>
+
+      {hasMultipleRoles && memories.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1">
+          <Button
+            variant={scopeFilter === 'all' ? 'primary' : 'ghost'}
+            size="sm"
+            onClick={() => setScopeFilter('all')}
+          >
+            {translate(language, 'cloudRolesMemoryScopeAll')}
+          </Button>
+          <Button
+            variant={scopeFilter === 'global' ? 'primary' : 'ghost'}
+            size="sm"
+            onClick={() => setScopeFilter('global')}
+          >
+            {translate(language, 'cloudRolesMemoryScopeGlobal')}
+          </Button>
+          {activeRoleId !== 'default' && (
+            <Button
+              variant={scopeFilter === 'role' ? 'primary' : 'ghost'}
+              size="sm"
+              onClick={() => setScopeFilter('role')}
+            >
+              {currentRoleName}
+            </Button>
+          )}
+        </div>
+      )}
 
       {showKindFilter && memories.length > 0 && (
         <div className="flex flex-wrap items-center gap-1" role="group" aria-label={translate(language, 'cloudWebMemoryKindFilterAria')}>
@@ -413,6 +485,10 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
                 <div className="flex items-center gap-2">
                   <Caption className="text-ink-muted">
                     {kindText} · {sourceText}
+                    {(() => {
+                      const roleLabel = resolveRoleLabel(item.roleId)
+                      return roleLabel ? ` · ${roleLabel}` : ''
+                    })()}
                     {item.pinned ? ` · ${translate(language, 'cloudWebMemoryPinnedTag')}` : ''}
                   </Caption>
                   <div className="ml-auto flex items-center gap-1">

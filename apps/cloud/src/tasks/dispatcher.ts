@@ -57,6 +57,7 @@ export interface DispatchRequest {
   commit: boolean
   diffLimitBytes?: number
   idempotencyKey?: string
+  roleId?: string
 }
 
 export type DispatchOutcome =
@@ -325,6 +326,7 @@ export class TaskDispatcher {
 
     const task: CloudTaskSnapshot = {
       id: this.nextTaskId(),
+      ...(request.roleId ? { roleId: request.roleId } : {}),
       spec,
       status: 'queued',
       idempotencyKey: key,
@@ -1011,6 +1013,7 @@ export class TaskDispatcher {
       eventId: `evt-${task.id}-${kind}-${this.now()}`,
       kind,
       taskId: task.id,
+      ...(task.roleId ? { roleId: task.roleId } : {}),
       deviceId: task.spec.deviceId,
       at: this.now(),
       summary,

@@ -15,6 +15,7 @@ import {
   type CloudMcpTestInput,
   type CloudNotificationPrefsInputContract,
   type CloudPairInput,
+  type CloudRoleSaveInputContract,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
   type CloudSessionHistoryInputContract,
@@ -140,8 +141,13 @@ const electronAPI: ElectronAPIContract = {
   cloudSaveConfig: (config: CloudConfigInput) => invoke('cloud:saveConfig', config),
   cloudFetchModels: (input: { providerId: string }) => invoke('cloud:fetchModels', input),
   cloudGetMemoryData: () => invoke('cloud:getMemoryData'),
-  cloudAddMemory: (input: { kind?: string; content: string; tags?: string[]; pinned?: boolean }) =>
-    invoke('cloud:addMemory', input),
+  cloudAddMemory: (input: {
+    kind?: string
+    content: string
+    tags?: string[]
+    pinned?: boolean
+    roleId?: string | null
+  }) => invoke('cloud:addMemory', input),
   cloudUpdateMemory: (input: {
     id: string
     kind?: string
@@ -152,7 +158,7 @@ const electronAPI: ElectronAPIContract = {
   cloudDeleteMemory: (id: string) => invoke('cloud:deleteMemory', id),
   cloudSaveDoc: (input: { name: 'AGENTS.md' | 'SOUL.md'; content: string }) =>
     invoke('cloud:saveDoc', input),
-  cloudRunDream: () => invoke('cloud:runDream'),
+  cloudRunDream: (roleId?: string) => invoke('cloud:runDream', roleId),
   cloudMcpList: () => invoke('cloud:mcp:list'),
   cloudMcpSave: (input: McpServerSaveInput) => invoke('cloud:mcp:save', input),
   cloudMcpDelete: (id: string) => invoke('cloud:mcp:delete', id),
@@ -195,18 +201,27 @@ const electronAPI: ElectronAPIContract = {
   cloudSubtasksList: (limit?: number) => invoke('cloud:subtasks:list', limit),
   cloudSubtasksGet: (runId: string) => invoke('cloud:subtasks:get', runId),
   cloudSubtasksCancel: (runId: string) => invoke('cloud:subtasks:cancel', runId),
-  cloudSessionStatus: () => invoke('cloud:session:status'),
+  cloudSessionStatus: (roleId?: string) => invoke('cloud:session:status', roleId),
   cloudSessionHistory: (input?: CloudSessionHistoryInputContract) =>
     invoke('cloud:session:history', input),
-  cloudSessionCompact: () => invoke('cloud:session:compact'),
-  cloudSessionSetThinking: (level: string) => invoke('cloud:session:setThinking', level),
-  cloudSessionExport: (language?: 'zh' | 'en') => invoke('cloud:session:export', language),
+  cloudSessionCompact: (roleId?: string) => invoke('cloud:session:compact', roleId),
+  cloudSessionSetThinking: (level: string, roleId?: string) =>
+    invoke('cloud:session:setThinking', level, roleId),
+  cloudSessionExport: (language?: 'zh' | 'en', roleId?: string) =>
+    invoke('cloud:session:export', language, roleId),
   cloudNotificationsGet: () => invoke('cloud:notifications:get'),
   cloudNotificationsSave: (prefs: CloudNotificationPrefsInputContract) =>
     invoke('cloud:notifications:save', prefs),
   cloudNotificationsDeleteSub: (id: string) => invoke('cloud:notifications:deleteSub', id),
   cloudNotificationsTest: (subscriptionId?: string) =>
     invoke('cloud:notifications:test', subscriptionId),
+  cloudRolesList: (options?: { includeArchived?: boolean }) =>
+    invoke('cloud:roles:list', options),
+  cloudRolesCreate: (input: CloudRoleSaveInputContract) => invoke('cloud:roles:create', input),
+  cloudRolesUpdate: (input: CloudRoleSaveInputContract & { id: string }) =>
+    invoke('cloud:roles:update', input),
+  cloudRolesDelete: (input: { id: string; deleteMemories?: boolean }) =>
+    invoke('cloud:roles:delete', input),
   onCloudState: (callback: (state: CloudDeviceState) => void) => {
     const listener = (_event: IpcRendererEvent, state: CloudDeviceState) => callback(state)
     ipcRenderer.on('cloud:state', listener)

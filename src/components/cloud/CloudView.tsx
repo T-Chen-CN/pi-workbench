@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import {
   CLOUD_ACTIVE_TASK_STATUSES,
+  CLOUD_DEFAULT_ROLE_ID,
   CLOUD_PROVIDER_PRESETS,
   CloudApprovalCard,
   CloudAuthorizationCard,
@@ -31,6 +32,8 @@ import {
   CloudMemoryManager,
   CloudNoticeCard,
   CloudNotificationSettings,
+  CloudRoleEditorModal,
+  CloudRoleSidebar,
   CloudScheduleManager,
   CloudSessionControls,
   CloudSubtaskManager,
@@ -47,6 +50,10 @@ import {
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudNotificationConfigView,
+  type CloudRoleDetailRow,
+  type CloudRoleSaveInput,
+  type CloudRoleSummaryRow,
+  type CloudRoleTemplateRow,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
   type CloudSessionHistoryPage,
@@ -109,6 +116,7 @@ function downloadMarkdownText(filename: string, content: string): void {
 const CloudMessageItem = React.memo(function CloudMessageItem({
   message,
   language,
+  assistantLabel = 'CLOUD',
   canRetry,
   canEdit,
   onRetry,
@@ -116,6 +124,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
 }: {
   message: CloudChatRow
   language: 'zh' | 'en'
+  assistantLabel?: string
   canRetry?: boolean
   canEdit?: boolean
   onRetry?: () => void
@@ -146,7 +155,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
       }
     >
       <div className="flex items-center gap-2 type-caption text-ink-muted">
-        <span className="type-eyebrow">{message.role === 'user' ? 'YOU' : 'CLOUD'}</span>
+        <span className="type-eyebrow">{message.role === 'user' ? 'YOU' : assistantLabel}</span>
         <span className="type-data">{formatTime(message.at)}</span>
         {message.streaming && (
           <span
@@ -259,6 +268,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const clientState = useCloudStore((state) => state.clientState)
   const initialized = useCloudStore((state) => state.initialized)
   const error = useCloudStore((state) => state.error)
+  const roles = useCloudStore((state) => state.roles)
+  const activeRoleId = useCloudStore((state) => state.activeRoleId)
   const messages = useCloudStore((state) => state.messages)
   const awaySummary = useCloudStore((state) => state.awaySummary)
   const tasks = useCloudStore((state) => state.tasks)
@@ -275,6 +286,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
 
   const init = useCloudStore((state) => state.init)
   const markRead = useCloudStore((state) => state.markRead)
+  const selectRole = useCloudStore((state) => state.selectRole)
+  const hydrateRoleHistory = useCloudStore((state) => state.hydrateRoleHistory)
   const refreshStatus = useCloudStore((state) => state.refreshStatus)
   const refreshWorkspaces = useCloudStore((state) => state.refreshWorkspaces)
   const reconnect = useCloudStore((state) => state.reconnect)
@@ -305,6 +318,14 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
   const [sessionStatusLoading, setSessionStatusLoading] = useState(false)
   const [loadingEarlierHistory, setLoadingEarlierHistory] = useState(false)
+  const [roleDetails, setRoleDetails] = useState<CloudRoleDetailRow[]>([])
+  const [roleTemplates, setRoleTemplates] = useState<CloudRoleTemplateRow[]>([])
+  const [roleEditorOpen, setRoleEditorOpen] = useState(false)
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null)
+  const [roleEditorModels, setRoleEditorModels] = useState<CloudCatalogModel[]>([])
+  const [roleEditorMcpServers, setRoleEditorMcpServers] = useState<
+    Array<{ id: string; name: string; enabled: boolean }>
+  >([])
   const [answerDraft, setAnswerDraft] = useState<Record<string, string>>({})
   const [instructionDraft, setInstructionDraft] = useState<Record<string, string>>({})
   const transcriptHandleRef = useRef<StreamingTranscriptHandle | null>(null)
@@ -316,18 +337,102 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     void init()
   }, [init])
 
-  const loadSessionStatus = useCallback(async () => {
-    if (typeof api.cloudSessionStatus !== 'function') return
-    setSessionStatusLoading(true)
-    try {
-      const res = await api.cloudSessionStatus()
-      if (res.success && res.status) {
-        setSessionStatus(res.status)
-      }
-    } finally {
-      setSessionStatusLoading(false)
+  const loadRoles = useCallback(async () => {
+    if (typeof api.cloudRolesList !== 'function') return
+    const res = await api.cloudRolesList({ includeArchived: true })
+    if (res.success) {
+      setRoleDetails(res.roles)
+      setRoleTemplates(res.templates)
     }
   }, [])
+
+  const loadSessionStatus = useCallback(
+    async (targetRoleId?: string) => {
+      if (typeof api.cloudSessionStatus !== 'function') return
+      const roleId = targetRoleId ?? activeRoleId
+      setSessionStatusLoading(true)
+      try {
+        const res = await api.cloudSessionStatus(roleId)
+        if (res.success && res.status) {
+          setSessionStatus(res.status)
+        }
+      } finally {
+        setSessionStatusLoading(false)
+      }
+    },
+    [activeRoleId]
+  )
+
+  const handleSelectRole = useCallback(
+    async (roleId: string) => {
+      const targetId = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+      selectRole(targetId)
+      const slice = useCloudStore.getState().roleChats[targetId]
+      if (!slice?.loadedHistory && typeof api.cloudSessionHistory === 'function') {
+        const res = await api.cloudSessionHistory({ roleId: targetId, limit: 200 })
+        if (res.success && res.page) {
+          const hydrated = res.page.messages.map((item) => hydrateCloudMessage(item))
+          hydrateRoleHistory(targetId, hydrated)
+        }
+      }
+      void loadSessionStatus(targetId)
+      void markRead(targetId)
+    },
+    [selectRole, hydrateRoleHistory, loadSessionStatus, markRead]
+  )
+
+  const openRoleEditor = useCallback(
+    async (roleId: string | null) => {
+      setEditingRoleId(roleId)
+      setRoleEditorOpen(true)
+      await loadRoles()
+      // 按需拉取当前供应商的模型目录与已配置 MCP 列表供角色能力/模型覆写使用
+      const [cfgRes, mcpRes] = await Promise.all([
+        typeof api.cloudGetConfig === 'function' ? api.cloudGetConfig() : Promise.resolve(null),
+        typeof api.cloudMcpList === 'function' ? api.cloudMcpList() : Promise.resolve(null),
+      ])
+      if (mcpRes?.success) {
+        setRoleEditorMcpServers(
+          mcpRes.servers.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled }))
+        )
+      }
+      const providerId = cfgRes?.success ? cfgRes.config?.providerId : undefined
+      if (providerId && typeof api.cloudFetchModels === 'function') {
+        const catRes = await api.cloudFetchModels({ providerId })
+        if (catRes.success) {
+          const entries: CloudCatalogModel[] =
+            catRes.catalog && catRes.catalog.length > 0
+              ? catRes.catalog
+              : catRes.models.map((id) => ({ id }))
+          setRoleEditorModels(entries)
+        }
+      }
+    },
+    [loadRoles]
+  )
+
+  const activeRolesList = useMemo<CloudRoleSummaryRow[]>(() => {
+    if (roles.length > 0) return roles.filter((r) => !r.archived)
+    return roleDetails.filter((r) => !r.archived)
+  }, [roles, roleDetails])
+
+  const archivedRolesList = useMemo<CloudRoleSummaryRow[]>(
+    () => roleDetails.filter((r) => r.archived),
+    [roleDetails]
+  )
+
+  const activeRoleSummary = useMemo(
+    () =>
+      activeRolesList.find((r) => r.id === activeRoleId) ??
+      roleDetails.find((r) => r.id === activeRoleId) ??
+      null,
+    [activeRolesList, roleDetails, activeRoleId]
+  )
+
+  const editingRoleDetail = useMemo(
+    () => (editingRoleId ? (roleDetails.find((r) => r.id === editingRoleId) ?? null) : null),
+    [editingRoleId, roleDetails]
+  )
 
   const earliestHistoryIndex = useMemo(
     () => extractEarliestHistoryIndex(messages),
@@ -343,24 +448,29 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     ) {
       return
     }
+    const targetRoleId = activeRoleId
     setLoadingEarlierHistory(true)
     try {
-      const res = await api.cloudSessionHistory({ before: earliestHistoryIndex, limit: 50 })
+      const res = await api.cloudSessionHistory({
+        roleId: targetRoleId,
+        before: earliestHistoryIndex,
+        limit: 50,
+      })
       if (!res.success || !res.page) {
         if (res.error) toast.error(res.error)
         return
       }
       const hydrated = res.page.messages.map((item) => hydrateCloudMessage(item))
-      prependHistory(hydrated)
+      prependHistory(hydrated, targetRoleId)
     } finally {
       setLoadingEarlierHistory(false)
     }
-  }, [earliestHistoryIndex, loadingEarlierHistory, prependHistory])
+  }, [activeRoleId, earliestHistoryIndex, loadingEarlierHistory, prependHistory])
 
   const searchHistory = useCallback(
     async (query: string): Promise<CloudSessionHistoryPage | null> => {
       if (typeof api.cloudSessionHistory !== 'function') return null
-      const res = await api.cloudSessionHistory({ query, limit: 30 })
+      const res = await api.cloudSessionHistory({ roleId: activeRoleId, query, limit: 30 })
       if (!res.success || !res.page) {
         if (res.error) toast.error(res.error)
         return null
@@ -373,14 +483,15 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
         query: res.page.query ?? query,
       }
     },
-    []
+    [activeRoleId]
   )
 
   useEffect(() => {
     if (linked && clientState.status === 'open') {
       void loadSessionStatus()
+      void loadRoles()
     }
-  }, [linked, clientState.status, loadSessionStatus])
+  }, [linked, clientState.status, loadSessionStatus, loadRoles])
 
   useEffect(() => {
     if (linked && prevCanStopReplyRef.current && !canStopReply) {
@@ -389,15 +500,29 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     prevCanStopReplyRef.current = canStopReply
   }, [linked, canStopReply, loadSessionStatus])
 
-  // 云端页处于可见态且确实存在未读时上报已读：绝不能用 lastSeq > lastReadSeq 触发，否则 read_state 广播自身递增 seq 会引发无限风暴
+  // 云端页处于可见态且当前角色（或全局事件）存在未读时上报已读：绝不误清其他角色的未读计数，也不因 read_state 广播自身引发风暴
   useEffect(() => {
     if (clientState.status !== 'open') return
-    if (unreadCount > 0 && (typeof document === 'undefined' || !document.hidden)) {
-      void markRead()
+    const computeClearable = (state: ReturnType<typeof useCloudStore.getState>): number => {
+      const targetId = state.activeRoleId || CLOUD_DEFAULT_ROLE_ID
+      const otherUnread = state.roles.reduce(
+        (sum, r) => (r.id === targetId ? sum : sum + r.unreadCount),
+        0
+      )
+      const activeUnread = state.roles.find((r) => r.id === targetId)?.unreadCount ?? 0
+      return Math.max(activeUnread, state.unreadCount - otherUnread)
+    }
+    if (
+      computeClearable(useCloudStore.getState()) > 0 &&
+      (typeof document === 'undefined' || !document.hidden)
+    ) {
+      void markRead(activeRoleId)
     }
     const onVisible = () => {
       const current = useCloudStore.getState()
-      if (!document.hidden && current.unreadCount > 0) void current.markRead()
+      if (!document.hidden && computeClearable(current) > 0) {
+        void current.markRead(current.activeRoleId)
+      }
     }
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
@@ -405,7 +530,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
-  }, [clientState.status, unreadCount, markRead])
+  }, [clientState.status, unreadCount, activeRoleId, roles, markRead])
 
   const statusLabel = useMemo(() => {
     switch (deviceState.status) {
@@ -607,6 +732,17 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
+        {linked && (
+          <CloudRoleSidebar
+            roles={activeRolesList}
+            archivedRoles={archivedRolesList}
+            activeRoleId={activeRoleId}
+            language={language}
+            onSelectRole={(roleId) => void handleSelectRole(roleId)}
+            onCreateRole={() => void openRoleEditor(null)}
+            onEditRole={(roleId) => void openRoleEditor(roleId)}
+          />
+        )}
         <section className="flex min-h-0 min-w-0 flex-1 flex-col">
           {linked ? (
             <>
@@ -615,19 +751,19 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 loading={sessionStatusLoading}
                 busy={canStopReply}
                 language={language}
-                onRefresh={loadSessionStatus}
+                onRefresh={() => loadSessionStatus(activeRoleId)}
                 onCompact={async () => {
-                  const res = await api.cloudSessionCompact()
+                  const res = await api.cloudSessionCompact(activeRoleId)
                   if (!res.success) {
                     toast.error(res.error ?? t('unknownError'))
                     return { ok: false, error: res.error }
                   }
                   toast.success(t('cloudSessionCompacted'))
-                  await loadSessionStatus()
+                  await loadSessionStatus(activeRoleId)
                   return { ok: true }
                 }}
                 onChangeThinking={async (level) => {
-                  const res = await api.cloudSessionSetThinking(level)
+                  const res = await api.cloudSessionSetThinking(level, activeRoleId)
                   if (!res.success) {
                     toast.error(res.error ?? t('unknownError'))
                     return { ok: false, error: res.error }
@@ -639,7 +775,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                   return { ok: true }
                 }}
                 onExportMarkdown={async () => {
-                  const res = await api.cloudSessionExport(language)
+                  const res = await api.cloudSessionExport(language, activeRoleId)
                   if (!res.success || typeof res.content !== 'string') {
                     toast.error(res.error ?? t('unknownError'))
                     return { ok: false, error: res.error }
@@ -670,7 +806,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                     </Button>
                   </div>
                 )}
-                {awaySummary && (
+                {awaySummary && activeRoleId === CLOUD_DEFAULT_ROLE_ID && (
                   <div
                     role="status"
                     className="rounded border border-rule-divide bg-panel px-3 py-2"
@@ -682,8 +818,11 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 {!initialized || messages.length === 0 ? (
                   <EmptyState
                     icon={Cloud}
-                    title={t('cloudSession')}
-                    description={error ?? t('cloudSessionEmpty')}
+                    title={activeRoleSummary?.name || t('cloudSession')}
+                    description={
+                      error ??
+                      (activeRoleSummary?.description || t('cloudSessionEmpty'))
+                    }
                   />
                 ) : (
                   (() => {
@@ -695,6 +834,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                       }
                     }
                     const canRewindNow = !canStopReply && clientState.status === 'open' && lastUserIndex >= 0
+                    const roleLabel = activeRoleSummary?.name || 'CLOUD'
                     return messages.map((message, index) => {
                       const isLastUser = index === lastUserIndex
                       const isLastMessage = index === messages.length - 1
@@ -703,6 +843,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                           key={message.id}
                           message={message}
                           language={language}
+                          assistantLabel={roleLabel}
                           canEdit={canRewindNow && isLastUser}
                           canRetry={canRewindNow && isLastMessage}
                           onRetry={() => {
@@ -727,6 +868,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                     <CloudApprovalCard
                       key={approval.requestId}
                       approval={approval}
+                      roles={activeRolesList}
                       language={language}
                       onRespond={async (requestId, action, reason) => {
                         await respondApproval(requestId, action, reason)
@@ -879,10 +1021,64 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
 
       <AuthorizeDialog open={authorizeOpen} onClose={() => setAuthorizeOpen(false)} />
       <CloudSubtasksModal open={subtasksOpen} onClose={() => setSubtasksOpen(false)} />
-      <CloudScheduleModal open={schedulesOpen} onClose={() => setSchedulesOpen(false)} />
+      <CloudScheduleModal
+        open={schedulesOpen}
+        onClose={() => setSchedulesOpen(false)}
+        roles={activeRolesList}
+        activeRoleId={activeRoleId}
+      />
       <CloudKnowledgeModal open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} />
-      <CloudMemoryModal open={memoryOpen} onClose={() => setMemoryOpen(false)} />
+      <CloudMemoryModal
+        open={memoryOpen}
+        onClose={() => setMemoryOpen(false)}
+        roles={activeRolesList}
+        activeRoleId={activeRoleId}
+      />
       <CloudConfigModal open={configOpen} onClose={() => setConfigOpen(false)} />
+      <CloudRoleEditorModal
+        open={roleEditorOpen}
+        role={editingRoleDetail}
+        templates={roleTemplates}
+        catalogModels={roleEditorModels}
+        mcpServers={roleEditorMcpServers}
+        language={language}
+        onClose={() => setRoleEditorOpen(false)}
+        onSave={async (input: CloudRoleSaveInput, existingId?: string) => {
+          const res = existingId
+            ? await api.cloudRolesUpdate({ ...input, id: existingId })
+            : await api.cloudRolesCreate(input)
+          if (!res.success || !res.role) {
+            const err = res.error ?? t('unknownError')
+            toast.error(err)
+            return { ok: false, error: err }
+          }
+          toast.success(t('cloudRolesSaved'))
+          await loadRoles()
+          if (!existingId && !res.role.archived) {
+            void handleSelectRole(res.role.id)
+          } else if (existingId && res.role.archived && existingId === activeRoleId) {
+            void handleSelectRole(CLOUD_DEFAULT_ROLE_ID)
+          }
+          return { ok: true }
+        }}
+        onDelete={async (roleId, options) => {
+          const res = await api.cloudRolesDelete({
+            id: roleId,
+            deleteMemories: options?.deleteMemories,
+          })
+          if (!res.success) {
+            const err = res.error ?? t('unknownError')
+            toast.error(err)
+            return { ok: false, error: err }
+          }
+          toast.success(t('cloudRolesDeleted'))
+          await loadRoles()
+          if (roleId === activeRoleId) {
+            void handleSelectRole(CLOUD_DEFAULT_ROLE_ID)
+          }
+          return { ok: true }
+        }}
+      />
     </div>
   )
 }
@@ -1440,7 +1636,12 @@ const AuthorizeDialog: React.FC<{ open: boolean; onClose: () => void }> = ({ ope
  * 云端记忆、留存文档（AGENTS.md / SOUL.md）与梦境整理弹窗（F-39 / F-41 / C-03a）：
  * 薄包装 `@pi-workbench/cloud-ui` 的 `CloudMemoryManager`，接入桌面 IPC 与 toast。
  */
-const CloudMemoryModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
+const CloudMemoryModal: React.FC<{
+  open: boolean
+  onClose: () => void
+  roles: CloudRoleSummaryRow[]
+  activeRoleId: string
+}> = ({ open, onClose, roles, activeRoleId }) => {
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
   const [loading, setLoading] = useState(false)
@@ -1477,6 +1678,8 @@ const CloudMemoryModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           docs={docs}
           dreams={dreams}
           docDrafts={docDrafts}
+          roles={roles}
+          activeRoleId={activeRoleId}
           loading={loading}
           language={language}
           layout="tabs"
@@ -1486,8 +1689,12 @@ const CloudMemoryModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
             setDocDrafts((prev) => ({ ...prev, [name]: value }))
           }
           onRefresh={refresh}
-          onAddMemory={async ({ kind, content }) => {
-            const res = await api.cloudAddMemory({ kind, content })
+          onAddMemory={async ({ kind, content, roleId }) => {
+            const res = await api.cloudAddMemory({
+              kind,
+              content,
+              ...(roleId !== undefined ? { roleId } : {}),
+            })
             if (res.success && res.memory) {
               setMemories((prev) => [res.memory!, ...prev])
               toast.success(t('cloudSaved'))
@@ -1557,10 +1764,12 @@ const CloudMemoryModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
 }
 
 /** 云端定时任务与提醒弹窗（Personal Agent M2a）：薄包装 `@pi-workbench/cloud-ui` 的 `CloudScheduleManager` */
-const CloudScheduleModal: React.FC<{ open: boolean; onClose: () => void }> = ({
-  open,
-  onClose,
-}) => {
+const CloudScheduleModal: React.FC<{
+  open: boolean
+  onClose: () => void
+  roles: CloudRoleSummaryRow[]
+  activeRoleId: string
+}> = ({ open, onClose, roles, activeRoleId }) => {
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
   const [loading, setLoading] = useState(false)
@@ -1599,6 +1808,8 @@ const CloudScheduleModal: React.FC<{ open: boolean; onClose: () => void }> = ({
           <CloudScheduleManager
             schedules={schedules}
             recentRuns={runs}
+            roles={roles}
+            defaultRoleId={activeRoleId}
             loading={loading}
             language={language}
             onRefresh={refresh}

@@ -129,6 +129,14 @@ export interface SessionBeforeCompactInfo {
   willRetry: boolean
 }
 
+/** 按会话覆写工具与 MCP 可用策略（例如云端多角色按能力开关裁剪工具） */
+export interface SessionToolPolicy {
+  toolAllowlist?: readonly string[]
+  allowMcpTools?: boolean
+  /** 当 allowMcpTools 为 true 且提供该数组时，仅放行所属 serverId 在列表内的 MCP 工具 */
+  allowedMcpServerIds?: readonly string[]
+}
+
 export interface AgentConfig {
   workspaceDir: string
   /** Agent 数据目录（默认为 {workspace}/.pi-workbench/agent） */
@@ -160,6 +168,8 @@ export interface AgentConfig {
   requestApproval?: (request: ApprovalRequestPayload) => Promise<ApprovalDecision>
   /** 会话当前绑定的工作树根；未提供时使用 workspaceDir */
   resolveSessionRoot?: (sessionId: string) => string | undefined
+  /** 会话独立的 JSONL 落盘目录（例如云端各角色的 `roles/<roleId>/sessions/`）；缺省使用 `agentDir/sessions` */
+  resolveSessionDir?: (sessionId: string) => string | undefined
   /**
    * 文档内容抽取（主进程实现）。`read` 工具遇到 pdf / docx / xlsx / pptx 等
    * 扩展名时回调它；返回 `null` 表示不是文档，交回内置 read 按文本处理。
@@ -192,6 +202,8 @@ export interface AgentConfig {
    * 宿主用它注入守卫 / 自定义工具；不要在这里重复内置扩展。
    */
   extensionFactories?: ExtensionFactory[]
+  /** 按会话 ID 动态追加扩展工厂（例如云端各角色绑定独立 roleId 上下文，避免共享可变状态） */
+  getSessionExtensionFactories?: (sessionId: string) => ExtensionFactory[]
   /** 内置扩展开关；缺省全开 */
   builtinExtensions?: AgentExtensionToggles
   /**
@@ -200,6 +212,8 @@ export interface AgentConfig {
    * （`read` / `ls` / `grep` / `find` / `edit` / `write` / `bash`）。
    */
   toolAllowlist?: string[]
+  /** 按会话 ID 覆写工具白名单与 MCP 放行策略（未返回或返回 undefined 时回退全局 toolAllowlist / allowMcpTools） */
+  resolveSessionToolPolicy?: (sessionId: string) => SessionToolPolicy | undefined
   /**
    * 一轮真正结束（`agent_settled`，排队已空）时回调。
    * 事件唤醒产生的轮次没有 `chat()` 调用，宿主要靠它复位「正在回复」。

@@ -105,15 +105,27 @@ export class SessionRepository {
     return infoCwd === workspaceRoot
   }
 
+  /** 计算会话对应的磁盘目录：优先显式覆盖，其次宿主的 resolveSessionDir，最后回退默认 sessionDir */
+  resolveSessionDir(sessionId: string, preferredSessionDir?: string): string {
+    if (preferredSessionDir && preferredSessionDir.trim()) return path.resolve(preferredSessionDir)
+    const fromConfig = this.deps.getConfig()?.resolveSessionDir?.(sessionId)
+    if (fromConfig && fromConfig.trim()) return path.resolve(fromConfig)
+    return this.deps.getSessionDir()
+  }
+
   /**
    * 会话文件按 id 查找，同时强制校验归属当前工作区（防跨工作区打开/改名/删除共享 sessionDir 下的他人会话）。
    * 优先走 O(1) 仅读首行 header 的 `SessionManager.findById`，避免每次打开/重命名/删除都全量扫盘读取所有 `.jsonl`；
    * 仅当按已知工作区根未命中（例如历史链接工作树已解绑）时才回退 `SessionManager.listAll`。
    */
-  async findSessionFile(sessionId: string, preferredRoot?: string): Promise<string | null> {
+  async findSessionFile(
+    sessionId: string,
+    preferredRoot?: string,
+    preferredSessionDir?: string
+  ): Promise<string | null> {
     const config = this.deps.getConfig()
     if (!config) return null
-    const sessionDir = this.deps.getSessionDir()
+    const sessionDir = this.resolveSessionDir(sessionId, preferredSessionDir)
     try {
       const resolvedRoot =
         preferredRoot ?? config.resolveSessionRoot?.(sessionId) ?? config.workspaceDir
@@ -175,8 +187,13 @@ export class SessionRepository {
    * 按会话文件重建管理器。文件还不存在（新会话尚未落盘）时用原 id 在目标根重新创建：
    * 直接 open 一个不存在的路径会让 SDK 生成新的会话 id。
    */
-  openManagerForRoot(sessionId: string, file: string | null, root: string): SessionManager {
-    const sessionDir = this.deps.getSessionDir()
+  openManagerForRoot(
+    sessionId: string,
+    file: string | null,
+    root: string,
+    preferredSessionDir?: string
+  ): SessionManager {
+    const sessionDir = this.resolveSessionDir(sessionId, preferredSessionDir)
     return file
       ? SessionManager.open(file, sessionDir, root)
       : SessionManager.create(root, sessionDir, { id: sessionId })
@@ -238,9 +255,10 @@ export class SessionRepository {
     const config = this.deps.getConfig()
     if (!config) return { success: false, error: 'Agent not initialized.' }
     const root = config.resolveSessionRoot?.(sessionId) ?? config.workspaceDir
-    const file = await this.findSessionFile(sessionId, root)
+    const sessionDir = this.resolveSessionDir(sessionId)
+    const file = await this.findSessionFile(sessionId, root, sessionDir)
     if (!file) return { success: false, error: 'Session not found.' }
-    const manager = SessionManager.open(file, this.deps.getSessionDir(), root)
+    const manager = SessionManager.open(file, sessionDir, root)
     manager.appendSessionInfo(title)
     return { success: true }
   }
@@ -260,7 +278,8 @@ export class SessionRepository {
 
       // 会话 extras 以 id 为文件名，必须先确认 id 不属于其他工作区，避免跨工作区误删
       const root = config.resolveSessionRoot?.(sessionId) ?? config.workspaceDir
-      const file = await this.findSessionFile(sessionId, root)
+      const sessionDir = this.resolveSessionDir(sessionId)
+      const file = await this.findSessionFile(sessionId, root, sessionDir)
       if (!file && !options.hadLocalRuntime && (await this.isForeignSessionOnDisk(sessionId))) {
         return { success: true }
       }
@@ -269,7 +288,7 @@ export class SessionRepository {
       if (file) {
         resolvedFile = path.resolve(file)
         const normalizedResolved = normalizePathForCompare(resolvedFile)
-        const normalizedSessionDir = normalizePathForCompare(this.deps.getSessionDir())
+        const normalizedSessionDir = normalizePathForCompare(sessionDir)
         const sessionDirPrefix = normalizedSessionDir.endsWith(path.sep)
           ? normalizedSessionDir
           : normalizedSessionDir + path.sep

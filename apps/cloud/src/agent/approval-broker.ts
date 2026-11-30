@@ -44,8 +44,8 @@ export interface CloudApprovalBrokerDeps {
   isBuiltinAllowedTool: (toolName: string) => boolean
   /** 查询已发现的 MCP 工具元信息（只读 / 破坏性注解 / 服务器名） */
   getMcpToolInfo: (qualifiedName: string) => McpToolInfo | null
-  /** 当前主会话轮次是否由在线用户交互发起（false 表示定时/后台唤醒，禁止阻塞等人工确认） */
-  isInteractiveTurn: () => boolean
+  /** 当前会话轮次是否由在线用户交互发起（false 表示定时/后台唤醒，禁止阻塞等人工确认） */
+  isInteractiveTurn: (roleId?: string) => boolean
   timeoutMs?: number
   now?: () => number
 }
@@ -118,7 +118,8 @@ export class CloudApprovalBroker {
     toolName: string,
     toolCallId: string,
     args: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    roleId?: string
   ): Promise<CloudApprovalDecision> {
     if (signal?.aborted) {
       return Promise.resolve({ action: 'deny', reason: 'Tool call was aborted.' })
@@ -133,6 +134,7 @@ export class CloudApprovalBroker {
 
     const approval: CloudPendingApproval = {
       requestId,
+      ...(roleId ? { roleId } : {}),
       toolCallId,
       toolName,
       ...(info?.serverId ? { serverId: info.serverId } : {}),
@@ -210,8 +212,8 @@ export class CloudApprovalBroker {
     }
   }
 
-  /** 构造注册到云端主会话的 Pi SDK `tool_call` 拦截扩展 */
-  createExtension(): ExtensionFactory {
+  /** 构造注册到云端角色会话的 Pi SDK `tool_call` 拦截扩展 */
+  createExtension(roleId?: string): ExtensionFactory {
     return (pi) => {
       pi.on('tool_call', async (event: unknown, ctx?: { signal?: AbortSignal }) => {
         try {
@@ -237,7 +239,7 @@ export class CloudApprovalBroker {
           }
 
           // 非交互轮次（无人值守的定时提醒或后台回流）绝不挂起等待人工审批
-          if (!this.deps.isInteractiveTurn()) {
+          if (!this.deps.isInteractiveTurn(roleId)) {
             this.deps.logger.info(
               `[cloud] blocked tool in non-interactive turn (requires approval): ${toolName}`
             )
@@ -251,7 +253,8 @@ export class CloudApprovalBroker {
             toolName,
             String(ev.toolCallId ?? ''),
             ev.input ?? ev.args ?? {},
-            signal
+            signal,
+            roleId
           )
           if (decision.action === 'allow-once' || decision.action === 'allow-tool') {
             return undefined

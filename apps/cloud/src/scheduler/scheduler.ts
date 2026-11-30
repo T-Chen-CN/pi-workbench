@@ -26,6 +26,7 @@ export const MISSED_ONCE_GRACE_MS = 15 * 60 * 1000
 export const DEFAULT_SCHEDULE_TIMEZONE = 'Asia/Shanghai'
 
 export interface CreateScheduleInput {
+  roleId?: string
   title: string
   kind: CloudScheduleKind
   cronExpr?: string | null
@@ -39,6 +40,7 @@ export interface CreateScheduleInput {
 }
 
 export interface UpdateScheduleInput {
+  roleId?: string
   title?: string
   kind?: CloudScheduleKind
   cronExpr?: string | null
@@ -260,8 +262,15 @@ export class CloudScheduler {
     const executionMode: CloudScheduleExecutionMode =
       input.executionMode === 'subagent' ? 'subagent' : 'main'
 
+    const roleId =
+      typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : 'default'
+    if (roleId !== 'default' && !this.deps.store.getRole(roleId)) {
+      return { ok: false, error: `Unknown role: ${roleId}` }
+    }
+
     const record: CloudScheduleRecord = {
       id: `sch-${randomBytes(4).toString('hex')}`,
+      roleId,
       title,
       kind,
       cronExpr,
@@ -347,8 +356,17 @@ export class CloudScheduler {
           : 'main'
         : existing.executionMode
 
+    const roleId =
+      patch.roleId !== undefined
+        ? String(patch.roleId).trim() || 'default'
+        : existing.roleId || 'default'
+    if (roleId !== 'default' && !this.deps.store.getRole(roleId)) {
+      return { ok: false, error: `Unknown role: ${roleId}` }
+    }
+
     const updated: CloudScheduleRecord = {
       ...existing,
+      roleId,
       title,
       kind,
       cronExpr,

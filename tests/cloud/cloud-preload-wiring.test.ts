@@ -43,6 +43,10 @@ describe('preload 与 cloud IPC 通道一一对应', () => {
     expect(registered).toContain('cloud:notifications:save')
     expect(registered).toContain('cloud:notifications:deleteSub')
     expect(registered).toContain('cloud:notifications:test')
+    expect(registered).toContain('cloud:roles:list')
+    expect(registered).toContain('cloud:roles:create')
+    expect(registered).toContain('cloud:roles:update')
+    expect(registered).toContain('cloud:roles:delete')
     expect(registered.filter((name) => !forwarded.includes(name))).toEqual([])
   })
 

@@ -10,10 +10,14 @@
 
 import { createHash } from 'crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
-import type { CloudTaskResult } from 'pi-bridge'
+import {
+  CLOUD_DEFAULT_ROLE_ID,
+  type CloudRoleMemoryPolicy,
+  type CloudTaskResult,
+} from 'pi-bridge'
 import { CLOUD_TOOL_NAMES } from './cloud-session.js'
 import { toolError, toolText } from './cloud-session.js'
-import type { CloudStore } from '../store/store.js'
+import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 import {
@@ -33,6 +37,7 @@ export interface CloudToolsDeps {
   store: CloudStore
   hub: Hub
   dispatcher: TaskDispatcher
+  roleId?: string
   now?: () => number
 }
 
@@ -229,7 +234,11 @@ export function createCloudToolsExtension(deps: CloudToolsDeps): ExtensionFactor
             )
             .digest('hex')
             .slice(0, 24)}`
-        const outcome = await deps.dispatcher.dispatch({ ...request, idempotencyKey })
+        const outcome = await deps.dispatcher.dispatch({
+          ...request,
+          idempotencyKey,
+          roleId: deps.roleId ?? CLOUD_DEFAULT_ROLE_ID,
+        })
         if (!outcome.ok) return toolError(`${outcome.code}: ${outcome.message}`)
         return toolText(
           `Dispatched ${outcome.task.id} (status ${outcome.task.status}). Do not wait; you will be woken by task events.`
@@ -342,18 +351,33 @@ function normalizeMemoryDedupKey(text: string): string {
 
 export interface CloudMemoryToolsOptions {
   now?: () => number
+  /** 当前会话角色上下文（用于分层记忆可见域与写入作用域判定） */
+  getRoleContext?: () => {
+    roleId: string
+    isDefault: boolean
+    memoryPolicy: CloudRoleMemoryPolicy
+  }
 }
 
 /**
- * Agent 主动记忆工具（Personal Agent M1）：
- * - `remember`：主动记录用户偏好、长期事实、项目约定等（以 `source: 'auto'` 落库，去重且不覆盖手写条目）
- * - `search_memories`：检索全部历史记忆（突破每轮默认 Top-K 注入上限）
- * - `forget_memory`：按 ID 删除过时记忆（手写条目默认保护，需显式 `confirmManual: true`）
+ * Agent 主动记忆工具（Personal Agent M1 + Multi-Role 分层记忆）：
+ * - `remember`：主动记录用户偏好、长期事实、项目约定等（支持 `scope: 'global' | 'role'`，去重且不覆盖手写条目）
+ * - `search_memories`：按角色 `memoryPolicy` 检索可见域历史记忆
+ * - `forget_memory`：按 ID 删除过时记忆（禁止删除他角色私有记忆；手写条目需 `confirmManual: true`）
  */
 export function createCloudMemoryToolsExtension(
   memoryStore: CloudMemoryStore,
   options: CloudMemoryToolsOptions = {}
 ): ExtensionFactory {
+  const resolveRoleCtx = () =>
+    options.getRoleContext?.() ?? {
+      roleId: CLOUD_DEFAULT_ROLE_ID,
+      isDefault: true,
+      memoryPolicy: 'global_plus_role' as CloudRoleMemoryPolicy,
+    }
+  const visibleScopeOf = (policy: CloudRoleMemoryPolicy): 'global' | 'role' | 'global_plus_role' =>
+    policy === 'role_only' ? 'role' : policy === 'global_only' ? 'global' : 'global_plus_role'
+
   return (pi) => {
     pi.registerTool({
       name: 'remember',
@@ -363,6 +387,7 @@ export function createCloudMemoryToolsExtension(
       promptSnippet: 'remember: save a durable fact, preference, project note, decision, or todo',
       promptGuidelines: [
         'Use remember when the user states a lasting preference, personal context, recurring workflow, or explicitly asks you to remember something.',
+        'Use scope="global" for user-wide profile facts/preferences shared across roles, or scope="role" for role-specific working context.',
         'Do not store secrets, passwords, API keys, or fleeting turn-only chatter.',
       ],
       parameters: {
@@ -382,12 +407,18 @@ export function createCloudMemoryToolsExtension(
             items: { type: 'string' },
             description: 'Optional short tags (up to 8) for retrieval',
           },
+          scope: {
+            type: 'string',
+            enum: ['global', 'role'],
+            description:
+              'Optional memory scope: "global" (shared across roles) or "role" (private to this role). Defaults to "global" for the chief role and "role" for specialist roles.',
+          },
         },
         required: ['content'],
       } as any,
       async execute(
         _id: string,
-        params: { kind?: string; content?: string; tags?: string[] }
+        params: { kind?: string; content?: string; tags?: string[]; scope?: 'global' | 'role' }
       ) {
         const content = String(params?.content ?? '').trim()
         if (!content) return toolError('content is required.')
@@ -395,9 +426,29 @@ export function createCloudMemoryToolsExtension(
         if (dedupKey.length < 2) {
           return toolError('content is too short to store as a durable memory.')
         }
-        const existing = memoryStore
-          .listMemories()
-          .find((item) => normalizeMemoryDedupKey(item.content) === dedupKey)
+        const ctx = resolveRoleCtx()
+        let targetRoleId: string | null
+        if (ctx.memoryPolicy === 'role_only') {
+          targetRoleId = ctx.roleId
+        } else if (ctx.memoryPolicy === 'global_only') {
+          targetRoleId = null
+        } else if (params?.scope === 'global') {
+          targetRoleId = null
+        } else if (params?.scope === 'role') {
+          targetRoleId = ctx.isDefault ? null : ctx.roleId
+        } else {
+          targetRoleId = ctx.isDefault ? null : ctx.roleId
+        }
+
+        const visible = memoryStore.listMemories({
+          scope: visibleScopeOf(ctx.memoryPolicy),
+          roleId: ctx.roleId,
+        })
+        const existing = visible.find(
+          (item) =>
+            normalizeMemoryDedupKey(item.content) === dedupKey &&
+            (item.roleId ?? null) === targetRoleId
+        )
         if (existing) {
           return toolText(
             `Already remembered as ${existing.id} (${existing.kind}): ${existing.content}`
@@ -409,9 +460,11 @@ export function createCloudMemoryToolsExtension(
           tags: Array.isArray(params?.tags) ? params.tags : [],
           source: 'auto',
           pinned: false,
+          roleId: targetRoleId,
           now: options.now?.(),
         })
-        return toolText(`Saved memory ${item.id} (${item.kind}): ${item.content}`)
+        const scopeLabel = item.roleId ? `role:${item.roleId}` : 'global'
+        return toolText(`Saved memory ${item.id} (${item.kind}, ${scopeLabel}): ${item.content}`)
       },
     })
 
@@ -419,8 +472,8 @@ export function createCloudMemoryToolsExtension(
       name: 'search_memories',
       label: 'Search memories',
       description:
-        'Search all stored long-term cloud memories by keyword and/or category. Use this when you need to recall details beyond what was automatically injected into this turn.',
-      promptSnippet: 'search_memories: search all long-term memories by query or category',
+        'Search stored long-term cloud memories visible to this role by keyword and/or category. Use this when you need to recall details beyond what was automatically injected into this turn.',
+      promptSnippet: 'search_memories: search long-term memories by query or category',
       parameters: {
         type: 'object',
         properties: {
@@ -453,7 +506,11 @@ export function createCloudMemoryToolsExtension(
         const rawLimit = typeof params?.limit === 'number' && Number.isFinite(params.limit) ? params.limit : 20
         const limit = Math.min(50, Math.max(1, Math.floor(rawLimit)))
 
-        let pool = memoryStore.listMemories()
+        const ctx = resolveRoleCtx()
+        let pool = memoryStore.listMemories({
+          scope: visibleScopeOf(ctx.memoryPolicy),
+          roleId: ctx.roleId,
+        })
         if (kindFilter) {
           pool = pool.filter((item) => item.kind === kindFilter)
         }
@@ -499,8 +556,9 @@ export function createCloudMemoryToolsExtension(
         }
         const lines = sliced.map((item) => {
           const tags = item.tags.length > 0 ? ` [${item.tags.join(', ')}]` : ''
+          const scopeTag = item.roleId ? ` [role:${item.roleId}]` : ''
           const pin = item.pinned ? ' ★' : ''
-          return `- [${item.id}] (${item.kind}, ${item.source}${pin}) ${item.content}${tags}`
+          return `- [${item.id}] (${item.kind}, ${item.source}${pin}) ${item.content}${scopeTag}${tags}`
         })
         return toolText(`Found ${sliced.length} memory item(s):\n${lines.join('\n')}`)
       },
@@ -528,6 +586,13 @@ export function createCloudMemoryToolsExtension(
         if (!id) return toolError('id is required.')
         const existing = memoryStore.findMemory(id)
         if (!existing) return toolError(`Memory not found: ${id}`)
+        const ctx = resolveRoleCtx()
+        if (existing.roleId && existing.roleId !== ctx.roleId) {
+          return toolError(`Memory ${id} belongs to another role and cannot be modified here.`)
+        }
+        if (!existing.roleId && ctx.memoryPolicy === 'role_only') {
+          return toolError(`Memory ${id} is outside this role's memory scope.`)
+        }
         if (existing.source === 'manual' && params?.confirmManual !== true) {
           return toolError(
             `Memory ${id} was authored manually by the user ("${existing.content}"). Confirm with the user and pass confirmManual=true to delete it.`
@@ -543,10 +608,14 @@ export function createCloudMemoryToolsExtension(
 }
 
 /**
- * Agent 定时任务 / 提醒工具（Personal Agent M2a）：
- * 允许用户在对话中直接创建周期巡检、新闻早报或单次提醒。
+ * Agent 定时任务 / 提醒工具（Personal Agent M2a + Multi-Role）：
+ * 允许用户在对话中直接创建周期巡检、新闻早报或单次提醒（默认归属当前角色）。
  */
-export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): ExtensionFactory {
+export function createCloudScheduleToolsExtension(
+  scheduler: CloudScheduler,
+  options: { defaultRoleId?: string } = {}
+): ExtensionFactory {
+  const defaultRoleId = options.defaultRoleId ?? CLOUD_DEFAULT_ROLE_ID
   return (pi) => {
     pi.registerTool({
       name: 'create_schedule',
@@ -584,7 +653,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
             type: 'string',
             enum: ['main', 'subagent'],
             description:
-              '"main" (default) wakes the main chat session directly; "subagent" runs read-only research in an isolated background sub-agent first and delivers only the concise summary + archived knowledge doc back to the main session (recommended for daily briefings / monitoring).',
+              '"main" (default) wakes the role chat session directly; "subagent" runs read-only research in an isolated background sub-agent first and delivers only the concise summary + archived knowledge doc back to the role session (recommended for daily briefings / monitoring).',
           },
         },
         required: ['title', 'kind', 'prompt'],
@@ -602,6 +671,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
         }
       ) {
         const created = scheduler.create({
+          roleId: defaultRoleId,
           title: String(params?.title ?? ''),
           kind: params?.kind === 'once' ? 'once' : 'cron',
           cronExpr: params?.cronExpr ?? null,
@@ -616,7 +686,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
         const s = created.schedule
         const nextText = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'
         return toolText(
-          `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, mode=${s.executionMode}, tz=${s.timezone}, nextRun=${nextText})`
+          `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, role=${s.roleId ?? defaultRoleId}, mode=${s.executionMode}, tz=${s.timezone}, nextRun=${nextText})`
         )
       },
     })
@@ -724,7 +794,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
  */
 export function createCloudKnowledgeToolsExtension(
   knowledge: CloudKnowledgeService,
-  options: { allowWrite?: boolean } = {}
+  options: { allowWrite?: boolean; getPreferredTags?: () => string[] } = {}
 ): ExtensionFactory {
   return (pi) => {
     pi.registerTool({
@@ -753,10 +823,23 @@ export function createCloudKnowledgeToolsExtension(
           typeof params?.limit === 'number' && Number.isFinite(params.limit)
             ? Math.min(20, Math.max(1, Math.floor(params.limit)))
             : 6
-        const hits = knowledge.search(query, {
-          ...(typeof params?.tag === 'string' && params.tag.trim() ? { tag: params.tag.trim() } : {}),
-          limit,
+        const explicitTag = typeof params?.tag === 'string' && params.tag.trim() ? params.tag.trim() : undefined
+        const preferredTags = !explicitTag ? (options.getPreferredTags?.() ?? []) : []
+        const rawHits = knowledge.search(query, {
+          ...(explicitTag ? { tag: explicitTag } : {}),
+          limit: preferredTags.length > 0 ? Math.min(20, limit * 2) : limit,
         })
+        const preferredSet = new Set(preferredTags.map((t) => t.toLowerCase()))
+        const hits =
+          preferredSet.size > 0
+            ? [...rawHits]
+                .sort((a, b) => {
+                  const aPref = a.tags.some((t) => preferredSet.has(t.toLowerCase())) ? 1 : 0
+                  const bPref = b.tags.some((t) => preferredSet.has(t.toLowerCase())) ? 1 : 0
+                  return bPref - aPref
+                })
+                .slice(0, limit)
+            : rawHits.slice(0, limit)
         if (hits.length === 0) {
           const docs = knowledge.list()
           return toolText(
@@ -900,26 +983,59 @@ export function createCloudKnowledgeToolsExtension(
 }
 
 /**
- * 后台轻量 Sub-Agent 派发与查询工具（Personal Agent P0-2）：
+ * 后台轻量 Sub-Agent 派发与专家协同工具（Personal Agent P0-2 + Multi-Role）：
  * - 非阻塞派发，主会话可立刻继续响应日常对话；
- * - 子任务在纯内存隔离上下文中运行只读调研工具，完成后异步唤醒主会话汇报精炼摘要。
+ * - 支持通过 `role` 参数点名委派已配置的专家角色（复用其人设、模型与只读权限交集）；
+ * - 完成后异步唤醒发起该任务的调用方角色会话汇报精炼摘要。
  */
 export function createCloudSubagentToolsExtension(
-  subagents: CloudSubagentRunner
+  subagents: CloudSubagentRunner,
+  options: {
+    callerRoleId?: string
+    listDelegatableRoles?: () => CloudRoleRecord[]
+  } = {}
 ): ExtensionFactory {
+  const callerRoleId = options.callerRoleId ?? CLOUD_DEFAULT_ROLE_ID
   return (pi) => {
+    pi.registerTool({
+      name: 'list_roles',
+      label: 'List specialist roles',
+      description:
+        'List configured specialist cloud roles available for background delegation via spawn_subtask(role="<slug>").',
+      promptSnippet: 'list_roles: discover configured specialist roles for background delegation',
+      parameters: { type: 'object', properties: {}, required: [] } as any,
+      async execute() {
+        const roles = (options.listDelegatableRoles?.() ?? []).filter(
+          (role) => !role.archived && role.capabilities.allowAsSubagent && role.id !== callerRoleId
+        )
+        if (roles.length === 0) {
+          return toolText(
+            'No specialist roles are enabled for background delegation yet. You can still call spawn_subtask without a role argument to use the built-in general research sub-agent.'
+          )
+        }
+        const lines = roles.map((role) => {
+          const modelInfo = role.modelId ? ` · model=${role.modelId}` : ''
+          const tags = role.knowledgeTags.length > 0 ? ` · tags=[${role.knowledgeTags.join(', ')}]` : ''
+          return `- ${role.slug} (${role.name}, id=${role.id}${modelInfo}${tags}): ${role.description || 'Specialist role'}`
+        })
+        return toolText(
+          `Available specialist roles for spawn_subtask(role="<slug>"):\n${lines.join('\n')}`
+        )
+      },
+    })
+
     pi.registerTool({
       name: 'spawn_subtask',
       label: 'Spawn background research subtask',
       description:
-        'Launch an isolated, read-only background sub-agent to handle time-consuming research, multi-page web reading, or knowledge synthesis without blocking the main conversation or polluting its context. Returns immediately with runId; you will be woken up automatically when it finishes.',
+        'Launch an isolated, read-only background sub-agent (optionally delegating to a configured specialist role by slug/id) to handle time-consuming research, multi-page web reading, or knowledge synthesis without blocking the conversation. Returns immediately with runId; you will be woken up automatically when it finishes.',
       promptSnippet:
-        'spawn_subtask: launch an isolated read-only background research sub-agent (non-blocking)',
+        'spawn_subtask: launch an isolated read-only background sub-agent (optional role="<slug>")',
       promptGuidelines: [
-        'Use spawn_subtask when the user requests deep research, comparing multiple sources/webpages, or reading large reference sets so the main chat stays fast and clean.',
-        'Effort scaling & parallel fan-out: for a single focused lookup spawn 1 subtask; for broad multi-dimensional research (e.g. 4+ distinct dimensions or comparing multiple systems), split into 2–3 parallel, non-overlapping subtasks in the same turn (max 3 concurrent) with crisp scope boundaries rather than overloading one subtask.',
+        'Use spawn_subtask when the user requests deep research, comparing multiple sources/webpages, or reading large reference sets so the chat stays fast and clean.',
+        'When a configured specialist role matches the task (check Available Background Specialists or call list_roles), pass role="<slug>" so it runs with that specialist persona, model, and read-only tools.',
+        'Effort scaling & parallel fan-out: for a single focused lookup spawn 1 subtask; for broad multi-dimensional research, split into 2–3 parallel, non-overlapping subtasks in the same turn (max 3 concurrent).',
         'After calling spawn_subtask, immediately tell the user the task(s) started in the background and that they can keep chatting while waiting.',
-        'If a background subtask finishes with partial findings after a timeout or stall, synthesize the preserved partial findings first and spawn a narrow follow-up subtask only if critical gaps remain — avoid dumping raw multi-page fetches directly into the main chat.',
         'Background subtasks are strictly read-only and cannot write external services or dispatch terminal tasks.',
       ],
       parameters: {
@@ -930,6 +1046,11 @@ export function createCloudSubagentToolsExtension(
             type: 'string',
             description: 'Self-contained research goal, scope, and desired output structure',
           },
+          role: {
+            type: 'string',
+            description:
+              'Optional specialist role slug or id (from list_roles) to execute this background subtask with its persona, model, and read-only tool subset',
+          },
           saveToKnowledge: {
             type: 'boolean',
             description: 'Always archive the final report into the personal knowledge base (long reports >= 2500 chars are archived automatically)',
@@ -939,16 +1060,23 @@ export function createCloudSubagentToolsExtension(
       } as any,
       async execute(
         _id: string,
-        params: { title?: string; prompt?: string; saveToKnowledge?: boolean }
+        params: { title?: string; prompt?: string; role?: string; saveToKnowledge?: boolean }
       ) {
+        const targetRoleRef =
+          typeof params?.role === 'string' && params.role.trim() ? params.role.trim() : undefined
         const spawned = await subagents.spawn({
           title: String(params?.title ?? ''),
           prompt: String(params?.prompt ?? ''),
+          callerRoleId,
+          ...(targetRoleRef ? { targetRoleRef } : {}),
           saveToKnowledge: params?.saveToKnowledge === true,
         })
         if (!spawned.ok) return toolError(spawned.error)
+        const specialistNote = spawned.run.targetRoleName
+          ? `, role=${spawned.run.targetRoleName}`
+          : ''
         return toolText(
-          `Started background subtask ${spawned.run.id}: "${spawned.run.title}" (status=running). Do NOT poll in a loop — inform the user it is running in the background and you will report back automatically once it finishes.`
+          `Started background subtask ${spawned.run.id}: "${spawned.run.title}" (status=running${specialistNote}). Do NOT poll in a loop — inform the user it is running in the background and you will report back automatically once it finishes.`
         )
       },
     })

@@ -241,6 +241,7 @@ export function buildSessionExtensionFactories(
   }
 
   for (const factory of config.extensionFactories ?? []) factories.push(factory)
+  for (const factory of config.getSessionExtensionFactories?.(id) ?? []) factories.push(factory)
   return factories
 }
 
@@ -597,27 +598,48 @@ export class SessionController {
     }
   }
 
-  /** 按会话模式切换可用工具集；模式是唯一事实源，不依赖会话历史 */
+  /** 按会话模式与按会话工具策略切换可用工具集；模式与策略是唯一事实源，不依赖会话历史 */
   applyModeTools(mode: SessionMode): void {
     try {
       const config = this.deps.getConfig()
       const mcpHost = this.deps.getMcpHost?.() ?? null
       const hasMcpTools = (mcpHost?.getTools().length ?? 0) > 0
+      const sessionPolicy = config?.resolveSessionToolPolicy?.(this.id)
+      const effectiveAllowlist =
+        sessionPolicy?.toolAllowlist !== undefined
+          ? sessionPolicy.toolAllowlist
+          : config?.toolAllowlist
+      const effectiveAllowMcp =
+        sessionPolicy?.allowMcpTools !== undefined
+          ? sessionPolicy.allowMcpTools
+          : (config?.allowMcpTools ?? hasMcpTools)
+      const allowedServerSet =
+        effectiveAllowMcp && Array.isArray(sessionPolicy?.allowedMcpServerIds)
+          ? new Set(sessionPolicy.allowedMcpServerIds)
+          : null
+      const isAllowedMcpTool =
+        allowedServerSet && mcpHost
+          ? (name: string) => {
+              const info = mcpHost.getToolInfo(name)
+              return Boolean(info && allowedServerSet.has(info.serverId))
+            }
+          : undefined
       this.runtime.session.setActiveToolsByName(
-        resolveModeTools(
-          mode,
-          this.runtime.registeredTools,
-          process.platform,
-          config?.toolAllowlist,
-          {
-            isReadOnlyTool: mcpHost ? (name) => mcpHost.isReadOnlyTool(name) : undefined,
-            allowMcpTools: config?.allowMcpTools ?? hasMcpTools,
-          }
-        )
+        resolveModeTools(mode, this.runtime.registeredTools, process.platform, effectiveAllowlist, {
+          isReadOnlyTool: mcpHost ? (name) => mcpHost.isReadOnlyTool(name) : undefined,
+          allowMcpTools: effectiveAllowMcp,
+          ...(isAllowedMcpTool ? { isAllowedMcpTool } : {}),
+        })
       )
     } catch (error) {
       this.deps.getLogger().warn('[Agent Manager] Failed to apply session mode tools:', error)
     }
+  }
+
+  /** 刷新当前会话的动态工具策略（例如角色能力或 MCP 范围变更后在轮次边界生效） */
+  refreshToolPolicy(): void {
+    const mode = normalizeSessionPermission(this.runtime.extras.permission).mode
+    this.applyModeTools(mode)
   }
 
   /** 向宿主请求审批；没有审批通道或超时都按拒绝处理（fail-closed） */

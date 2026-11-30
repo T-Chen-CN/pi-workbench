@@ -19,6 +19,7 @@ import {
 import { formatCloudTime } from './format'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import type {
+  CloudRoleSummaryRow,
   CloudScheduleCreateInput,
   CloudScheduleExecutionMode,
   CloudScheduleItem,
@@ -30,6 +31,8 @@ import type {
 export interface CloudScheduleManagerProps {
   schedules: CloudScheduleItem[]
   recentRuns?: CloudScheduleRunItem[]
+  roles?: CloudRoleSummaryRow[]
+  defaultRoleId?: string
   loading?: boolean
   language?: Language
   onRefresh: () => Promise<void> | void
@@ -65,6 +68,8 @@ function defaultTimezone(): string {
 export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
   schedules,
   recentRuns = [],
+  roles = [],
+  defaultRoleId = 'default',
   loading = false,
   language = 'zh',
   onRefresh,
@@ -75,9 +80,16 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
   className = '',
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
+  const activeRoles = roles.filter((r) => !r.archived)
+  const resolveRoleName = (roleId?: string): string | null => {
+    if (!roleId) return null
+    const found = roles.find((r) => r.id === roleId)
+    return found ? found.name : roleId === 'default' ? null : roleId
+  }
 
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<CloudScheduleItem | null>(null)
+  const [roleId, setRoleId] = useState(defaultRoleId)
   const [title, setTitle] = useState('')
   const [kind, setKind] = useState<CloudScheduleKind>('cron')
   const [cronExpr, setCronExpr] = useState('0 9 * * *')
@@ -93,6 +105,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
 
   const openCreate = () => {
     setEditing(null)
+    setRoleId(defaultRoleId || 'default')
     setTitle('')
     setKind('cron')
     setCronExpr('0 9 * * *')
@@ -106,6 +119,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
 
   const openEdit = (item: CloudScheduleItem) => {
     setEditing(item)
+    setRoleId(item.roleId || 'default')
     setTitle(item.title)
     setKind(item.kind)
     setCronExpr(item.cronExpr ?? '0 9 * * *')
@@ -125,6 +139,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       return
     }
     const payload: CloudScheduleCreateInput = {
+      ...(roleId ? { roleId } : {}),
       title: cleanTitle,
       kind,
       timezone: timezone.trim() || 'Asia/Shanghai',
@@ -214,6 +229,14 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                           {t('cloudScheduleModeSubagentBadge')}
                         </Caption>
                       )}
+                      {(() => {
+                        const roleName = resolveRoleName(item.roleId)
+                        return roleName && roles.length > 1 ? (
+                          <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-ink-muted">
+                            {roleName}
+                          </Caption>
+                        ) : null
+                      })()}
                       <DataText className="text-ink-muted">
                         {item.kind === 'cron'
                           ? `${item.cronExpr ?? ''} · ${item.timezone}`
@@ -342,6 +365,22 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
               onChange={(event) => setTitle(event.target.value)}
             />
           </Field>
+
+          {activeRoles.length > 1 && (
+            <Field label={t('cloudRolesScheduleRoleLabel')} htmlFor="cloud-schedule-role">
+              <Select
+                id="cloud-schedule-role"
+                value={roleId}
+                onChange={(event) => setRoleId(event.target.value)}
+              >
+                {activeRoles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
 
           <Field label={t('cloudScheduleKindLabel')} htmlFor="cloud-schedule-kind">
             <Select
