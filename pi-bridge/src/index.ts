@@ -200,5 +200,9 @@ export {
 } from './mcp-host.js'
 export { createMcpExtension, type McpExtensionOptions } from './mcp-extension.js'
 
+/** 跨端联网搜索供应商目录、配置构建与云端 URL 安全校验（桌面端 + 云端共用） */
+export * from './web-search.js'
+
+
 
 

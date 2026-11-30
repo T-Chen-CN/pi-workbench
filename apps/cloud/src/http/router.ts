@@ -18,6 +18,8 @@ export interface RequestContext {
   cookie: (name: string) => string | undefined
   /** 解析 JSON body；超过上限或不是 JSON 时抛 HttpError */
   json: <T = unknown>(limitBytes?: number) => Promise<T>
+  /** 流式读取原始二进制 body；用于附件与知识库文件上传 */
+  raw: (limitBytes?: number) => Promise<Buffer>
   params: Record<string, string>
 }
 
@@ -265,6 +267,35 @@ export function isAllowedSameOriginFetch(
     return false
   }
   return true
+}
+
+export async function readRawBody(
+  req: IncomingMessage,
+  limitBytes = 20 * 1024 * 1024,
+  timeoutMs = 30_000
+): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    req.destroy()
+  }, timeoutMs)
+  timer.unref?.()
+  try {
+    for await (const chunk of req) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += buffer.length
+      if (size > limitBytes) throw new HttpError(413, 'Body is too large')
+      chunks.push(buffer)
+    }
+  } catch (error) {
+    if (timedOut) throw new HttpError(408, 'Request body timeout')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+  return Buffer.concat(chunks, size)
 }
 
 export async function readJsonBody<T>(req: IncomingMessage, limitBytes = MAX_BODY_BYTES): Promise<T> {

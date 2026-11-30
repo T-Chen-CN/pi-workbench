@@ -2,7 +2,7 @@
 #
 # 要点：
 #  1. WS 的两条路径必须走同一个 upstream，Caddy 会自动透传 Upgrade；
-#  2. 上传体积很小（配对 / 配置都是 JSON），限制 1MB 足够；
+#  2. 仅附件与知识库上传路由放宽至 25MB，其余控制面接口保持 1MB 最小攻击面；
 #  3. 静态客户端与 API 同源，避免 CORS 与 cookie 跨站。
 
 cloud.example.com {
@@ -22,6 +22,16 @@ cloud.example.com {
 			# 长连接：关掉响应缓冲，心跳由应用层维持
 			flush_interval -1
 		}
+	}
+
+	@uploads {
+		path /v1/attachments /v1/attachments/* /v1/knowledge /v1/knowledge/*
+	}
+	handle @uploads {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:8787
 	}
 
 	handle {

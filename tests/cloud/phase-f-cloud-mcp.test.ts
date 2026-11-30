@@ -307,8 +307,8 @@ describe('Phase F · Step F3 · Cloud SQLite v3 & Encrypted MCP Store', () => {
 
     const encKey = Buffer.alloc(32, 0x2a)
     const store = await CloudStore.open(dir)
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(3)
-    expect(store.getSchemaVersion()).toBe(3)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBeGreaterThanOrEqual(3)
+    expect(store.getSchemaVersion()).toBe(CLOUD_DB_SCHEMA_VERSION)
 
     const plainSecret = 'super-secret-env-token-XYZ-9988'
     const fullConfig: McpServerConfig = {
@@ -371,7 +371,7 @@ describe('Phase F · Step F3 · Cloud SQLite v3 & Encrypted MCP Store', () => {
 
     // 再次打开 v3 数据库应完全幂等且数据完好
     const reopened = await CloudStore.open(dir)
-    expect(reopened.getSchemaVersion()).toBe(3)
+    expect(reopened.getSchemaVersion()).toBe(CLOUD_DB_SCHEMA_VERSION)
     expect(reopened.getMcpServerRecord('vps-helper')?.name).toBe('VPS Helper')
     reopened.close()
   })

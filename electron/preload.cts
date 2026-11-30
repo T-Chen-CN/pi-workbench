@@ -4,12 +4,18 @@ import {
   buildPreloadInvokeApi,
   IPC_SEND_CHANNELS,
   type AgentStreamPayload,
+  type CloudAttachmentUploadInputContract,
   type CloudClientOutgoingFrame,
   type CloudClientState,
   type CloudConfigInput,
   type CloudDeviceState,
+  type CloudKnowledgeAddNoteInputContract,
+  type CloudKnowledgeUploadInputContract,
   type CloudMcpTestInput,
   type CloudPairInput,
+  type CloudScheduleCreateInputContract,
+  type CloudScheduleUpdateInputContract,
+  type CloudWebSearchSaveInput,
   type ElectronAPIContract,
   type IpcInvokeChannel,
   type IpcInvokeContract,
@@ -146,6 +152,26 @@ const electronAPI: ElectronAPIContract = {
   cloudMcpSave: (input: McpServerSaveInput) => invoke('cloud:mcp:save', input),
   cloudMcpDelete: (id: string) => invoke('cloud:mcp:delete', id),
   cloudMcpTest: (payload: CloudMcpTestInput) => invoke('cloud:mcp:test', payload),
+  cloudWebSearchGet: () => invoke('cloud:webSearch:get'),
+  cloudWebSearchSave: (input: CloudWebSearchSaveInput) => invoke('cloud:webSearch:save', input),
+  cloudSchedulesList: () => invoke('cloud:schedules:list'),
+  cloudSchedulesCreate: (input: CloudScheduleCreateInputContract) =>
+    invoke('cloud:schedules:create', input),
+  cloudSchedulesUpdate: (input: CloudScheduleUpdateInputContract) =>
+    invoke('cloud:schedules:update', input),
+  cloudSchedulesDelete: (id: string) => invoke('cloud:schedules:delete', id),
+  cloudSchedulesRunNow: (id: string) => invoke('cloud:schedules:runNow', id),
+  cloudSchedulesRuns: (scheduleId?: string) => invoke('cloud:schedules:runs', scheduleId),
+  cloudAttachmentsUpload: (input: CloudAttachmentUploadInputContract) =>
+    invoke('cloud:attachments:upload', input),
+  cloudKnowledgeList: () => invoke('cloud:knowledge:list'),
+  cloudKnowledgeAddNote: (input: CloudKnowledgeAddNoteInputContract) =>
+    invoke('cloud:knowledge:addNote', input),
+  cloudKnowledgeUpload: (input: CloudKnowledgeUploadInputContract) =>
+    invoke('cloud:knowledge:upload', input),
+  cloudKnowledgeDelete: (id: string) => invoke('cloud:knowledge:delete', id),
+  cloudKnowledgeSearch: (input: { query: string; tag?: string; limit?: number }) =>
+    invoke('cloud:knowledge:search', input),
   onCloudState: (callback: (state: CloudDeviceState) => void) => {
     const listener = (_event: IpcRendererEvent, state: CloudDeviceState) => callback(state)
     ipcRenderer.on('cloud:state', listener)

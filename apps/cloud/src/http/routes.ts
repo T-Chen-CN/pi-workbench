@@ -16,6 +16,7 @@ import type {
   TrackedModelsStore,
 } from 'pi-bridge'
 import { mcpServerIdSchema } from 'pi-bridge/mcp'
+import { toWebSearchConfigView } from 'pi-bridge/web-search'
 import type { Credential } from '@earendil-works/pi-ai'
 import {
   isApiKeySupportedProvider,
@@ -73,6 +74,24 @@ import {
   resolveCloudMcpTestTarget,
   testCloudMcpServer,
 } from '../mcp/cloud-mcp.js'
+import {
+  loadCloudWebSearchConfig,
+  saveCloudWebSearchConfig,
+  type SaveCloudWebSearchInput,
+} from '../agent/web-search.js'
+import type {
+  CloudScheduler,
+  CreateScheduleInput,
+  UpdateScheduleInput,
+} from '../scheduler/scheduler.js'
+import {
+  MAX_CLOUD_DOCUMENT_BYTES,
+  type CloudAttachmentStore,
+} from '../knowledge/attachments.js'
+import {
+  MAX_KNOWLEDGE_FILE_BYTES,
+  type CloudKnowledgeService,
+} from '../knowledge/knowledge-service.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 
 export interface RouteDeps {
@@ -103,6 +122,14 @@ export interface RouteDeps {
   getMcpStatuses?: () => McpServerStatus[]
   /** 云端 MCP 配置变更通知（空闲立即热重载，忙时延后到下一轮边界） */
   onMcpChanged?: () => void
+  /** 云端联网搜索配置变更通知（写 web-search.json + 同步环境变量，空闲立即重载，忙时延后到轮次边界） */
+  onWebSearchChanged?: () => Promise<void> | void
+  /** 云端定时任务与提醒调度器（Personal Agent M2a） */
+  scheduler?: CloudScheduler
+  /** 多模态附件存储（Personal Agent M3） */
+  attachments?: CloudAttachmentStore
+  /** 个人知识库服务（Personal Agent M3） */
+  knowledge?: CloudKnowledgeService
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
   modelsStore?: TrackedModelsStore
   /** 隔离测试单台 MCP 服务器（默认走 McpClientHost.testServer；测试可注入替身） */
@@ -821,6 +848,281 @@ export function buildRouter(deps: RouteDeps): Router {
       latencyMs: result.latencyMs,
       ...(result.error !== undefined ? { error: result.error } : {}),
     }
+  })
+
+  // ------------------------------ 云端联网搜索配置（Personal Agent M1） ------------------------------
+
+  router.get('/v1/web-search', (ctx) => {
+    requireUser(ctx)
+    const loaded = loadCloudWebSearchConfig(deps.store, deps.config.encryptionKey, deps.logger)
+    return { config: toWebSearchConfigView(loaded) }
+  })
+
+  router.put('/v1/web-search', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<SaveCloudWebSearchInput>(32 * 1024)
+    const saved = await saveCloudWebSearchConfig(
+      deps.store,
+      deps.config.encryptionKey,
+      body ?? {},
+      deps.logger
+    )
+    if (!saved.ok) {
+      throw new HttpError(400, saved.error)
+    }
+    deps.logger.info(
+      `[cloud] web search config updated: provider=${saved.view.provider ?? 'auto'} endpoint=${saved.view.endpoint}`
+    )
+    await deps.onWebSearchChanged?.()
+    return { ok: true, config: saved.view }
+  })
+
+  // ------------------------------ 云端定时任务与提醒（Personal Agent M2a） ------------------------------
+
+  const requireScheduler = (): CloudScheduler => {
+    if (!deps.scheduler) throw new HttpError(503, 'Scheduler not initialized')
+    return deps.scheduler
+  }
+
+  router.get('/v1/schedules', (ctx) => {
+    requireUser(ctx)
+    return { schedules: requireScheduler().list() }
+  })
+
+  router.post('/v1/schedules', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<CreateScheduleInput>(32 * 1024)
+    const created = requireScheduler().create({
+      ...body,
+      createdBy: 'user',
+    })
+    if (!created.ok) throw new HttpError(400, created.error)
+    return { schedule: created.schedule }
+  })
+
+  router.patch('/v1/schedules/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Schedule id is required')
+    const body = await ctx.json<UpdateScheduleInput>(32 * 1024)
+    const updated = requireScheduler().update(id, body ?? {})
+    if (!updated.ok) {
+      throw new HttpError(updated.error.startsWith('Schedule not found') ? 404 : 400, updated.error)
+    }
+    return { schedule: updated.schedule }
+  })
+
+  router.delete('/v1/schedules/:id', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Schedule id is required')
+    const removed = requireScheduler().remove(id)
+    if (!removed) throw new HttpError(404, 'Schedule not found')
+    return { ok: true }
+  })
+
+  router.post('/v1/schedules/:id/run', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Schedule id is required')
+    const outcome = await requireScheduler().runNow(id)
+    if (!outcome.ok) {
+      const status = outcome.error.startsWith('Schedule not found')
+        ? 404
+        : outcome.error.includes('already running')
+          ? 409
+          : 400
+      throw new HttpError(status, outcome.error)
+    }
+    return { ok: true, run: outcome.run }
+  })
+
+  router.get('/v1/schedules/:id/runs', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Schedule id is required')
+    const limit = Number(ctx.url.searchParams.get('limit') ?? 30)
+    return {
+      runs: requireScheduler().listRuns(id, Number.isFinite(limit) ? limit : 30),
+    }
+  })
+
+  /** 全局提醒执行流（按触发时间倒序，供桌面、Web 与未来手机 App 消费） */
+  router.get('/v1/reminders', (ctx) => {
+    requireUser(ctx)
+    const limit = Number(ctx.url.searchParams.get('limit') ?? 50)
+    return {
+      runs: requireScheduler().listRuns(undefined, Number.isFinite(limit) ? limit : 50),
+    }
+  })
+
+  // ------------------------------ 多模态附件与个人知识库（Personal Agent M3） ------------------------------
+
+  const requireAttachments = (): CloudAttachmentStore => {
+    if (!deps.attachments) throw new HttpError(503, 'Attachment store not initialized')
+    return deps.attachments
+  }
+
+  const requireKnowledge = (): CloudKnowledgeService => {
+    if (!deps.knowledge) throw new HttpError(503, 'Knowledge service not initialized')
+    return deps.knowledge
+  }
+
+  const decodeHeaderValue = (raw: string | string[] | undefined): string => {
+    const single = Array.isArray(raw) ? raw[0] : raw
+    if (!single) return ''
+    try {
+      return decodeURIComponent(single.trim())
+    } catch {
+      return single.trim()
+    }
+  }
+
+  router.post('/v1/attachments', async (ctx) => {
+    requireUser(ctx)
+    const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    try {
+      if (contentType.startsWith('application/json')) {
+        const body = await ctx.json<{
+          filename?: string
+          mimeType?: string
+          contentBase64?: string
+        }>(Math.ceil((MAX_CLOUD_DOCUMENT_BYTES * 4) / 3) + 64 * 1024)
+        const b64 = String(body.contentBase64 ?? '').trim()
+        if (!b64) throw new HttpError(400, 'contentBase64 is required')
+        const bytes = Buffer.from(b64, 'base64')
+        return await requireAttachments().saveUpload({
+          bytes,
+          filename: String(body.filename ?? 'attachment'),
+          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+        })
+      }
+      const bytes = await ctx.raw(MAX_CLOUD_DOCUMENT_BYTES + 1024)
+      const filename =
+        decodeHeaderValue(ctx.req.headers['x-filename']) ||
+        ctx.url.searchParams.get('filename') ||
+        'attachment'
+      return await requireAttachments().saveUpload({
+        bytes,
+        filename,
+        mimeType: contentType || undefined,
+      })
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(400, error instanceof Error ? error.message : 'Attachment upload failed')
+    }
+  })
+
+  router.get('/v1/attachments/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Attachment id is required')
+    const loaded = await requireAttachments().readBinary(id)
+    if (!loaded) throw new HttpError(404, 'Attachment not found')
+    const disposition = loaded.record.kind === 'image' ? 'inline' : 'attachment'
+    const encodedName = encodeURIComponent(loaded.record.filename)
+    ctx.res.writeHead(200, {
+      'Content-Type': loaded.record.mimeType,
+      'Content-Length': loaded.bytes.length,
+      'Content-Disposition': `${disposition}; filename*=UTF-8''${encodedName}`,
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    })
+    ctx.res.end(loaded.bytes)
+  })
+
+  router.delete('/v1/attachments/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Attachment id is required')
+    const deleted = await requireAttachments().delete(id)
+    if (!deleted) throw new HttpError(404, 'Attachment not found')
+    return { ok: true }
+  })
+
+  router.get('/v1/knowledge', (ctx) => {
+    requireUser(ctx)
+    return { docs: requireKnowledge().list() }
+  })
+
+  router.get('/v1/knowledge/search', (ctx) => {
+    requireUser(ctx)
+    const q = ctx.url.searchParams.get('q') ?? ''
+    const tag = ctx.url.searchParams.get('tag') ?? undefined
+    const limit = Number(ctx.url.searchParams.get('limit') ?? 10)
+    return {
+      hits: requireKnowledge().search(q, {
+        ...(tag ? { tag } : {}),
+        limit: Number.isFinite(limit) ? limit : 10,
+      }),
+    }
+  })
+
+  router.post('/v1/knowledge', async (ctx) => {
+    requireUser(ctx)
+    const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    try {
+      if (contentType.startsWith('application/json')) {
+        const body = await ctx.json<{
+          mode?: 'note' | 'upload'
+          title?: string
+          content?: string
+          filename?: string
+          mimeType?: string
+          contentBase64?: string
+          tags?: string[]
+        }>(Math.ceil((MAX_KNOWLEDGE_FILE_BYTES * 4) / 3) + 64 * 1024)
+        if (typeof body.contentBase64 === 'string' && body.contentBase64.trim()) {
+          const bytes = Buffer.from(body.contentBase64.trim(), 'base64')
+          return await requireKnowledge().addFromBuffer({
+            bytes,
+            filename: String(body.filename ?? 'document.txt'),
+            mimeType: body.mimeType,
+            title: body.title,
+            tags: body.tags,
+          })
+        }
+        return requireKnowledge().addNote({
+          title: String(body.title ?? ''),
+          content: String(body.content ?? ''),
+          tags: body.tags,
+        })
+      }
+
+      const bytes = await ctx.raw(MAX_KNOWLEDGE_FILE_BYTES + 1024)
+      const filename =
+        decodeHeaderValue(ctx.req.headers['x-filename']) ||
+        ctx.url.searchParams.get('filename') ||
+        'document.txt'
+      const title = decodeHeaderValue(ctx.req.headers['x-title']) || undefined
+      const rawTags = decodeHeaderValue(ctx.req.headers['x-tags'])
+      const tags = rawTags
+        ? rawTags
+            .split(/[,，]/)
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : []
+      return await requireKnowledge().addFromBuffer({
+        bytes,
+        filename,
+        mimeType: contentType || undefined,
+        title,
+        tags,
+      })
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(400, error instanceof Error ? error.message : 'Failed to save knowledge document')
+    }
+  })
+
+  router.delete('/v1/knowledge/:id', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Knowledge document id is required')
+    const deleted = requireKnowledge().delete(id)
+    if (!deleted) throw new HttpError(404, 'Knowledge document not found')
+    return { ok: true }
   })
 
   return router

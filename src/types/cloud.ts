@@ -20,6 +20,7 @@ export {
   INITIAL_CLOUD_SESSION_STATE,
   isCloudTaskActiveStatus,
   type CloudAgentStatusName,
+  type CloudAttachmentRow,
   type CloudAuthorizationRow,
   type CloudAwaySummaryRow,
   type CloudCatalogModel,

@@ -22,6 +22,14 @@ export interface CloudTraceRow {
   resultPreview?: string
 }
 
+export interface CloudAttachmentRow {
+  id: string
+  filename: string
+  mimeType: string
+  kind: 'image' | 'document'
+  sizeBytes: number
+}
+
 export interface CloudChatRow {
   id: string
   role: 'user' | 'assistant'
@@ -37,6 +45,7 @@ export interface CloudChatRow {
   thinkingStartedAt?: number
   thinkingDurationMs?: number
   traces: CloudTraceRow[]
+  attachments?: CloudAttachmentRow[]
   error?: string
 }
 
@@ -178,6 +187,84 @@ export interface CloudDreamItem {
   added: number
   merged: number
   removed: number
+}
+
+export type CloudScheduleKind = 'cron' | 'once'
+export type CloudScheduleRunStatus = 'triggered' | 'completed' | 'failed' | 'skipped'
+
+export interface CloudScheduleItem {
+  id: string
+  title: string
+  kind: CloudScheduleKind
+  cronExpr: string | null
+  runAt: number | null
+  timezone: string
+  prompt: string
+  enabled: boolean
+  lastRunAt: number | null
+  nextRunAt: number | null
+  lastStatus: CloudScheduleRunStatus | null
+  lastError: string | null
+  createdBy: 'user' | 'agent'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudScheduleRunItem {
+  id: string
+  scheduleId: string
+  scheduleTitle: string
+  firedAt: number
+  completedAt: number | null
+  status: CloudScheduleRunStatus
+  summary: string | null
+  error: string | null
+}
+
+export interface CloudScheduleCreateInput {
+  title: string
+  kind: CloudScheduleKind
+  cronExpr?: string | null
+  runAt?: number | string | null
+  timezone?: string
+  prompt: string
+  enabled?: boolean
+}
+
+export interface CloudScheduleUpdateInput {
+  title?: string
+  kind?: CloudScheduleKind
+  cronExpr?: string | null
+  runAt?: number | string | null
+  timezone?: string
+  prompt?: string
+  enabled?: boolean
+}
+
+export interface CloudKnowledgeDocItem {
+  id: string
+  title: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  tags: string[]
+  chunkCount: number
+  charCount: number
+  source: 'upload' | 'note'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudKnowledgeSearchHitItem {
+  docId: string
+  title: string
+  filename: string
+  tags: string[]
+  chunkIndex: number
+  heading: string
+  snippet: string
+  content: string
+  score: number
 }
 
 export interface CloudCatalogModel {

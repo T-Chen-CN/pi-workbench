@@ -30,7 +30,7 @@ import {
   type CloudUnitRow,
 } from '@pi-workbench/cloud-ui'
 
-export type WebTab = 'chat' | 'tasks' | 'devices' | 'memory' | 'settings'
+export type WebTab = 'chat' | 'tasks' | 'schedules' | 'knowledge' | 'devices' | 'memory' | 'settings'
 export type WebTheme = 'light' | 'dark'
 export type WebWsStatus = 'connecting' | 'open' | 'closed'
 
@@ -194,6 +194,40 @@ export async function apiRequest<T = unknown>(
     payload = null
   }
   if (response.status === 401 && path !== '/v1/login') {
+    onUnauthorized?.()
+  }
+  return { ok: response.ok, status: response.status, payload }
+}
+
+/** 原始二进制流式上传（供附件与个人知识库使用，避免 Base64 膨胀） */
+export async function apiUploadBinary<T = unknown>(
+  path: string,
+  file: File,
+  extraHeaders: Record<string, string> = {},
+  onUnauthorized?: () => void
+): Promise<RequestResult<T>> {
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': file.type || 'application/octet-stream',
+        'x-filename': encodeURIComponent(file.name || 'attachment'),
+        ...extraHeaders,
+      },
+      body: file,
+      credentials: 'same-origin',
+    })
+  } catch {
+    return { ok: false, status: 0, payload: null, networkError: true }
+  }
+  let payload: T | null = null
+  try {
+    payload = (await response.json()) as T
+  } catch {
+    payload = null
+  }
+  if (response.status === 401) {
     onUnauthorized?.()
   }
   return { ok: response.ok, status: response.status, payload }

@@ -37,7 +37,13 @@ export const MAX_CLIENT_CONNECTIONS = 32
 export const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024
 
 const WS_OPEN = 1
-const EXPENSIVE_CLIENT_FRAMES: ReadonlySet<string> = new Set(['resume', 'say', 'confirm_plan'])
+const EXPENSIVE_CLIENT_FRAMES: ReadonlySet<string> = new Set([
+  'resume',
+  'say',
+  'retry',
+  'edit_resend',
+  'confirm_plan',
+])
 const DEFAULT_EXPENSIVE_BUCKET = { capacity: 10, refillPerSec: 2 }
 
 interface TokenBucketState {
@@ -67,6 +73,12 @@ export class BoundedLog {
 
   get lastSeqValue(): number {
     return this.lastSeq
+  }
+
+  /** 分支回退时清空历史增量并推进 evictedUpTo，确保离线重连客户端强制拉取最新 snapshot */
+  invalidateHistory(): void {
+    this.entries = []
+    this.evictedUpTo = Math.max(this.evictedUpTo, this.lastSeq + 1)
   }
 
   append(frame: unknown, taskId?: string): number {
@@ -484,6 +496,26 @@ export class Hub {
       this.safeSend(peer, text)
     }
     return seq
+  }
+
+  /**
+   * 广播完整快照到所有已初始化客户端并使旧增量日志失效（Personal Agent M2b）：
+   * 用于 `retry` / `edit_resend` 分支回退后将多端历史与 JSONL 唯一真相源对齐。
+   */
+  async broadcastSnapshot(): Promise<void> {
+    this.clientLog.invalidateHistory()
+    if (this.clients.size === 0) return
+    const snapshot = await this.handlers.buildSnapshot()
+    const payload = encodeFrame({
+      v: CLOUD_PROTOCOL_VERSION,
+      type: 'snapshot',
+      seq: snapshot.lastSeq,
+      snapshot,
+    })
+    for (const peer of [...this.clients]) {
+      if (!peer.initialized) continue
+      this.safeSend(peer, payload)
+    }
   }
 
   /** 工单帧投给设备；设备离线或触发背压断开时返回 false（调用方按 F-21 处理） */

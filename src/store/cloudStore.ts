@@ -14,6 +14,7 @@ import {
 import { api } from '../api'
 import { CLOUD_PROTOCOL_VERSION } from '../types/cloud'
 import type {
+  CloudAttachmentRow,
   CloudAuthorizationRow,
   CloudAwaySummaryRow,
   CloudChatRow,
@@ -42,7 +43,9 @@ interface CloudState extends CloudSessionState {
   unlink: () => Promise<void>
   reconnect: () => Promise<void>
   openClient: () => Promise<void>
-  say: (text: string) => Promise<void>
+  say: (text: string, attachments?: CloudAttachmentRow[]) => Promise<void>
+  retryLast: () => Promise<boolean>
+  editResendLast: (text: string) => Promise<boolean>
   stopReply: () => Promise<void>
   stopTask: (taskId: string) => Promise<void>
   /** 结束工作单元（F-19a 的人工入口，脏树 / 用户放弃时用）；false = 没送到，调用方要提示 */
@@ -209,21 +212,32 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     }
   },
 
-  say: async (text) => {
+  say: async (text, attachments = []) => {
     const body = text.trim()
-    if (!body) return
+    const attachmentIds = attachments.map((item) => item.id).filter(Boolean)
+    if (!body && attachmentIds.length === 0) return
     const id = messageId()
+    const displayBody =
+      body || (attachments.length > 0 ? attachments.map((a) => `[${a.filename}]`).join(' ') : '')
     set((state) => ({
       awaySummary: null,
       messages: [
         ...state.messages,
-        { id, role: 'user' as const, text: body, at: Date.now(), traces: [] },
+        {
+          id,
+          role: 'user' as const,
+          text: displayBody,
+          at: Date.now(),
+          traces: [],
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
       ].slice(-400),
     }))
     const result = await api.cloudClientSend({
       type: 'say',
       text: body,
       clientMessageId: id,
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!result.success) {
       set((state) => ({
@@ -240,6 +254,35 @@ export const useCloudStore = create<CloudState>((set, get) => ({
         ],
       }))
     }
+  },
+
+  retryLast: async () => {
+    const id = messageId()
+    const result = await api.cloudClientSend({
+      type: 'retry',
+      clientMessageId: id,
+    })
+    if (!result.success && result.error) {
+      set({ error: result.error })
+      return false
+    }
+    return Boolean(result.success)
+  },
+
+  editResendLast: async (text) => {
+    const body = text.trim()
+    if (!body) return false
+    const id = messageId()
+    const result = await api.cloudClientSend({
+      type: 'edit_resend',
+      text: body,
+      clientMessageId: id,
+    })
+    if (!result.success && result.error) {
+      set({ error: result.error })
+      return false
+    }
+    return Boolean(result.success)
   },
 
   stopReply: async () => {

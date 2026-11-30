@@ -19,6 +19,10 @@ import { canonicalizePath, isTrustedWorkspacePath, normalizeForComparison } from
 import { activeProviderConfig } from '../providers-service.js'
 import { resolveEffectiveMcpServers } from '../mcp-store.js'
 import {
+  currentWebSearchConfigVersion,
+  webAccessExtensionPaths,
+} from './web-search.js'
+import {
   clearCloudLink,
   normalizeBaseUrl,
   readCloudClientToken,
@@ -52,6 +56,8 @@ let clientBridge: CloudClientBridge | null = null
 /** 渲染层只能发这几种客户端帧；其余一律拒绝，避免把主进程当代理 */
 const CLIENT_FRAME_TYPES = new Set([
   'say',
+  'retry',
+  'edit_resend',
   'confirm_plan',
   'stop_reply',
   'stop_task',
@@ -112,6 +118,10 @@ async function ensureAgent(context: CloudIpcContext): Promise<DeviceAgent> {
     },
     getMcpServers: (workspacePath: string, worktreePath: string) =>
       resolveEffectiveMcpServers(workspacePath, { cwdOverride: worktreePath }),
+    getWebAccessConfig: () => ({
+      extensionPaths: webAccessExtensionPaths(),
+      version: currentWebSearchConfigVersion(),
+    }),
     onStateChange: (state) => context.onStateChange(state),
   })
   return deviceAgent
@@ -593,6 +603,203 @@ export function registerCloudIpc(context: CloudIpcContext): void {
           ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}),
         },
       }
+    }
+  )
+
+  // ------------------------------ 云端联网搜索代理（Personal Agent M1） ------------------------------
+
+  handleIpc('cloud:webSearch:get', async () => {
+    const res = await cloudRequest('GET', '/v1/web-search')
+    if (!res.ok) return { success: false, error: res.error }
+    const config = res.data.config as
+      | {
+          provider?: string | null
+          endpoint?: 'global' | 'china'
+          configuredKeys?: Record<string, boolean>
+        }
+      | undefined
+    return {
+      success: true,
+      config: {
+        provider: typeof config?.provider === 'string' ? config.provider : null,
+        endpoint: config?.endpoint === 'global' ? 'global' : 'china',
+        configuredKeys:
+          config?.configuredKeys && typeof config.configuredKeys === 'object'
+            ? config.configuredKeys
+            : {},
+      },
+    }
+  })
+
+  handleIpc(
+    'cloud:webSearch:save',
+    async (
+      _event,
+      input: {
+        provider: string | null
+        endpoint: 'global' | 'china'
+        keys?: Record<string, string>
+        clearKeys?: string[]
+      }
+    ) => {
+      const res = await cloudRequest('PUT', '/v1/web-search', input ?? {})
+      if (!res.ok) return { success: false, error: res.error }
+      const config = res.data.config as
+        | {
+            provider?: string | null
+            endpoint?: 'global' | 'china'
+            configuredKeys?: Record<string, boolean>
+          }
+        | undefined
+      return {
+        success: true,
+        ...(config
+          ? {
+              config: {
+                provider: typeof config.provider === 'string' ? config.provider : null,
+                endpoint: config.endpoint === 'global' ? 'global' : 'china',
+                configuredKeys:
+                  config.configuredKeys && typeof config.configuredKeys === 'object'
+                    ? config.configuredKeys
+                    : {},
+              },
+            }
+          : {}),
+      }
+    }
+  )
+
+  // ------------------------------ 云端定时任务与提醒代理（Personal Agent M2a） ------------------------------
+
+  handleIpc('cloud:schedules:list', async () => {
+    const [listRes, runsRes] = await Promise.all([
+      cloudRequest('GET', '/v1/schedules'),
+      cloudRequest('GET', '/v1/reminders?limit=30'),
+    ])
+    if (!listRes.ok) return { success: false, schedules: [], error: listRes.error }
+    return {
+      success: true,
+      schedules: Array.isArray(listRes.data.schedules) ? listRes.data.schedules : [],
+      runs: runsRes.ok && Array.isArray(runsRes.data.runs) ? runsRes.data.runs : [],
+    }
+  })
+
+  handleIpc('cloud:schedules:create', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/schedules', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, schedule: res.data.schedule }
+  })
+
+  handleIpc(
+    'cloud:schedules:update',
+    async (_event, input: Record<string, unknown> & { id?: string }) => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) return { success: false, error: 'id is required' }
+      const { id: _ignored, ...patch } = input
+      const res = await cloudRequest('PATCH', `/v1/schedules/${encodeURIComponent(id)}`, patch)
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, schedule: res.data.schedule }
+    }
+  )
+
+  handleIpc('cloud:schedules:delete', async (_event, id: string) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest('DELETE', `/v1/schedules/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  handleIpc('cloud:schedules:runNow', async (_event, id: string) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest('POST', `/v1/schedules/${encodeURIComponent(clean)}/run`, {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, run: res.data.run }
+  })
+
+  handleIpc('cloud:schedules:runs', async (_event, scheduleId?: string) => {
+    const clean = typeof scheduleId === 'string' ? scheduleId.trim() : ''
+    const urlPath = clean
+      ? `/v1/schedules/${encodeURIComponent(clean)}/runs`
+      : '/v1/reminders?limit=50'
+    const res = await cloudRequest('GET', urlPath)
+    if (!res.ok) return { success: false, runs: [], error: res.error }
+    return { success: true, runs: Array.isArray(res.data.runs) ? res.data.runs : [] }
+  })
+
+  // ------------------------------ 多模态附件与个人知识库代理（Personal Agent M3） ------------------------------
+
+  handleIpc(
+    'cloud:attachments:upload',
+    async (_event, input: { filename: string; mimeType?: string; contentBase64: string }) => {
+      const res = await cloudRequest('POST', '/v1/attachments', input ?? {}, 30_000)
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, attachment: res.data.attachment }
+    }
+  )
+
+  handleIpc('cloud:knowledge:list', async () => {
+    const res = await cloudRequest('GET', '/v1/knowledge')
+    if (!res.ok) return { success: false, docs: [], error: res.error }
+    return { success: true, docs: Array.isArray(res.data.docs) ? res.data.docs : [] }
+  })
+
+  handleIpc(
+    'cloud:knowledge:addNote',
+    async (_event, input: { title: string; content: string; tags?: string[] }) => {
+      const res = await cloudRequest('POST', '/v1/knowledge', { mode: 'note', ...(input ?? {}) })
+      if (!res.ok) return { success: false, error: res.error }
+      return {
+        success: true,
+        doc: res.data.doc,
+        deduplicated: Boolean(res.data.deduplicated),
+      }
+    }
+  )
+
+  handleIpc(
+    'cloud:knowledge:upload',
+    async (
+      _event,
+      input: {
+        filename: string
+        mimeType?: string
+        contentBase64: string
+        title?: string
+        tags?: string[]
+      }
+    ) => {
+      const res = await cloudRequest('POST', '/v1/knowledge', input ?? {}, 45_000)
+      if (!res.ok) return { success: false, error: res.error }
+      return {
+        success: true,
+        doc: res.data.doc,
+        deduplicated: Boolean(res.data.deduplicated),
+      }
+    }
+  )
+
+  handleIpc('cloud:knowledge:delete', async (_event, id: string) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest('DELETE', `/v1/knowledge/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  handleIpc(
+    'cloud:knowledge:search',
+    async (_event, input: { query: string; tag?: string; limit?: number }) => {
+      const params = new URLSearchParams()
+      params.set('q', String(input?.query ?? ''))
+      if (input?.tag) params.set('tag', input.tag)
+      if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
+        params.set('limit', String(input.limit))
+      }
+      const res = await cloudRequest('GET', `/v1/knowledge/search?${params.toString()}`)
+      if (!res.ok) return { success: false, hits: [], error: res.error }
+      return { success: true, hits: Array.isArray(res.data.hits) ? res.data.hits : [] }
     }
   )
 }

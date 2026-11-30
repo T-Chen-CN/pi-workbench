@@ -19,6 +19,10 @@ export const CLOUD_RUNTIME_DEPS = [
   '@earendil-works/pi-ai',
   '@earendil-works/pi-coding-agent',
   '@modelcontextprotocol/sdk',
+  'croner',
+  'fflate',
+  'pi-web-access',
+  'saxes',
   'ws',
   'zod',
 ]

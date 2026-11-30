@@ -103,6 +103,102 @@ export interface CloudMcpServerRecord {
   updatedAt: number
 }
 
+/**
+ * 云端联网搜索配置；`keyCiphers` 仅存 AES-256-GCM 密文，明文永不落盘。
+ */
+export interface CloudWebSearchRecord {
+  provider: string | null
+  endpoint: 'global' | 'china'
+  keyCiphers: Record<string, string>
+  updatedAt: number
+}
+
+export type CloudScheduleKind = 'cron' | 'once'
+export type CloudScheduleRunStatus = 'triggered' | 'completed' | 'failed' | 'skipped'
+export type CloudScheduleCreator = 'user' | 'agent'
+
+/** 定时任务 / 提醒持久化记录（Schema v4） */
+export interface CloudScheduleRecord {
+  id: string
+  title: string
+  kind: CloudScheduleKind
+  cronExpr: string | null
+  runAt: number | null
+  timezone: string
+  prompt: string
+  enabled: boolean
+  lastRunAt: number | null
+  nextRunAt: number | null
+  lastStatus: CloudScheduleRunStatus | null
+  lastError: string | null
+  createdBy: CloudScheduleCreator
+  createdAt: number
+  updatedAt: number
+}
+
+/** 定时任务触发记录 / 结构化提醒流（面向 Web、桌面与未来手机 App） */
+export interface CloudScheduleRunRecord {
+  id: string
+  scheduleId: string
+  scheduleTitle: string
+  firedAt: number
+  completedAt: number | null
+  status: CloudScheduleRunStatus
+  summary: string | null
+  error: string | null
+}
+
+/** 聊天上传附件元数据记录（Schema v5） */
+export interface CloudAttachmentRecord {
+  id: string
+  filename: string
+  mimeType: string
+  kind: 'image' | 'document'
+  sizeBytes: number
+  sha256: string
+  storageName: string
+  extractedText: string | null
+  createdAt: number
+  usedAt: number | null
+}
+
+/** 个人知识库文档元数据记录（Schema v5） */
+export interface CloudKnowledgeDocRecord {
+  id: string
+  title: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  tags: string[]
+  chunkCount: number
+  charCount: number
+  contentHash: string
+  source: 'upload' | 'note'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudKnowledgeChunkRecord {
+  id: number
+  docId: string
+  chunkIndex: number
+  heading: string
+  content: string
+  charCount: number
+}
+
+export interface CloudKnowledgeSearchHit {
+  docId: string
+  title: string
+  filename: string
+  tags: string[]
+  chunkIndex: number
+  heading: string
+  snippet: string
+  content: string
+  score: number
+}
+
 /** 旧记录形态（只用于识别并丢弃） */
 function isLegacyConfigRecord(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false
@@ -165,7 +261,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 3
+export const CLOUD_DB_SCHEMA_VERSION = 5
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -176,6 +272,7 @@ const MAX_STORED_DREAMS = 50
 
 const KV_ACCOUNT = 'account'
 const KV_CONFIG = 'cloud_config'
+const KV_WEB_SEARCH = 'web_search_config'
 const KV_CLIENT_STATE = 'client_state'
 const KV_MIGRATED = 'legacy_json_migrated'
 const KV_TASK_SEQ = 'task_seq'
@@ -249,6 +346,165 @@ function rowToMcpServerRecord(row: McpServerDbRow): CloudMcpServerRecord {
     configCipher: row.config_cipher,
     updatedAt: row.updated_at,
   }
+}
+
+interface ScheduleDbRow {
+  id: string
+  title: string
+  kind: string
+  cron_expr: string | null
+  run_at: number | null
+  timezone: string
+  prompt: string
+  enabled: number
+  last_run_at: number | null
+  next_run_at: number | null
+  last_status: string | null
+  last_error: string | null
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+interface ScheduleRunDbRow {
+  id: string
+  schedule_id: string
+  schedule_title: string
+  fired_at: number
+  completed_at: number | null
+  status: string
+  summary: string | null
+  error: string | null
+}
+
+function rowToScheduleRecord(row: ScheduleDbRow): CloudScheduleRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    kind: row.kind === 'once' ? 'once' : 'cron',
+    cronExpr: row.cron_expr,
+    runAt: row.run_at,
+    timezone: row.timezone,
+    prompt: row.prompt,
+    enabled: Boolean(row.enabled),
+    lastRunAt: row.last_run_at,
+    nextRunAt: row.next_run_at,
+    lastStatus: (row.last_status as CloudScheduleRunStatus | null) ?? null,
+    lastError: row.last_error,
+    createdBy: row.created_by === 'agent' ? 'agent' : 'user',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToScheduleRunRecord(row: ScheduleRunDbRow): CloudScheduleRunRecord {
+  return {
+    id: row.id,
+    scheduleId: row.schedule_id,
+    scheduleTitle: row.schedule_title,
+    firedAt: row.fired_at,
+    completedAt: row.completed_at,
+    status: row.status as CloudScheduleRunStatus,
+    summary: row.summary,
+    error: row.error,
+  }
+}
+
+interface AttachmentDbRow {
+  id: string
+  filename: string
+  mime_type: string
+  kind: string
+  size_bytes: number
+  sha256: string
+  storage_name: string
+  extracted_text: string | null
+  created_at: number
+  used_at: number | null
+}
+
+interface KnowledgeDocDbRow {
+  id: string
+  title: string
+  filename: string
+  mime_type: string
+  size_bytes: number
+  tags_json: string
+  chunk_count: number
+  char_count: number
+  content_hash: string
+  source: string
+  created_at: number
+  updated_at: number
+}
+
+interface KnowledgeChunkDbRow {
+  id: number
+  doc_id: string
+  chunk_index: number
+  heading: string
+  content: string
+  char_count: number
+}
+
+function rowToAttachmentRecord(row: AttachmentDbRow): CloudAttachmentRecord {
+  return {
+    id: row.id,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    kind: row.kind === 'image' ? 'image' : 'document',
+    sizeBytes: row.size_bytes,
+    sha256: row.sha256,
+    storageName: row.storage_name,
+    extractedText: row.extracted_text,
+    createdAt: row.created_at,
+    usedAt: row.used_at,
+  }
+}
+
+function rowToKnowledgeDocRecord(row: KnowledgeDocDbRow): CloudKnowledgeDocRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes,
+    tags: parseJsonSafe<string[]>(row.tags_json, []),
+    chunkCount: row.chunk_count,
+    charCount: row.char_count,
+    contentHash: row.content_hash,
+    source: row.source === 'note' ? 'note' : 'upload',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToKnowledgeChunkRecord(row: KnowledgeChunkDbRow): CloudKnowledgeChunkRecord {
+  return {
+    id: row.id,
+    docId: row.doc_id,
+    chunkIndex: row.chunk_index,
+    heading: row.heading,
+    content: row.content,
+    charCount: row.char_count,
+  }
+}
+
+/** 构造安全的 FTS5 trigram 查询表达式；短于 3 字符返回 null 交给 LIKE 回退 */
+function buildFts5TrigramQuery(raw: string): string | null {
+  const cleaned = raw.trim().replace(/\s+/g, ' ')
+  if (!cleaned) return null
+  const tokens = cleaned.split(' ').filter(Boolean)
+  const quoteTerm = (term: string) => `"${term.replace(/"/g, '""')}"`
+  if (tokens.length > 1 && tokens.every((t) => [...t].length >= 3)) {
+    return tokens.map(quoteTerm).join(' AND ')
+  }
+  if ([...cleaned].length < 3) return null
+  return quoteTerm(cleaned)
+}
+
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&')
 }
 
 function rowToMemoryItem(row: MemoryDbRow): CloudMemoryItem {
@@ -339,6 +595,37 @@ interface PreparedStatements {
   getMcpServer: SqliteStatementSync
   upsertMcpServer: SqliteStatementSync
   deleteMcpServer: SqliteStatementSync
+
+  listSchedules: SqliteStatementSync
+  getSchedule: SqliteStatementSync
+  countEnabledSchedules: SqliteStatementSync
+  upsertSchedule: SqliteStatementSync
+  deleteSchedule: SqliteStatementSync
+
+  listScheduleRunsBySchedule: SqliteStatementSync
+  listRecentScheduleRuns: SqliteStatementSync
+  insertScheduleRun: SqliteStatementSync
+  updateScheduleRun: SqliteStatementSync
+  pruneScheduleRunsForSchedule: SqliteStatementSync
+
+  insertAttachment: SqliteStatementSync
+  getAttachment: SqliteStatementSync
+  markAttachmentUsed: SqliteStatementSync
+  deleteAttachment: SqliteStatementSync
+  listStaleUnusedAttachments: SqliteStatementSync
+
+  listKnowledgeDocs: SqliteStatementSync
+  getKnowledgeDoc: SqliteStatementSync
+  findKnowledgeDocByHash: SqliteStatementSync
+  upsertKnowledgeDoc: SqliteStatementSync
+  deleteKnowledgeDoc: SqliteStatementSync
+  insertKnowledgeChunk: SqliteStatementSync
+  insertKnowledgeFts: SqliteStatementSync
+  deleteKnowledgeFtsByDoc: SqliteStatementSync
+  deleteKnowledgeChunksByDoc: SqliteStatementSync
+  listKnowledgeChunksRange: SqliteStatementSync
+  searchKnowledgeFts: SqliteStatementSync
+  searchKnowledgeLike: SqliteStatementSync
 }
 
 function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
@@ -471,6 +758,94 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'INSERT INTO mcp_servers (id, name, transport, enabled, config_cipher, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport, enabled = excluded.enabled, config_cipher = excluded.config_cipher, updated_at = excluded.updated_at'
     ),
     deleteMcpServer: db.prepare('DELETE FROM mcp_servers WHERE id = ?'),
+
+    listSchedules: db.prepare(
+      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC'
+    ),
+    getSchedule: db.prepare(
+      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules WHERE id = ?'
+    ),
+    countEnabledSchedules: db.prepare('SELECT COUNT(*) AS cnt FROM schedules WHERE enabled = 1'),
+    upsertSchedule: db.prepare(
+      'INSERT INTO schedules (id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
+    ),
+    deleteSchedule: db.prepare('DELETE FROM schedules WHERE id = ?'),
+
+    listScheduleRunsBySchedule: db.prepare(
+      'SELECT id, schedule_id, schedule_title, fired_at, completed_at, status, summary, error FROM schedule_runs WHERE schedule_id = ? ORDER BY fired_at DESC LIMIT ?'
+    ),
+    listRecentScheduleRuns: db.prepare(
+      'SELECT id, schedule_id, schedule_title, fired_at, completed_at, status, summary, error FROM schedule_runs ORDER BY fired_at DESC LIMIT ?'
+    ),
+    insertScheduleRun: db.prepare(
+      'INSERT INTO schedule_runs (id, schedule_id, schedule_title, fired_at, completed_at, status, summary, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ),
+    updateScheduleRun: db.prepare(
+      'UPDATE schedule_runs SET completed_at = ?, status = ?, summary = ?, error = ? WHERE id = ?'
+    ),
+    pruneScheduleRunsForSchedule: db.prepare(
+      'DELETE FROM schedule_runs WHERE schedule_id = ? AND id NOT IN (SELECT id FROM schedule_runs WHERE schedule_id = ? ORDER BY fired_at DESC LIMIT ?)'
+    ),
+
+    insertAttachment: db.prepare(
+      'INSERT INTO attachments (id, filename, mime_type, kind, size_bytes, sha256, storage_name, extracted_text, created_at, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ),
+    getAttachment: db.prepare(
+      'SELECT id, filename, mime_type, kind, size_bytes, sha256, storage_name, extracted_text, created_at, used_at FROM attachments WHERE id = ?'
+    ),
+    markAttachmentUsed: db.prepare('UPDATE attachments SET used_at = ? WHERE id = ?'),
+    deleteAttachment: db.prepare('DELETE FROM attachments WHERE id = ?'),
+    listStaleUnusedAttachments: db.prepare(
+      'SELECT id, filename, mime_type, kind, size_bytes, sha256, storage_name, extracted_text, created_at, used_at FROM attachments WHERE used_at IS NULL AND created_at < ?'
+    ),
+
+    listKnowledgeDocs: db.prepare(
+      'SELECT id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at FROM knowledge_docs ORDER BY updated_at DESC, id ASC'
+    ),
+    getKnowledgeDoc: db.prepare(
+      'SELECT id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at FROM knowledge_docs WHERE id = ?'
+    ),
+    findKnowledgeDocByHash: db.prepare(
+      'SELECT id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at FROM knowledge_docs WHERE content_hash = ? LIMIT 1'
+    ),
+    upsertKnowledgeDoc: db.prepare(
+      'INSERT INTO knowledge_docs (id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, filename = excluded.filename, mime_type = excluded.mime_type, size_bytes = excluded.size_bytes, tags_json = excluded.tags_json, chunk_count = excluded.chunk_count, char_count = excluded.char_count, content_hash = excluded.content_hash, updated_at = excluded.updated_at'
+    ),
+    deleteKnowledgeDoc: db.prepare('DELETE FROM knowledge_docs WHERE id = ?'),
+    insertKnowledgeChunk: db.prepare(
+      'INSERT INTO knowledge_chunks (doc_id, chunk_index, heading, content, char_count) VALUES (?, ?, ?, ?, ?)'
+    ),
+    insertKnowledgeFts: db.prepare(
+      'INSERT INTO knowledge_chunks_fts (rowid, title, heading, content) VALUES (?, ?, ?, ?)'
+    ),
+    deleteKnowledgeFtsByDoc: db.prepare(
+      'DELETE FROM knowledge_chunks_fts WHERE rowid IN (SELECT id FROM knowledge_chunks WHERE doc_id = ?)'
+    ),
+    deleteKnowledgeChunksByDoc: db.prepare('DELETE FROM knowledge_chunks WHERE doc_id = ?'),
+    listKnowledgeChunksRange: db.prepare(
+      'SELECT id, doc_id, chunk_index, heading, content, char_count FROM knowledge_chunks WHERE doc_id = ? AND chunk_index >= ? ORDER BY chunk_index ASC LIMIT ?'
+    ),
+    searchKnowledgeFts: db.prepare(
+      `SELECT d.id AS doc_id, d.title, d.filename, d.tags_json, c.chunk_index, c.heading, c.content,
+              snippet(knowledge_chunks_fts, 2, '【', '】', '…', 24) AS snippet,
+              bm25(knowledge_chunks_fts) AS score
+         FROM knowledge_chunks_fts
+         JOIN knowledge_chunks c ON c.id = knowledge_chunks_fts.rowid
+         JOIN knowledge_docs d ON d.id = c.doc_id
+        WHERE knowledge_chunks_fts MATCH ?
+        ORDER BY score ASC, d.updated_at DESC
+        LIMIT ?`
+    ),
+    searchKnowledgeLike: db.prepare(
+      `SELECT d.id AS doc_id, d.title, d.filename, d.tags_json, c.chunk_index, c.heading, c.content
+         FROM knowledge_chunks c
+         JOIN knowledge_docs d ON d.id = c.doc_id
+        WHERE LOWER(c.content) LIKE ? ESCAPE '\\'
+           OR LOWER(c.heading) LIKE ? ESCAPE '\\'
+           OR LOWER(d.title) LIKE ? ESCAPE '\\'
+        ORDER BY d.updated_at DESC, c.chunk_index ASC
+        LIMIT ?`
+    ),
   }
 }
 
@@ -509,6 +884,14 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 3) {
         CloudStore.applyMigrationV3(db)
+      }
+
+      if (readSchemaVersion(db) < 4) {
+        CloudStore.applyMigrationV4(db)
+      }
+
+      if (readSchemaVersion(db) < 5) {
+        CloudStore.applyMigrationV5(db)
       }
 
       return new CloudStore(db)
@@ -719,6 +1102,138 @@ export class CloudStore {
           ON mcp_servers(updated_at DESC);
 
         PRAGMA user_version = 3;
+      `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v3 → v4：定时任务与结构化提醒执行记录表 */
+  private static applyMigrationV4(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS schedules (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          cron_expr TEXT,
+          run_at INTEGER,
+          timezone TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_run_at INTEGER,
+          next_run_at INTEGER,
+          last_status TEXT,
+          last_error TEXT,
+          created_by TEXT NOT NULL DEFAULT 'user',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_schedules_enabled_next
+          ON schedules(enabled, next_run_at);
+
+        CREATE TABLE IF NOT EXISTS schedule_runs (
+          id TEXT PRIMARY KEY,
+          schedule_id TEXT NOT NULL,
+          schedule_title TEXT NOT NULL,
+          fired_at INTEGER NOT NULL,
+          completed_at INTEGER,
+          status TEXT NOT NULL,
+          summary TEXT,
+          error TEXT,
+          FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_schedule_runs_schedule_fired
+          ON schedule_runs(schedule_id, fired_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_schedule_runs_fired
+          ON schedule_runs(fired_at DESC);
+
+        PRAGMA user_version = 4;
+      `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v4 → v5：多模态附件表 + SQLite FTS5 个人知识库表 */
+  private static applyMigrationV5(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS attachments (
+          id TEXT PRIMARY KEY,
+          filename TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          storage_name TEXT NOT NULL,
+          extracted_text TEXT,
+          created_at INTEGER NOT NULL,
+          used_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_attachments_created
+          ON attachments(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS knowledge_docs (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          filename TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          chunk_count INTEGER NOT NULL DEFAULT 0,
+          char_count INTEGER NOT NULL DEFAULT 0,
+          content_hash TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'upload',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_docs_updated
+          ON knowledge_docs(updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_docs_hash
+          ON knowledge_docs(content_hash);
+
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          doc_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          heading TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL,
+          char_count INTEGER NOT NULL,
+          FOREIGN KEY (doc_id) REFERENCES knowledge_docs(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_doc_idx
+          ON knowledge_chunks(doc_id, chunk_index);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+          title,
+          heading,
+          content,
+          tokenize='trigram'
+        );
+
+        PRAGMA user_version = 5;
       `)
       db.exec('COMMIT')
     } catch (error) {
@@ -1439,6 +1954,27 @@ export class CloudStore {
     return stored as CloudConfigRecord | null
   }
 
+  getWebSearchConfig(): CloudWebSearchRecord | null {
+    const stored = this.readKv<unknown>(KV_WEB_SEARCH, null)
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null
+    const record = stored as Record<string, unknown>
+    return {
+      provider: typeof record.provider === 'string' ? record.provider : null,
+      endpoint: record.endpoint === 'global' ? 'global' : 'china',
+      keyCiphers:
+        record.keyCiphers && typeof record.keyCiphers === 'object' && !Array.isArray(record.keyCiphers)
+          ? (record.keyCiphers as Record<string, string>)
+          : {},
+      updatedAt: typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
+    }
+  }
+
+  async saveWebSearchConfig(record: CloudWebSearchRecord): Promise<void> {
+    this.runTransaction(() => {
+      this.upsertKv(KV_WEB_SEARCH, record, record.updatedAt || Date.now())
+    })
+  }
+
   async saveCloudConfig(record: CloudConfigRecord): Promise<void> {
     this.runTransaction(() => {
       const prev = this.readKv<{ updatedAt?: number } | null>(KV_CONFIG, null)
@@ -1682,6 +2218,302 @@ export class CloudStore {
       const info = this.stmts.deleteMcpServer.run(id)
       return Number(info.changes) > 0
     })
+  }
+
+  // ------------------------------ 定时任务与提醒流（Schema v4） ------------------------------
+
+  listSchedules(): CloudScheduleRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listSchedules.all() as unknown as ScheduleDbRow[]
+    return rows.map(rowToScheduleRecord)
+  }
+
+  getSchedule(id: string): CloudScheduleRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getSchedule.get(id) as unknown as ScheduleDbRow | undefined
+    return row ? rowToScheduleRecord(row) : null
+  }
+
+  countEnabledSchedules(): number {
+    if (this.closed) return 0
+    const row = this.stmts.countEnabledSchedules.get() as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
+  upsertSchedule(record: CloudScheduleRecord): void {
+    this.runTransaction(() => {
+      this.stmts.upsertSchedule.run(
+        record.id,
+        record.title,
+        record.kind,
+        record.cronExpr ?? null,
+        record.runAt ?? null,
+        record.timezone,
+        record.prompt,
+        record.enabled ? 1 : 0,
+        record.lastRunAt ?? null,
+        record.nextRunAt ?? null,
+        record.lastStatus ?? null,
+        record.lastError ?? null,
+        record.createdBy,
+        record.createdAt,
+        record.updatedAt
+      )
+    })
+  }
+
+  deleteSchedule(id: string): boolean {
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteSchedule.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  listScheduleRuns(scheduleId?: string, limit = 30): CloudScheduleRunRecord[] {
+    if (this.closed) return []
+    const capped = Math.min(200, Math.max(1, Math.floor(limit)))
+    const rows = (
+      scheduleId
+        ? this.stmts.listScheduleRunsBySchedule.all(scheduleId, capped)
+        : this.stmts.listRecentScheduleRuns.all(capped)
+    ) as unknown as ScheduleRunDbRow[]
+    return rows.map(rowToScheduleRunRecord)
+  }
+
+  insertScheduleRun(record: CloudScheduleRunRecord, maxPerSchedule = 50): void {
+    this.runTransaction(() => {
+      this.stmts.insertScheduleRun.run(
+        record.id,
+        record.scheduleId,
+        record.scheduleTitle,
+        record.firedAt,
+        record.completedAt ?? null,
+        record.status,
+        record.summary ?? null,
+        record.error ?? null
+      )
+      this.stmts.pruneScheduleRunsForSchedule.run(record.scheduleId, record.scheduleId, maxPerSchedule)
+    })
+  }
+
+  updateScheduleRun(
+    id: string,
+    patch: {
+      completedAt: number | null
+      status: CloudScheduleRunStatus
+      summary?: string | null
+      error?: string | null
+    }
+  ): void {
+    this.runTransaction(() => {
+      this.stmts.updateScheduleRun.run(
+        patch.completedAt,
+        patch.status,
+        patch.summary ?? null,
+        patch.error ?? null,
+        id
+      )
+    })
+  }
+
+  // ------------------------------ 附件存储（Schema v5） ------------------------------
+
+  insertAttachment(record: CloudAttachmentRecord): void {
+    this.runTransaction(() => {
+      this.stmts.insertAttachment.run(
+        record.id,
+        record.filename,
+        record.mimeType,
+        record.kind,
+        record.sizeBytes,
+        record.sha256,
+        record.storageName,
+        record.extractedText ?? null,
+        record.createdAt,
+        record.usedAt ?? null
+      )
+    })
+  }
+
+  getAttachment(id: string): CloudAttachmentRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getAttachment.get(id) as unknown as AttachmentDbRow | undefined
+    return row ? rowToAttachmentRecord(row) : null
+  }
+
+  markAttachmentUsed(id: string, usedAt = Date.now()): void {
+    this.runTransaction(() => {
+      this.stmts.markAttachmentUsed.run(usedAt, id)
+    })
+  }
+
+  deleteAttachment(id: string): boolean {
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteAttachment.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  listStaleUnusedAttachments(olderThanMs: number): CloudAttachmentRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listStaleUnusedAttachments.all(olderThanMs) as unknown as AttachmentDbRow[]
+    return rows.map(rowToAttachmentRecord)
+  }
+
+  // ------------------------------ SQLite FTS5 个人知识库（Schema v5） ------------------------------
+
+  listKnowledgeDocs(): CloudKnowledgeDocRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listKnowledgeDocs.all() as unknown as KnowledgeDocDbRow[]
+    return rows.map(rowToKnowledgeDocRecord)
+  }
+
+  getKnowledgeDoc(id: string): CloudKnowledgeDocRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getKnowledgeDoc.get(id) as unknown as KnowledgeDocDbRow | undefined
+    return row ? rowToKnowledgeDocRecord(row) : null
+  }
+
+  findKnowledgeDocByHash(contentHash: string): CloudKnowledgeDocRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.findKnowledgeDocByHash.get(contentHash) as unknown as KnowledgeDocDbRow | undefined
+    return row ? rowToKnowledgeDocRecord(row) : null
+  }
+
+  saveKnowledgeDocWithChunks(
+    doc: CloudKnowledgeDocRecord,
+    chunks: ReadonlyArray<{ chunkIndex: number; heading: string; content: string; charCount: number }>
+  ): void {
+    this.runTransaction(() => {
+      // 若为覆盖更新，先清旧 FTS 索引与分块再写入新分块
+      this.stmts.deleteKnowledgeFtsByDoc.run(doc.id)
+      this.stmts.deleteKnowledgeChunksByDoc.run(doc.id)
+      this.stmts.upsertKnowledgeDoc.run(
+        doc.id,
+        doc.title,
+        doc.filename,
+        doc.mimeType,
+        doc.sizeBytes,
+        JSON.stringify(doc.tags),
+        chunks.length,
+        doc.charCount,
+        doc.contentHash,
+        doc.source,
+        doc.createdAt,
+        doc.updatedAt
+      )
+      for (const chunk of chunks) {
+        const info = this.stmts.insertKnowledgeChunk.run(
+          doc.id,
+          chunk.chunkIndex,
+          chunk.heading,
+          chunk.content,
+          chunk.charCount
+        )
+        const rowId = Number(info.lastInsertRowid)
+        this.stmts.insertKnowledgeFts.run(rowId, doc.title, chunk.heading, chunk.content)
+      }
+    })
+  }
+
+  deleteKnowledgeDoc(id: string): boolean {
+    return this.runTransaction(() => {
+      this.stmts.deleteKnowledgeFtsByDoc.run(id)
+      const info = this.stmts.deleteKnowledgeDoc.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  readKnowledgeChunks(
+    docId: string,
+    startIndex = 0,
+    count = 5
+  ): CloudKnowledgeChunkRecord[] {
+    if (this.closed) return []
+    const start = Math.max(0, Math.floor(startIndex))
+    const limit = Math.min(30, Math.max(1, Math.floor(count)))
+    const rows = this.stmts.listKnowledgeChunksRange.all(docId, start, limit) as unknown as KnowledgeChunkDbRow[]
+    return rows.map(rowToKnowledgeChunkRecord)
+  }
+
+  searchKnowledge(
+    rawQuery: string,
+    options?: { tag?: string; limit?: number }
+  ): CloudKnowledgeSearchHit[] {
+    if (this.closed) return []
+    const query = rawQuery.trim()
+    if (!query) return []
+    const limit = Math.min(30, Math.max(1, Math.floor(options?.limit ?? 8)))
+    const tagFilter = options?.tag?.trim().toLowerCase() || null
+    const fetchLimit = tagFilter ? limit * 4 : limit
+
+    const ftsQuery = buildFts5TrigramQuery(query)
+    let rawHits: CloudKnowledgeSearchHit[] = []
+
+    if (ftsQuery) {
+      try {
+        const rows = this.stmts.searchKnowledgeFts.all(ftsQuery, fetchLimit) as Array<{
+          doc_id: string
+          title: string
+          filename: string
+          tags_json: string
+          chunk_index: number
+          heading: string
+          content: string
+          snippet: string
+          score: number
+        }>
+        rawHits = rows.map((row) => ({
+          docId: row.doc_id,
+          title: row.title,
+          filename: row.filename,
+          tags: parseJsonSafe<string[]>(row.tags_json, []),
+          chunkIndex: row.chunk_index,
+          heading: row.heading,
+          snippet: row.snippet || row.content.slice(0, 220),
+          content: row.content,
+          score: Number(row.score ?? 0),
+        }))
+      } catch {
+        rawHits = []
+      }
+    }
+
+    // 长度 < 3（中文双字词/单字词）或 FTS5 无命中时降级 LIKE 子串检索
+    if (rawHits.length === 0) {
+      const pattern = `%${escapeSqlLike(query.toLowerCase())}%`
+      const rows = this.stmts.searchKnowledgeLike.all(
+        pattern,
+        pattern,
+        pattern,
+        fetchLimit
+      ) as Array<{
+        doc_id: string
+        title: string
+        filename: string
+        tags_json: string
+        chunk_index: number
+        heading: string
+        content: string
+      }>
+      rawHits = rows.map((row, idx) => ({
+        docId: row.doc_id,
+        title: row.title,
+        filename: row.filename,
+        tags: parseJsonSafe<string[]>(row.tags_json, []),
+        chunkIndex: row.chunk_index,
+        heading: row.heading,
+        snippet: row.content.slice(0, 240),
+        content: row.content,
+        score: idx,
+      }))
+    }
+
+    const filtered = tagFilter
+      ? rawHits.filter((hit) => hit.tags.some((t) => t.toLowerCase() === tagFilter))
+      : rawHits
+
+    return filtered.slice(0, limit)
   }
 
   // ------------------------------ 客户端离线游标（F-51） ------------------------------

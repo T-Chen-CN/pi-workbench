@@ -37,7 +37,21 @@ import {
   CloudSession,
   authorizationView,
 } from './agent/cloud-session.js'
-import { createCloudToolsExtension } from './agent/tools.js'
+import {
+  createCloudKnowledgeToolsExtension,
+  createCloudMemoryToolsExtension,
+  createCloudScheduleToolsExtension,
+  createCloudToolsExtension,
+} from './agent/tools.js'
+import { CloudScheduler } from './scheduler/scheduler.js'
+import { CloudAttachmentStore } from './knowledge/attachments.js'
+import { CloudKnowledgeService } from './knowledge/knowledge-service.js'
+import {
+  applyCloudWebSearchRuntime,
+  createCloudWebGuardExtension,
+  loadCloudWebSearchConfig,
+  resolveCloudWebAccessExtensionPaths,
+} from './agent/web-search.js'
 import { probeProviderKey } from './agent/provider-models.js'
 import { createCloudCredentialStore } from './secure/cloud-credentials.js'
 import { CloudMemoryStore } from './memory/memory-store.js'
@@ -49,7 +63,7 @@ import {
 } from './memory/memory-engine.js'
 import { buildRouter } from './http/routes.js'
 import { defaultWebDir, serveStatic } from './http/static.js'
-import { HttpError, isAllowedOrigin, readJsonBody, sendJson, sourceOf } from './http/router.js'
+import { HttpError, isAllowedOrigin, readJsonBody, readRawBody, sendJson, sourceOf } from './http/router.js'
 import { loadCloudMcpServers, redactCloudMcpOutput } from './mcp/cloud-mcp.js'
 import type { AuthorizationRecord } from './tasks/authorization.js'
 import { DEFAULT_AUTHORIZATION_TTL_MS, DEFAULT_QUOTA } from './tasks/authorization.js'
@@ -66,6 +80,9 @@ export interface CloudServer {
   config: CloudConfig
   store: CloudStore
   memoryStore: CloudMemoryStore
+  scheduler: CloudScheduler
+  attachments: CloudAttachmentStore
+  knowledge: CloudKnowledgeService
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -82,6 +99,8 @@ export interface CloudServerHooks {
   ) => Promise<{ ok: true; warning?: string } | { ok: false; reason: string }>
   /** 覆盖记忆抽取 / 梦境整理的辅助模型调用（测试不走公网） */
   completeAuxiliary?: AuxiliaryCompleter
+  /** 覆盖联网扩展路径解析（默认解析内置 pi-web-access；测试可传 [] 隔离加载） */
+  webAccessExtensionPaths?: () => string[]
 }
 
 export async function createCloudServer(
@@ -104,6 +123,10 @@ export async function createCloudServer(
 
   const store = await CloudStore.open(config.dataDir)
   const memoryStore = await CloudMemoryStore.open(config.dataDir, store)
+  const attachments = new CloudAttachmentStore(config.dataDir, store)
+  await attachments.init()
+  void attachments.pruneUnused().catch(() => undefined)
+  const knowledge = new CloudKnowledgeService(store)
 
   // D9：生产环境若尚无管理员账号且未显式提供 PI_CLOUD_SETUP_TOKEN，
   // 启动时自动生成一次性 32 字符随机口令驻留内存并打印一次日志，彻底杜绝公网首启抢注。
@@ -130,6 +153,7 @@ export async function createCloudServer(
     store,
     hub: null as unknown as Hub,
     dispatcher: null as unknown as TaskDispatcher,
+    attachments,
     logger,
     // 入口屏障：重建窗口里运行时与 sessionId 都不可用（F-13）
     ready: () => ensureAgent(),
@@ -290,6 +314,25 @@ export async function createCloudServer(
   ;(session as unknown as { deps: { hub: Hub; dispatcher: TaskDispatcher } }).deps.dispatcher =
     dispatcher
 
+  const scheduler = new CloudScheduler({
+    store,
+    logger,
+    onFire: (schedule, ctx) =>
+      session.triggerScheduleEvent({
+        scheduleId: schedule.id,
+        title: schedule.title,
+        kind: schedule.kind,
+        timezone: schedule.timezone,
+        prompt: schedule.prompt,
+        firedAt: ctx.firedAt,
+        trigger: ctx.trigger,
+      }),
+    onNotice: (level, text, key) => {
+      hub.publish({ type: 'notice', level, text, at: Date.now(), key })
+    },
+  })
+  scheduler.start()
+
   async function buildSnapshot(): Promise<CloudSnapshot> {
     // 历史在落盘的会话里，但要经 AgentManager 投影就得先初始化。
     // GET /v1/snapshot 保持无破坏性：仅在尚未初始化时懒启动，绝不触发已运行实例的销毁/重建（配置轮换只在轮次边界生效）。
@@ -337,6 +380,16 @@ export async function createCloudServer(
     getMcpStatuses: () =>
       typeof agent.getMcpStatuses === 'function' ? agent.getMcpStatuses() : [],
     onMcpChanged: () => scheduleMcpReload(),
+    onWebSearchChanged: async () => {
+      await applyCloudWebSearchRuntime(
+        config.agentDir,
+        loadCloudWebSearchConfig(store, config.encryptionKey, logger)
+      )
+      scheduleWebSearchReload()
+    },
+    scheduler,
+    attachments,
+    knowledge,
     isProduction,
     logger,
   })
@@ -376,6 +429,7 @@ export async function createCloudServer(
           source: sourceOf(req),
           cookie: (name) => readCookie(req.headers.cookie, name),
           json: <T,>(limit?: number) => readJsonBody<T>(req, limit),
+          raw: (limit?: number) => readRawBody(req, limit),
           params: matched.params,
         })
         if (res.headersSent) return
@@ -518,8 +572,45 @@ export async function createCloudServer(
         activeAwaySummary = undefined
         await markRead()
         await ensureAgent()
-        await session.say(frame.text, typeof frame.clientMessageId === 'string' ? frame.clientMessageId : `say-${Date.now()}`)
+        await session.say(
+          frame.text,
+          typeof frame.clientMessageId === 'string' ? frame.clientMessageId : `say-${Date.now()}`,
+          Array.isArray(frame.attachmentIds) ? frame.attachmentIds : undefined
+        )
         return
+      case 'retry': {
+        lastActivityAt = Date.now()
+        activeAwaySummary = undefined
+        await markRead()
+        await ensureAgent()
+        const outcome = await session.retry(
+          typeof frame.clientMessageId === 'string' ? frame.clientMessageId : undefined
+        )
+        if (!outcome.success) {
+          hub.sendError(peer, outcome.code ?? 'server-error', outcome.error ?? 'Retry failed', false)
+        }
+        return
+      }
+      case 'edit_resend': {
+        if (typeof frame.text !== 'string') return
+        lastActivityAt = Date.now()
+        activeAwaySummary = undefined
+        await markRead()
+        await ensureAgent()
+        const outcome = await session.editResend(
+          frame.text,
+          typeof frame.clientMessageId === 'string' ? frame.clientMessageId : undefined
+        )
+        if (!outcome.success) {
+          hub.sendError(
+            peer,
+            outcome.code ?? 'server-error',
+            outcome.error ?? 'Edit and resend failed',
+            false
+          )
+        }
+        return
+      }
       case 'confirm_plan':
         if (typeof frame.planText !== 'string' || !Array.isArray(frame.items)) return
         await markRead()
@@ -760,9 +851,11 @@ export async function createCloudServer(
   let applyingConfig: Promise<void> | null = null
   /** 已经失败过的那份配置：同一份坏配置不反复重试（否则每次入口都会再拆一次运行时） */
   let failedConfigStamp: number | null = null
-  /** 云端 MCP 服务器变更版本号；与 `appliedMcpRevision` 不一致时需在空闲或下一轮边界重载 */
+  /** 云端 MCP / 联网搜索配置变更版本号；与已应用版本不一致时在空闲或下一轮边界重载 */
   let mcpRevision = 0
   let appliedMcpRevision = 0
+  let webSearchRevision = 0
+  let appliedWebSearchRevision = 0
 
   interface ResolvedCloudConfig {
     stamp: number
@@ -830,19 +923,27 @@ export async function createCloudServer(
   }
 
   function hasPendingMcpReload(): boolean {
-    return mcpRevision !== appliedMcpRevision
+    return mcpRevision !== appliedMcpRevision || webSearchRevision !== appliedWebSearchRevision
   }
 
   /**
    * 云端 MCP 配置变更后触发刷新：
    * - 空闲且已初始化时立即平滑重建运行时（卸载旧 MCP 宿主、装载新 MCP 工具集）
-   * - 会话正在执行轮次时绝不打断，保留 `mcpRevision > appliedMcpRevision` 延迟到下一轮边界 `ensureAgent()` 生效
+   * - 会话正在执行轮次时绝不打断，保留版本号差延迟到下一轮边界 `ensureAgent()` 生效
    */
   function scheduleMcpReload(): void {
     mcpRevision += 1
     if (closing || !agentReady || session.isBusy()) return
     void applyConfig().catch((error) => {
       logger.warn('[cloud] scheduled MCP reload failed:', error)
+    })
+  }
+
+  function scheduleWebSearchReload(): void {
+    webSearchRevision += 1
+    if (closing || !agentReady || session.isBusy()) return
+    void applyConfig().catch((error) => {
+      logger.warn('[cloud] scheduled web search reload failed:', error)
     })
   }
 
@@ -888,6 +989,15 @@ export async function createCloudServer(
   /** 用给定配置建运行时并续上唯一会话 */
   async function startAgent(resolved: ResolvedCloudConfig): Promise<boolean> {
     const targetMcpRevision = mcpRevision
+    const targetWebSearchRevision = webSearchRevision
+    // 必须在 AgentManager 加载 pi-web-access 扩展之前固定 PI_CODING_AGENT_DIR 并落盘 web-search.json
+    await applyCloudWebSearchRuntime(
+      config.agentDir,
+      loadCloudWebSearchConfig(store, config.encryptionKey, logger)
+    )
+    const webAccessExtensionPaths = hooks.webAccessExtensionPaths
+      ? hooks.webAccessExtensionPaths()
+      : resolveCloudWebAccessExtensionPaths(logger)
     const enabledMcpServers = loadCloudMcpServers(store, config.encryptionKey, logger).filter(
       (server) => server.enabled
     )
@@ -899,15 +1009,20 @@ export async function createCloudServer(
       modelsStore,
       allowModelNetwork: true,
       logger,
-      // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；六个内置云端工具 + 管理员配置的云端 MCP 工具直接放行
+      // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；云端受控工具 + 只读联网工具 + 云端 MCP 工具放行
       builtinExtensions: { approval: false, plan: false, worktree: false },
+      webAccessExtensionPaths,
       toolAllowlist: [...CLOUD_TOOL_NAMES],
       allowMcpTools: true,
       mcpServers: enabledMcpServers,
       mcpCwd: config.workspaceDir,
       mcpOutputRedactor: redactCloudMcpOutput,
       extensionFactories: [
+        createCloudWebGuardExtension(logger),
         createCloudToolsExtension({ store, hub, dispatcher }),
+        createCloudMemoryToolsExtension(memoryStore),
+        createCloudScheduleToolsExtension(scheduler),
+        createCloudKnowledgeToolsExtension(knowledge),
         createCloudMemoryExtension(memoryStore, {
           complete: completeAuxiliary,
           logger,
@@ -938,6 +1053,7 @@ export async function createCloudServer(
     agentReady = true
     runningConfigStamp = resolved.stamp
     appliedMcpRevision = targetMcpRevision
+    appliedWebSearchRevision = targetWebSearchRevision
     lastGoodConfig = resolved
     hub.publish({ type: 'cloud_status', status: 'idle' })
     logger.info(`[cloud] cloud agent ready (${resolved.providerId} / ${resolved.model})`)
@@ -1116,6 +1232,9 @@ export async function createCloudServer(
     config,
     store,
     memoryStore,
+    scheduler,
+    attachments,
+    knowledge,
     hub,
     dispatcher,
     session,
@@ -1169,7 +1288,8 @@ export async function createCloudServer(
             }),
           ])
         }
-        // 2. 断开所有 WS 连接（同步解除升级后 TCP 句柄对 server.close() 的占用）并等在途设备帧收尾
+        // 2. 停止调度器与 WS 连接（同步解除升级后 TCP 句柄对 server.close() 的占用）并等在途设备帧收尾
+        scheduler.stop()
         hub.stop()
         wsServer.close()
         await serverClosed

@@ -70,6 +70,7 @@ export interface DeviceAgentDeps {
   getApiConfig: CloudTaskRunnerDeps_Pick
   getCoordinator: CloudTaskRunnerDeps_Coordinator
   getMcpServers?: CloudTaskRunnerDeps_Mcp
+  getWebAccessConfig?: CloudTaskRunnerDeps_WebAccess
   onStateChange?: (state: DeviceLinkState) => void
 }
 
@@ -79,6 +80,9 @@ type CloudTaskRunnerDeps_Coordinator = ConstructorParameters<
   typeof CloudTaskRunner
 >[0]['getCoordinator']
 type CloudTaskRunnerDeps_Mcp = ConstructorParameters<typeof CloudTaskRunner>[0]['getMcpServers']
+type CloudTaskRunnerDeps_WebAccess = ConstructorParameters<
+  typeof CloudTaskRunner
+>[0]['getWebAccessConfig']
 
 export class DeviceAgent {
   private deps: DeviceAgentDeps
@@ -117,6 +121,7 @@ export class DeviceAgent {
       getApiConfig: deps.getApiConfig,
       getCoordinator: deps.getCoordinator,
       getMcpServers: deps.getMcpServers,
+      getWebAccessConfig: deps.getWebAccessConfig,
       onStatus: (taskId, status) => this.send({ type: 'task_status', taskId, status, at: Date.now() }),
       onWorktree: (taskId, unitId, worktreePath, branch) =>
         this.send({

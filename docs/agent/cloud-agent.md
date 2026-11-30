@@ -9,7 +9,7 @@
 
 | 位置 | 角色 | 有没有 fs / bash |
 | --- | --- | --- |
-| `apps/cloud`（`@pi-workbench/cloud`） | 云端控制面 + 数据面 + **唯一的云端会话** | **没有**（仅 6 个内置派活工具 + 管理员配置的云端 MCP 工具） |
+| `apps/cloud`（`@pi-workbench/cloud`） | 云端控制面 + 数据面 + **唯一的云端会话** + 定时调度器 + 附件/知识库服务 | **没有**（仅内置派活/记忆/调度/知识库工具、联网只读搜索工具与管理员配置的云端 MCP 工具） |
 | `packages/cloud-ui`（`@pi-workbench/cloud-ui`） | 桌面端与 Web 共享类型、WS 帧归并器、Paper & Ink 零桌面 store 原语与共享卡片/弹窗 | — |
 | `pi-bridge/src/cloud-protocol.ts` | 协议契约（Zod v4 帧校验、能力协商 `capabilities`、状态机常量、事件载荷） | — |
 | `electron/cloud/*` | 桌面端内置的终端执行器（device agent） | 有（工单在自己的 worktree 里跑） |
@@ -30,9 +30,10 @@
 
 | 文件 / 目录 | 内容 |
 | --- | --- |
-| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v3 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（过期/撤销保留最近 500 条）、多端已读游标，以及统一入库的 `memories` 与 `dreams` 表；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
+| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v5 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型与联网搜索配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（过期/撤销保留最近 500 条）、多端已读游标、结构化记忆与梦境表（`memories` / `dreams`）、定时任务与执行日志表（`schedules` / `schedule_runs`，Schema v4）、以及多模态附件与 FTS5 知识库表（`attachments` / `knowledge_docs` / `knowledge_chunks` / `knowledge_chunks_fts` `trigram`，Schema v5）；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
+| `attachments/` | 对话上传附件落盘目录（图片与文档原件，通过 `/v1/attachments` 管理，图片魔数校验 ≤5 MiB、文档 ≤15 MiB） |
 | `memory/` | 留存文档目录（每日 `backup.sh` 自动备份）：`AGENTS.md` / `SOUL.md` 白名单留存 Markdown 文档，Web 与桌面端透明可查可编辑（结构化记忆与梦境记录已迁入 `cloud.db`） |
-| `agent/` | 云端会话（Pi SDK 的 agentDir）：`sessions/*.jsonl` 是历史与导出的唯一真相源 |
+| `agent/` | 云端会话（Pi SDK 的 agentDir）：`sessions/*.jsonl` 是历史与导出的唯一真相源；联网搜索配置写入 `agent/web-search.json`（只保存环境变量占位符，密文仍在 `cloud.db`） |
 
 桌面端只落两处：`{appDir}/config/cloud-link.json`（token，`safeStorage` 加密）与
 `{appDir}/data/cloud/`（工单台账 `units.json` / `tasks.json`、工单会话独立 `agent/`）。
@@ -124,7 +125,7 @@
   `models.json` 的 `contextWindow` 只有四档，写别的值会被静默回落成 128k，想让工单更早压缩只能改这里。
   只覆盖这三个键，其它字段原样保留；模型配置同步只写 `models.json`，不会覆盖它。
 - 装配：`builtinExtensions: { plan: false, worktree: false }` +
-  `toolAllowlist: ['read','ls','grep','find','edit','write','bash']` + 权限 `mode: 'auto'`（G3）。
+  `toolAllowlist: ['read','ls','grep','find','edit','write','bash','web_search','fetch_content','get_search_content']`（自动复用桌面端已配置的联网搜索 `pi-web-access` 只读能力）+ 权限 `mode: 'auto'`（G3）。
 - 守卫（G8 / D-32，`task-guard.ts`）：`write` / `edit` 的绝对路径必须落在工作树内；
   `bash` / `powershell` 拦 `git push`、`curl … | sh`、工作树外的 `rm -rf`。
   **handler 自己 catch**：`tool_call` 分发循环没有 try/catch，抛错会掀掉整轮。守卫是
@@ -219,6 +220,16 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
 - **热重载与轮次边界隔离**：新增/编辑/启停/删除 MCP 服务器后，空闲时立即平滑重建云端 Agent 运行时以刷新工具注册表与实时连接状态；若当前正执行轮次则**绝不打断**，延迟至下一轮次边界 `ensureAgent()` 生效；服务关闭时 `agent.dispose()` 统一关闭全部 MCP 传输与 stdio 子进程。
 - **接口与双端共享管理 UI**：控制面提供 `GET /v1/mcp`、`PUT /v1/mcp/:id`、`DELETE /v1/mcp/:id`、`POST /v1/mcp/test`（复用 `requireUser`：Cookie 写操作强制同源 CSRF 校验，桌面端经 `cloud:mcp:{list,save,delete,test}` IPC 持 `clientToken` 代理）；Web 控制台「设置」页与桌面端 `CloudView` 设置弹窗共用 `@pi-workbench/cloud-ui` 的 `CloudMcpManager`（支持中英文）。
 - **云主机本地 `stdio` 部署位置**：`apps/cloud/deploy/pi-cloud.service` 在保留 `ProtectSystem=strict` 等全部加固项的前提下新增可选 `ReadOnlyPaths=-/opt/pi-cloud/mcp`（目录不存在时自动忽略）；自托管 VPS 可将只读 stdio MCP 可执行脚本/包部署于 `/opt/pi-cloud/mcp`，需写状态的放 `/var/lib/pi-cloud/mcp`。
+
+### 3.8 个人助理能力（联网搜索 / 主动记忆 / 定时提醒 / 对话回退 / 附件与 FTS5 知识库）
+
+- **联网搜索与网页阅读（`apps/cloud/src/agent/web-search.ts` + `pi-bridge/web-search`）**：复用 `pi-web-access` 提供 `web_search`、`fetch_content`、`get_search_content` 只读工具（共享 6 家搜索供应商纯逻辑）；配置以 AES-256-GCM 存 `kv_state`，运行时仅将 `$PI_WORKBENCH_WEB_SEARCH_KEY_*` 占位符写入 `agent/web-search.json` 并强制 VPS 加固（禁用浏览器/Cookie/GitHub Clone/YouTube/视频/斜杠命令）与纵深防御 URL 拦截（拒绝非 `http(s)`、内网/回环/元数据地址与非法端口）；接口 `GET/PUT /v1/web-search`（桌面端经 `cloud:webSearch:{get,save}` IPC），双端共享 `CloudWebSearchForm`，更新后于下一轮次边界热重载。
+- **主动记忆工具（`apps/cloud/src/agent/tools.ts`）**：向云端 Agent 暴露 `remember`、`search_memories`、`forget_memory`，复用 `CloudMemoryStore`（支持去重与类型筛选；手工创建的 `source === 'manual'` 记忆禁止被 Agent 自动删除）。
+- **定时任务与提醒引擎（`apps/cloud/src/scheduler/scheduler.ts`，Schema v4）**：基于 `croner` 持久化驱动 `schedules` 与 `schedule_runs`（支持 `once` / `cron` / `interval`；约束最小 cron 间隔 ≥5 分钟、启用上限 50 条、服务重启 15 分钟内单次任务宽限补跑）；到期通过 SDK `sendCustomMessage({ customType: 'schedule-event', triggerTurn: true, deliverAs: 'followUp' })` 唤醒单会话，提供 Agent 工具 `create_schedule` / `list_schedules` / `update_schedule` / `delete_schedule`、REST `/v1/schedules*` 与面向未来移动端的 `/v1/reminders`、桌面 IPC `cloud:schedules:*` 及共享 `CloudScheduleManager`。
+- **对话重试与编辑重发（WS v1 能力 `session-rewind`）**：新增客户端帧 `retry` 与 `edit_resend`，由 `CloudSession` 调用 `agent.rewindToLastUser()` 定位并切回上一轮分支，同时调用 `BoundedLog.invalidateHistory()` + `Hub.broadcastSnapshot()` 通知所有在线及后续重连客户端以最新快照对齐，避免旧分支事件残影。
+- **多模态附件与 SQLite FTS5 个人知识库（`apps/cloud/src/knowledge/` + `pi-bridge/documents`，Schema v5）**：
+  - `POST/GET/DELETE /v1/attachments` 支持二进制/base64 上传并落盘 `${dataDir}/attachments/`（图片经魔数核验 ≤5 MiB，文档 ≤15 MiB；Caddy 单独对 `/v1/attachments*` 与 `/v1/knowledge*` 放宽 `request_body max_size 25MB`，其余路由维持 `1MB`）；`say.attachmentIds` 将图片直传模型 `images`、将文档经 `pi-bridge/documents`（`fflate` + `saxes` + 云端 `unpdf`）抽取后以每轮随机 nonce 边界的不可信 XML 包裹注入。
+  - 知识库由 `knowledge_docs` / `knowledge_chunks` / `knowledge_chunks_fts`（`fts5` + `trigram` 分词，不足 3 字符查询自动回退转义 `LIKE`）提供毫秒级中英文检索，支持纯文本笔记与 PDF/Office/Markdown/代码文件上传分块入库；提供 Agent 工具 `search_knowledge` / `read_knowledge_doc`、REST `/v1/knowledge*`、桌面 IPC `cloud:knowledge:*` 及双端共享 `CloudKnowledgeManager`。
 
 **Web 客户端的两条铁律**：
 

@@ -1,17 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Cloud, PanelRightClose, PanelRightOpen, X } from 'lucide-react'
+import {
+  Cloud,
+  FileText,
+  Image as ImageIcon,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  RotateCcw,
+  X,
+} from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import {
   BrandSeal,
+  IconButton,
   StreamdownView,
   StreamingTranscript,
+  Textarea,
   type StreamingTranscriptHandle,
 } from '@pi-workbench/ui'
 import {
   Button,
   Caption,
   CloudChatComposer,
+  CloudKnowledgeManager,
   CloudMcpManager,
+  CloudScheduleManager,
+  CloudWebSearchForm,
   CloudTraceSection,
   DataText,
   EmptyState,
@@ -20,12 +34,19 @@ import {
   StatusText,
   Tab,
   cloudMcpStatusToInput,
+  type CloudAttachmentRow,
+  type CloudKnowledgeDocItem,
+  type CloudKnowledgeSearchHitItem,
+  type CloudScheduleItem,
+  type CloudScheduleRunItem,
 } from '@pi-workbench/cloud-ui'
 import type { McpServerInput, McpServerStatus, McpTestResult } from 'pi-bridge/mcp'
+import type { WebSearchConfigView } from 'pi-bridge/web-search'
 import {
   ACTIVE_TASK_STATUSES,
   INITIAL_WEB_SESSION_STATE,
   apiRequest,
+  apiUploadBinary,
   applyLanguage,
   applyTheme,
   applyWebFrame,
@@ -68,6 +89,8 @@ const FALLBACK_WEB_VERSION =
 const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'chat', labelKey: 'cloudWebTabChat' },
   { id: 'tasks', labelKey: 'cloudWebTabTasks' },
+  { id: 'schedules', labelKey: 'cloudSchedulesSection' },
+  { id: 'knowledge', labelKey: 'cloudKnowledgeSection' },
   { id: 'devices', labelKey: 'cloudWebTabDevices' },
   { id: 'memory', labelKey: 'cloudWebTabMemory' },
   { id: 'settings', labelKey: 'cloudWebTabSettings' },
@@ -76,17 +99,40 @@ const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
 const WebChatMessageRow = React.memo(function WebChatMessageRow({
   message,
   language,
+  canRetry,
+  canEdit,
+  onRetry,
+  onEditResend,
 }: {
   message: CloudChatRow
   language: Language
+  canRetry?: boolean
+  canEdit?: boolean
+  onRetry?: () => void
+  onEditResend?: (nextText: string) => void
 }) {
   const isUser = message.role === 'user'
+  const [editing, setEditing] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+
+  const startEdit = () => {
+    setEditDraft(message.text)
+    setEditing(true)
+  }
+
+  const submitEdit = () => {
+    const clean = editDraft.trim()
+    if (!clean) return
+    setEditing(false)
+    onEditResend?.(clean)
+  }
+
   return (
     <article
       className={
         isUser
-          ? 'flex flex-col gap-1 border-l-2 border-accent pl-3'
-          : 'flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
+          ? 'group flex flex-col gap-1 border-l-2 border-accent pl-3'
+          : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
       }
     >
       <div className="flex items-center gap-2 type-caption text-ink-muted">
@@ -97,6 +143,26 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
             aria-label={translate(language, 'cloudWebStreamingAria')}
             className="msg-streaming h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
           />
+        )}
+        {!editing && (canEdit || canRetry) && (
+          <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            {canEdit && (
+              <IconButton
+                size="sm"
+                icon={Pencil}
+                label={translate(language, 'cloudEditResend')}
+                onClick={startEdit}
+              />
+            )}
+            {canRetry && (
+              <IconButton
+                size="sm"
+                icon={RotateCcw}
+                label={translate(language, 'cloudRetryLast')}
+                onClick={() => onRetry?.()}
+              />
+            )}
+          </div>
         )}
       </div>
       {!isUser && (
@@ -111,7 +177,33 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
           language={language}
         />
       )}
-      {message.text &&
+      {editing ? (
+        <div className="mt-1 flex flex-col gap-2">
+          <Textarea
+            rows={3}
+            value={editDraft}
+            aria-label={translate(language, 'cloudEditResend')}
+            onChange={(event) => setEditDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setEditing(false)
+              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault()
+                submitEdit()
+              }
+            }}
+          />
+          <div className="flex items-center gap-2">
+            <Button variant="primary" size="sm" onClick={submitEdit} disabled={!editDraft.trim()}>
+              {translate(language, 'cloudEditResendSubmit')}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
+              {translate(language, 'cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        message.text &&
         (isUser ? (
           <p className="m-0 whitespace-pre-wrap break-words type-body text-ink">{message.text}</p>
         ) : (
@@ -124,7 +216,30 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
               language={language}
             />
           </div>
-        ))}
+        ))
+      )}
+      {message.attachments && message.attachments.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {message.attachments.map((att) => (
+            <a
+              key={att.id}
+              href={`/v1/attachments/${encodeURIComponent(att.id)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex max-w-[240px] items-center gap-1 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted hover:text-ink"
+            >
+              {att.kind === 'image' ? (
+                <ImageIcon size={11} className="flex-shrink-0 text-accent" aria-hidden="true" />
+              ) : (
+                <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
+              )}
+              <span className="truncate" title={att.filename}>
+                {att.filename}
+              </span>
+            </a>
+          ))}
+        </div>
+      )}
       {message.error && <DataText className="text-danger">{message.error}</DataText>}
     </article>
   )
@@ -386,6 +501,22 @@ export const CloudWebApp: React.FC = () => {
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [memoryLoaded, setMemoryLoaded] = useState(false)
 
+  const [schedules, setSchedules] = useState<CloudScheduleItem[]>([])
+  const [scheduleRuns, setScheduleRuns] = useState<CloudScheduleRunItem[]>([])
+  const [schedulesBusy, setSchedulesBusy] = useState(false)
+  const [schedulesLoaded, setSchedulesLoaded] = useState(false)
+
+  const [knowledgeDocs, setKnowledgeDocs] = useState<CloudKnowledgeDocItem[]>([])
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false)
+  const [knowledgeLoaded, setKnowledgeLoaded] = useState(false)
+
+  const [pendingAttachments, setPendingAttachments] = useState<CloudAttachmentRow[]>([])
+  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+
+  const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigView | null>(null)
+  const [webSearchBusy, setWebSearchBusy] = useState(false)
+  const [webSearchLoaded, setWebSearchLoaded] = useState(false)
+
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
   const [mcpBusy, setMcpBusy] = useState(false)
   const [mcpLoaded, setMcpLoaded] = useState(false)
@@ -529,6 +660,51 @@ export const CloudWebApp: React.FC = () => {
       setMemoryLoaded(true)
     } finally {
       setMemoryBusy(false)
+    }
+  }, [request])
+
+  const loadSchedules = useCallback(async () => {
+    setSchedulesBusy(true)
+    try {
+      const [listRes, runsRes] = await Promise.all([
+        request<{ schedules?: CloudScheduleItem[] }>('GET', '/v1/schedules'),
+        request<{ runs?: CloudScheduleRunItem[] }>('GET', '/v1/reminders?limit=30'),
+      ])
+      if (listRes.ok && Array.isArray(listRes.payload?.schedules)) {
+        setSchedules(listRes.payload.schedules)
+      }
+      if (runsRes.ok && Array.isArray(runsRes.payload?.runs)) {
+        setScheduleRuns(runsRes.payload.runs)
+      }
+      setSchedulesLoaded(true)
+    } finally {
+      setSchedulesBusy(false)
+    }
+  }, [request])
+
+  const loadKnowledgeDocs = useCallback(async () => {
+    setKnowledgeBusy(true)
+    try {
+      const res = await request<{ docs?: CloudKnowledgeDocItem[] }>('GET', '/v1/knowledge')
+      if (res.ok && Array.isArray(res.payload?.docs)) {
+        setKnowledgeDocs(res.payload.docs)
+      }
+      setKnowledgeLoaded(true)
+    } finally {
+      setKnowledgeBusy(false)
+    }
+  }, [request])
+
+  const loadWebSearchConfig = useCallback(async () => {
+    setWebSearchBusy(true)
+    try {
+      const res = await request<{ config?: WebSearchConfigView }>('GET', '/v1/web-search')
+      if (res.ok && res.payload?.config) {
+        setWebSearchConfig(res.payload.config)
+      }
+      setWebSearchLoaded(true)
+    } finally {
+      setWebSearchBusy(false)
     }
   }, [request])
 
@@ -686,6 +862,20 @@ export const CloudWebApp: React.FC = () => {
     return () => closeSocket()
   }, [view, connectSocket, loadAuxiliary, closeSocket])
 
+  // 切到定时任务页按需加载
+  useEffect(() => {
+    if (view === 'app' && tab === 'schedules' && !schedulesLoaded && !schedulesBusy) {
+      void loadSchedules()
+    }
+  }, [view, tab, schedulesLoaded, schedulesBusy, loadSchedules])
+
+  // 切到知识库页按需加载
+  useEffect(() => {
+    if (view === 'app' && tab === 'knowledge' && !knowledgeLoaded && !knowledgeBusy) {
+      void loadKnowledgeDocs()
+    }
+  }, [view, tab, knowledgeLoaded, knowledgeBusy, loadKnowledgeDocs])
+
   // 切到记忆页按需加载
   useEffect(() => {
     if (view === 'app' && tab === 'memory' && !memoryLoaded && !memoryBusy) {
@@ -693,7 +883,13 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [view, tab, memoryLoaded, memoryBusy, loadMemoryData])
 
-  // 切到设置页按需加载云端 MCP 服务器
+  // 切到设置页按需加载云端联网搜索与 MCP 服务器
+  useEffect(() => {
+    if (view === 'app' && tab === 'settings' && !webSearchLoaded && !webSearchBusy) {
+      void loadWebSearchConfig()
+    }
+  }, [view, tab, webSearchLoaded, webSearchBusy, loadWebSearchConfig])
+
   useEffect(() => {
     if (view === 'app' && tab === 'settings' && !mcpLoaded && !mcpBusy) {
       void loadMcpServers()
@@ -735,16 +931,42 @@ export const CloudWebApp: React.FC = () => {
     applyLanguage(next)
   }
 
+  const handleAttachFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    setUploadingAttachments(true)
+    try {
+      for (const file of files.slice(0, Math.max(0, 6 - pendingAttachments.length))) {
+        const res = await apiUploadBinary<{ attachment?: CloudAttachmentRow; error?: string }>(
+          '/v1/attachments',
+          file,
+          {},
+          () => void handleUnauthorized()
+        )
+        if (!res.ok || !res.payload?.attachment) {
+          pushLocalNotice('error', res.payload?.error || `HTTP ${res.status}`)
+          continue
+        }
+        const uploaded = res.payload.attachment
+        setPendingAttachments((prev) => (prev.length >= 6 ? prev : [...prev, uploaded]))
+      }
+    } finally {
+      setUploadingAttachments(false)
+    }
+  }
+
   const sendChat = () => {
     const body = draft.trim()
-    if (!body) return
+    const attachmentIds = pendingAttachments.map((item) => item.id)
+    if (!body && attachmentIds.length === 0) return
     const ok = sendFrame({
       type: 'say',
       text: body,
       clientMessageId: `c-${Date.now().toString(36)}`,
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!ok) return
     setDraft('')
+    setPendingAttachments([])
     setSession((prev) => ({ ...prev, awaySummary: null }))
     transcriptRef.current?.scrollToBottom()
   }
@@ -954,9 +1176,51 @@ export const CloudWebApp: React.FC = () => {
                     description={t('cloudSessionEmpty')}
                   />
                 ) : (
-                  session.messages.map((message) => (
-                    <WebChatMessageRow key={message.id} message={message} language={language} />
-                  ))
+                  (() => {
+                    let lastUserIndex = -1
+                    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+                      if (session.messages[i].role === 'user') {
+                        lastUserIndex = i
+                        break
+                      }
+                    }
+                    const canRewindNow =
+                      !session.canStopReply && wsStatus === 'open' && lastUserIndex >= 0
+                    return session.messages.map((message, index) => {
+                      const isLastUser = index === lastUserIndex
+                      const isLastMessage = index === session.messages.length - 1
+                      return (
+                        <WebChatMessageRow
+                          key={message.id}
+                          message={message}
+                          language={language}
+                          canEdit={canRewindNow && isLastUser}
+                          canRetry={canRewindNow && isLastMessage}
+                          onRetry={() => {
+                            if (
+                              sendFrame({
+                                type: 'retry',
+                                clientMessageId: `c-${Date.now().toString(36)}`,
+                              })
+                            ) {
+                              transcriptRef.current?.scrollToBottom()
+                            }
+                          }}
+                          onEditResend={(nextText) => {
+                            if (
+                              sendFrame({
+                                type: 'edit_resend',
+                                text: nextText,
+                                clientMessageId: `c-${Date.now().toString(36)}`,
+                              })
+                            ) {
+                              transcriptRef.current?.scrollToBottom()
+                            }
+                          }}
+                        />
+                      )
+                    })
+                  })()
                 )}
               </StreamingTranscript>
 
@@ -972,6 +1236,12 @@ export const CloudWebApp: React.FC = () => {
                   session.agentStatus === 'thinking' || session.agentStatus === 'replying'
                     ? agentLabel
                     : ''
+                }
+                attachments={pendingAttachments}
+                uploadingAttachments={uploadingAttachments}
+                onSelectFiles={(files) => void handleAttachFiles(files)}
+                onRemoveAttachment={(id) =>
+                  setPendingAttachments((prev) => prev.filter((item) => item.id !== id))
                 }
                 language={language}
                 stopButtonVariant="secondary"
@@ -1136,6 +1406,115 @@ export const CloudWebApp: React.FC = () => {
                   </div>
                 </>
               )}
+              {tab === 'schedules' && (
+                <CloudScheduleManager
+                  schedules={schedules}
+                  recentRuns={scheduleRuns}
+                  loading={schedulesBusy}
+                  language={language}
+                  onRefresh={loadSchedules}
+                  onCreate={async (input) => {
+                    const res = await request<{ schedule?: CloudScheduleItem; error?: string }>(
+                      'POST',
+                      '/v1/schedules',
+                      input
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadSchedules()
+                    return { ok: true }
+                  }}
+                  onUpdate={async (id, patch) => {
+                    const res = await request<{ schedule?: CloudScheduleItem; error?: string }>(
+                      'PATCH',
+                      `/v1/schedules/${encodeURIComponent(id)}`,
+                      patch
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadSchedules()
+                    return { ok: true }
+                  }}
+                  onDelete={async (id) => {
+                    const res = await request<{ ok?: boolean; error?: string }>(
+                      'DELETE',
+                      `/v1/schedules/${encodeURIComponent(id)}`
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadSchedules()
+                    return { ok: true }
+                  }}
+                  onRunNow={async (id) => {
+                    const res = await request<{ ok?: boolean; error?: string }>(
+                      'POST',
+                      `/v1/schedules/${encodeURIComponent(id)}/run`,
+                      {}
+                    )
+                    if (!res.ok) {
+                      pushLocalNotice('error', res.payload?.error || `HTTP ${res.status}`)
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    pushLocalNotice('info', t('cloudScheduleRunTriggered'))
+                    await loadSchedules()
+                    return { ok: true }
+                  }}
+                />
+              )}
+              {tab === 'knowledge' && (
+                <CloudKnowledgeManager
+                  docs={knowledgeDocs}
+                  loading={knowledgeBusy}
+                  language={language}
+                  onRefresh={loadKnowledgeDocs}
+                  onUploadFile={async (file) => {
+                    const res = await apiUploadBinary<{ doc?: CloudKnowledgeDocItem; error?: string }>(
+                      '/v1/knowledge',
+                      file,
+                      {},
+                      () => void handleUnauthorized()
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadKnowledgeDocs()
+                    return { ok: true }
+                  }}
+                  onAddNote={async (input) => {
+                    const res = await request<{ doc?: CloudKnowledgeDocItem; error?: string }>(
+                      'POST',
+                      '/v1/knowledge',
+                      { mode: 'note', ...input }
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadKnowledgeDocs()
+                    return { ok: true }
+                  }}
+                  onDelete={async (docId) => {
+                    const res = await request<{ ok?: boolean; error?: string }>(
+                      'DELETE',
+                      `/v1/knowledge/${encodeURIComponent(docId)}`
+                    )
+                    if (!res.ok) {
+                      return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                    }
+                    await loadKnowledgeDocs()
+                    return { ok: true }
+                  }}
+                  onSearch={async (query) => {
+                    const res = await request<{ hits?: CloudKnowledgeSearchHitItem[] }>(
+                      'GET',
+                      `/v1/knowledge/search?q=${encodeURIComponent(query)}&limit=10`
+                    )
+                    return res.ok && Array.isArray(res.payload?.hits) ? res.payload.hits : []
+                  }}
+                />
+              )}
               {tab === 'devices' && (
                 <DeviceCard
                   devices={session.devices}
@@ -1192,6 +1571,27 @@ export const CloudWebApp: React.FC = () => {
                     onFeedbackChange={(text, tone = 'info') => setConfigFeedback({ text, tone })}
                     onReloadAuxiliary={loadAuxiliary}
                     request={request}
+                  />
+                  <CloudWebSearchForm
+                    idPrefix="cloud-web-search"
+                    language={language}
+                    config={webSearchConfig}
+                    loading={webSearchBusy}
+                    onRefresh={loadWebSearchConfig}
+                    onSave={async (payload) => {
+                      const res = await request<{
+                        ok?: boolean
+                        config?: WebSearchConfigView
+                        error?: string
+                      }>('PUT', '/v1/web-search', payload)
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.config) {
+                        setWebSearchConfig(res.payload.config)
+                      }
+                      return { ok: true, config: res.payload?.config }
+                    }}
                   />
                   <CloudMcpManager
                     language={language}

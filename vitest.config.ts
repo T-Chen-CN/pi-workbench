@@ -11,6 +11,8 @@ export default defineConfig({
       { find: /^pi-bridge\/presets$/, replacement: path.resolve(rootDir, 'pi-bridge/src/presets.ts') },
       { find: /^pi-bridge\/images$/, replacement: path.resolve(rootDir, 'pi-bridge/src/images.ts') },
       { find: /^pi-bridge\/mcp$/, replacement: path.resolve(rootDir, 'pi-bridge/src/mcp.ts') },
+      { find: /^pi-bridge\/web-search$/, replacement: path.resolve(rootDir, 'pi-bridge/src/web-search.ts') },
+      { find: /^pi-bridge\/documents$/, replacement: path.resolve(rootDir, 'pi-bridge/src/documents.ts') },
       { find: /^pi-bridge\/atomic-json$/, replacement: path.resolve(rootDir, 'pi-bridge/src/atomic-json.ts') },
       { find: /^pi-bridge$/, replacement: path.resolve(rootDir, 'pi-bridge/src/index.ts') },
     ],

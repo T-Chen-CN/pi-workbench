@@ -602,6 +602,66 @@ const mockAPI = {
     success: false,
     error: 'Cloud MCP settings are only available in the Electron app',
   }),
+  cloudWebSearchGet: async () => ({
+    success: false,
+    error: 'Cloud web search settings are only available in the Electron app',
+  }),
+  cloudWebSearchSave: async () => ({
+    success: false,
+    error: 'Cloud web search settings are only available in the Electron app',
+  }),
+  cloudSchedulesList: async () => ({
+    success: false,
+    schedules: [],
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudSchedulesCreate: async () => ({
+    success: false,
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudSchedulesUpdate: async () => ({
+    success: false,
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudSchedulesDelete: async () => ({
+    success: false,
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudSchedulesRunNow: async () => ({
+    success: false,
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudSchedulesRuns: async () => ({
+    success: false,
+    runs: [],
+    error: 'Cloud schedules are only available in the Electron app',
+  }),
+  cloudAttachmentsUpload: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
+  cloudKnowledgeList: async () => ({
+    success: false,
+    docs: [],
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudKnowledgeAddNote: async () => ({
+    success: false,
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudKnowledgeUpload: async () => ({
+    success: false,
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudKnowledgeDelete: async () => ({
+    success: false,
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudKnowledgeSearch: async () => ({
+    success: false,
+    hits: [],
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
   onCloudClientFrame: (_callback: (frame: unknown) => void) => () => {},
   onCloudClientState: (_callback: (state: CloudClientState) => void) => () => {},
 
@@ -1036,6 +1096,32 @@ export const api = {
   cloudMcpSave: createContractApiCall(getBridge, 'cloudMcpSave'),
   cloudMcpDelete: createContractApiCall(getBridge, 'cloudMcpDelete'),
   cloudMcpTest: createContractApiCall(getBridge, 'cloudMcpTest'),
+  cloudWebSearchGet: createContractApiCall(getBridge, 'cloudWebSearchGet'),
+  cloudWebSearchSave: createContractApiCall(getBridge, 'cloudWebSearchSave'),
+  cloudSchedulesList: createContractApiCall(getBridge, 'cloudSchedulesList', {
+    fallback: () => ({ success: true, schedules: [], runs: [] }),
+    onError: (error) => ({ success: false, schedules: [], error }),
+  }),
+  cloudSchedulesCreate: createContractApiCall(getBridge, 'cloudSchedulesCreate'),
+  cloudSchedulesUpdate: createContractApiCall(getBridge, 'cloudSchedulesUpdate'),
+  cloudSchedulesDelete: createContractApiCall(getBridge, 'cloudSchedulesDelete'),
+  cloudSchedulesRunNow: createContractApiCall(getBridge, 'cloudSchedulesRunNow'),
+  cloudSchedulesRuns: createContractApiCall(getBridge, 'cloudSchedulesRuns', {
+    fallback: () => ({ success: true, runs: [] }),
+    onError: (error) => ({ success: false, runs: [], error }),
+  }),
+  cloudAttachmentsUpload: createContractApiCall(getBridge, 'cloudAttachmentsUpload'),
+  cloudKnowledgeList: createContractApiCall(getBridge, 'cloudKnowledgeList', {
+    fallback: () => ({ success: true, docs: [] }),
+    onError: (error) => ({ success: false, docs: [], error }),
+  }),
+  cloudKnowledgeAddNote: createContractApiCall(getBridge, 'cloudKnowledgeAddNote'),
+  cloudKnowledgeUpload: createContractApiCall(getBridge, 'cloudKnowledgeUpload'),
+  cloudKnowledgeDelete: createContractApiCall(getBridge, 'cloudKnowledgeDelete'),
+  cloudKnowledgeSearch: createContractApiCall(getBridge, 'cloudKnowledgeSearch', {
+    fallback: () => ({ success: true, hits: [] }),
+    onError: (error) => ({ success: false, hits: [], error }),
+  }),
   onCloudClientFrame: createContractEventSub(getBridge, 'onCloudClientFrame'),
   onCloudClientState: createContractEventSub(getBridge, 'onCloudClientState'),
 

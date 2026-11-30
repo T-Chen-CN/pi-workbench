@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.3.0",
+    "croner": "^11.0.1",
     "pi-bridge": "*",
     "ws": "^8.18.0"
   },

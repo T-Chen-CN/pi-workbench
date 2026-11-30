@@ -25,6 +25,8 @@ export const CLOUD_PROTOCOL_CAPABILITIES = [
   'read-state-sync',
   'task-message',
   'diff-sidecar',
+  'session-rewind',
+  'attachments',
 ] as const
 
 export type CloudProtocolCapability = (typeof CLOUD_PROTOCOL_CAPABILITIES)[number]
@@ -52,6 +54,7 @@ export const CLOUD_WS_PATHS = {
 
 /** 事件唤醒用的 custom message 类型；落盘为 custom_message，不冒充用户授权 */
 export const CLOUD_TASK_EVENT_CUSTOM_TYPE = 'task-event'
+export const CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE = 'schedule-event'
 
 // ---------------------------------------------------------------------------
 // 连接游标（「我收到哪了」）
@@ -181,6 +184,8 @@ export const CLIENT_TO_SERVER_TYPES: ReadonlySet<string> = new Set([
   'resume',
   'ack',
   'say',
+  'retry',
+  'edit_resend',
   'confirm_plan',
   'stop_reply',
   'stop_task',
@@ -600,6 +605,22 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
       type: z.literal('say'),
       text: z.string().max(200_000),
       clientMessageId: z.string().max(256),
+      attachmentIds: z.array(idStr).max(6).optional(),
+    })
+    .loose(),
+  z
+    .object({
+      v: versionField,
+      type: z.literal('retry'),
+      clientMessageId: z.string().max(256).optional(),
+    })
+    .loose(),
+  z
+    .object({
+      v: versionField,
+      type: z.literal('edit_resend'),
+      text: z.string().min(1).max(200_000),
+      clientMessageId: z.string().max(256).optional(),
     })
     .loose(),
   z
@@ -1192,6 +1213,14 @@ export interface CloudChatTraceItem {
   resultPreview?: string
 }
 
+export interface CloudAttachmentMeta {
+  id: string
+  filename: string
+  mimeType: string
+  kind: 'image' | 'document'
+  sizeBytes: number
+}
+
 export interface CloudChatMessage {
   id: string
   role: CloudChatRole
@@ -1205,6 +1234,8 @@ export interface CloudChatMessage {
   thinkingDurationMs?: number
   /** 工具调用摘要列表（重连快照保留） */
   traces?: CloudChatTraceItem[]
+  /** 本条消息附带的轻量化附件元数据（真实文件通过 HTTP /v1/attachments/:id 获取） */
+  attachments?: CloudAttachmentMeta[]
   /** 由工单事件唤醒的一轮：UI 上要与用户发言区分（A-31） */
   taskEvent?: { taskId?: string; kind: string }
   usage?: { input?: number; output?: number; reasoning?: number; cost?: number }
@@ -1285,7 +1316,14 @@ export interface CloudAuthorizationView {
 export type CloudEvent =
   | { type: 'message_start'; messageId: string; role: CloudChatRole; at: number }
   | { type: 'text_delta'; messageId: string; delta: string }
-  | { type: 'message_end'; messageId: string; text: string; at: number; error?: string }
+  | {
+      type: 'message_end'
+      messageId: string
+      text: string
+      at: number
+      error?: string
+      attachments?: CloudAttachmentMeta[]
+    }
   | { type: 'trace'; messageId?: string; trace: AgentTraceEvent }
   | { type: 'cloud_status'; status: CloudAgentStatus; error?: string }
   | { type: 'task'; task: CloudTaskSnapshot }
@@ -1314,7 +1352,14 @@ export type CloudEvent =
 export type ClientToServerFrame =
   | ({ type: 'resume'; lastAckSeq: number; capabilities?: string[] } & FrameBase)
   | ({ type: 'ack'; seq: number } & FrameBase)
-  | ({ type: 'say'; text: string; clientMessageId: string } & FrameBase)
+  | ({
+      type: 'say'
+      text: string
+      clientMessageId: string
+      attachmentIds?: string[]
+    } & FrameBase)
+  | ({ type: 'retry'; clientMessageId?: string } & FrameBase)
+  | ({ type: 'edit_resend'; text: string; clientMessageId?: string } & FrameBase)
   | ({
       type: 'confirm_plan'
       /** 方案原文（自然语言，不做结构化编辑） */

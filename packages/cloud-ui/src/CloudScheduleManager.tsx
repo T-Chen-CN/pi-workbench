@@ -1,0 +1,423 @@
+import React, { useState } from 'react'
+import { Clock, Pause, Pencil, Play, Plus, RefreshCw, Trash2, Zap } from 'lucide-react'
+import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
+import {
+  Button,
+  Caption,
+  Card,
+  CardHeader,
+  DataText,
+  EmptyState,
+  Field,
+  IconButton,
+  Input,
+  Modal,
+  Select,
+  StatusText,
+  Textarea,
+} from '@pi-workbench/ui'
+import { formatCloudTime } from './format'
+import { CloudConfirmDangerModal } from './ConfirmDangerModal'
+import type {
+  CloudScheduleCreateInput,
+  CloudScheduleItem,
+  CloudScheduleKind,
+  CloudScheduleRunItem,
+  CloudScheduleUpdateInput,
+} from './types'
+
+export interface CloudScheduleManagerProps {
+  schedules: CloudScheduleItem[]
+  recentRuns?: CloudScheduleRunItem[]
+  loading?: boolean
+  language?: Language
+  onRefresh: () => Promise<void> | void
+  onCreate: (input: CloudScheduleCreateInput) => Promise<{ ok: boolean; error?: string }>
+  onUpdate: (
+    id: string,
+    patch: CloudScheduleUpdateInput
+  ) => Promise<{ ok: boolean; error?: string }>
+  onDelete: (id: string) => Promise<{ ok: boolean; error?: string }>
+  onRunNow: (id: string) => Promise<{ ok: boolean; error?: string }>
+  className?: string
+}
+
+function toDatetimeLocalValue(epochMs: number | null): string {
+  const date = new Date(epochMs ?? Date.now() + 60 * 60 * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`
+}
+
+function defaultTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+  } catch {
+    return 'Asia/Shanghai'
+  }
+}
+
+/**
+ * 桌面端与云端 Web 共用的定时任务 / 提醒管理面板（Personal Agent M2a）。
+ */
+export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
+  schedules,
+  recentRuns = [],
+  loading = false,
+  language = 'zh',
+  onRefresh,
+  onCreate,
+  onUpdate,
+  onDelete,
+  onRunNow,
+  className = '',
+}) => {
+  const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
+
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editing, setEditing] = useState<CloudScheduleItem | null>(null)
+  const [title, setTitle] = useState('')
+  const [kind, setKind] = useState<CloudScheduleKind>('cron')
+  const [cronExpr, setCronExpr] = useState('0 9 * * *')
+  const [runAtLocal, setRunAtLocal] = useState(() => toDatetimeLocalValue(null))
+  const [timezone, setTimezone] = useState(() => defaultTimezone())
+  const [prompt, setPrompt] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [formError, setFormError] = useState('')
+
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<CloudScheduleItem | null>(null)
+
+  const openCreate = () => {
+    setEditing(null)
+    setTitle('')
+    setKind('cron')
+    setCronExpr('0 9 * * *')
+    setRunAtLocal(toDatetimeLocalValue(null))
+    setTimezone(defaultTimezone())
+    setPrompt('')
+    setFormError('')
+    setEditorOpen(true)
+  }
+
+  const openEdit = (item: CloudScheduleItem) => {
+    setEditing(item)
+    setTitle(item.title)
+    setKind(item.kind)
+    setCronExpr(item.cronExpr ?? '0 9 * * *')
+    setRunAtLocal(toDatetimeLocalValue(item.runAt))
+    setTimezone(item.timezone || defaultTimezone())
+    setPrompt(item.prompt)
+    setFormError('')
+    setEditorOpen(true)
+  }
+
+  const submitForm = async () => {
+    const cleanTitle = title.trim()
+    const cleanPrompt = prompt.trim()
+    if (!cleanTitle || !cleanPrompt) {
+      setFormError(language === 'zh' ? '请填写任务名称与执行指令' : 'Title and instruction are required.')
+      return
+    }
+    const payload: CloudScheduleCreateInput = {
+      title: cleanTitle,
+      kind,
+      timezone: timezone.trim() || 'Asia/Shanghai',
+      prompt: cleanPrompt,
+      ...(kind === 'cron'
+        ? { cronExpr: cronExpr.trim() }
+        : { runAt: new Date(runAtLocal).getTime() }),
+    }
+    setSaving(true)
+    setFormError('')
+    try {
+      const res = editing ? await onUpdate(editing.id, payload) : await onCreate(payload)
+      if (!res.ok) {
+        setFormError(res.error || t('unknownError'))
+        return
+      }
+      setEditorOpen(false)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleToggle = async (item: CloudScheduleItem) => {
+    setBusyId(item.id)
+    try {
+      await onUpdate(item.id, { enabled: !item.enabled })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleRunNow = async (item: CloudScheduleItem) => {
+    setBusyId(item.id)
+    try {
+      await onRunNow(item.id)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  return (
+    <div className={`flex flex-col gap-3 ${className}`}>
+      <Card>
+        <CardHeader
+          title={t('cloudSchedulesSection')}
+          action={
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={loading}
+                onClick={() => void onRefresh()}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                {t('mcpRefresh')}
+              </Button>
+              <Button variant="primary" size="sm" onClick={openCreate}>
+                <Plus size={13} aria-hidden="true" />
+                {t('cloudScheduleAdd')}
+              </Button>
+            </div>
+          }
+        />
+        <Caption className="mb-3 block text-ink-muted">{t('cloudSchedulesDesc')}</Caption>
+
+        {schedules.length === 0 ? (
+          <EmptyState
+            icon={Clock}
+            title={t('cloudSchedulesEmpty')}
+            description={t('cloudSchedulesEmptyDesc')}
+          />
+        ) : (
+          <div className="flex flex-col divide-y divide-rule-divide border-t border-rule-divide">
+            {schedules.map((item) => {
+              const busy = busyId === item.id
+              return (
+                <div key={item.id} className="flex items-start justify-between gap-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="type-label text-ink">{item.title}</span>
+                      <StatusText tone={item.enabled ? 'success' : 'muted'} dot>
+                        {item.enabled ? t('cloudScheduleEnabled') : t('cloudSchedulePaused')}
+                      </StatusText>
+                      <DataText className="text-ink-muted">
+                        {item.kind === 'cron'
+                          ? `${item.cronExpr ?? ''} · ${item.timezone}`
+                          : `${formatCloudTime(item.runAt ?? undefined, true)} · ${item.timezone}`}
+                      </DataText>
+                    </div>
+                    <p className="m-0 mt-1 line-clamp-2 whitespace-pre-wrap type-caption text-ink-muted">
+                      {item.prompt}
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-3 type-caption text-ink-muted">
+                      <span>
+                        {t('cloudScheduleNextRun')}:{' '}
+                        {item.nextRunAt ? formatCloudTime(item.nextRunAt, true) : '—'}
+                      </span>
+                      <span>
+                        {t('cloudScheduleLastRun')}:{' '}
+                        {item.lastRunAt
+                          ? `${formatCloudTime(item.lastRunAt, true)} (${item.lastStatus ?? ''})`
+                          : t('cloudScheduleNeverRun')}
+                      </span>
+                    </div>
+                    {item.lastError && (
+                      <Caption className="mt-1 block text-danger">{item.lastError}</Caption>
+                    )}
+                  </div>
+                  <div className="flex flex-shrink-0 items-center gap-1">
+                    <IconButton
+                      size="sm"
+                      disabled={busy}
+                      icon={Zap}
+                      label={t('cloudScheduleRunNow')}
+                      onClick={() => void handleRunNow(item)}
+                    />
+                    <IconButton
+                      size="sm"
+                      disabled={busy}
+                      icon={item.enabled ? Pause : Play}
+                      label={item.enabled ? t('mcpDisable') : t('mcpEnable')}
+                      onClick={() => void handleToggle(item)}
+                    />
+                    <IconButton
+                      size="sm"
+                      disabled={busy}
+                      icon={Pencil}
+                      label={t('cloudScheduleEdit')}
+                      onClick={() => openEdit(item)}
+                    />
+                    <IconButton
+                      size="sm"
+                      disabled={busy}
+                      icon={Trash2}
+                      label={t('cloudScheduleDelete')}
+                      onClick={() => setPendingDelete(item)}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </Card>
+
+      {recentRuns.length > 0 && (
+        <Card>
+          <CardHeader title={t('cloudScheduleRecentRuns')} />
+          <div className="flex flex-col divide-y divide-rule-divide">
+            {recentRuns.slice(0, 15).map((run) => (
+              <div key={run.id} className="flex items-center justify-between gap-2 py-1.5">
+                <div className="min-w-0 flex-1">
+                  <span className="type-caption text-ink">{run.scheduleTitle}</span>
+                  {run.error && (
+                    <Caption className="ml-2 text-danger">{run.error}</Caption>
+                  )}
+                </div>
+                <div className="flex flex-shrink-0 items-center gap-2">
+                  <StatusText
+                    tone={
+                      run.status === 'completed'
+                        ? 'success'
+                        : run.status === 'failed'
+                          ? 'danger'
+                          : 'muted'
+                    }
+                    dot
+                  >
+                    {run.status}
+                  </StatusText>
+                  <DataText className="text-ink-muted">
+                    {formatCloudTime(run.firedAt, true)}
+                  </DataText>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Modal
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={editing ? t('cloudScheduleEdit') : t('cloudScheduleAdd')}
+        size="md"
+        closeLabel={t('close')}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setEditorOpen(false)}>
+              {t('cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={saving}
+              onClick={() => void submitForm()}
+            >
+              {t('cloudSave')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 px-5 py-4">
+          <Field label={t('cloudScheduleTitleLabel')} htmlFor="cloud-schedule-title">
+            <Input
+              id="cloud-schedule-title"
+              value={title}
+              placeholder={t('cloudScheduleTitlePlaceholder')}
+              onChange={(event) => setTitle(event.target.value)}
+            />
+          </Field>
+
+          <Field label={t('cloudScheduleKindLabel')} htmlFor="cloud-schedule-kind">
+            <Select
+              id="cloud-schedule-kind"
+              value={kind}
+              onChange={(event) => setKind(event.target.value === 'once' ? 'once' : 'cron')}
+            >
+              <option value="cron">{t('cloudScheduleKindCron')}</option>
+              <option value="once">{t('cloudScheduleKindOnce')}</option>
+            </Select>
+          </Field>
+
+          {kind === 'cron' ? (
+            <Field
+              label={t('cloudScheduleCronLabel')}
+              htmlFor="cloud-schedule-cron"
+              hint={t('cloudScheduleCronHint')}
+            >
+              <Input
+                id="cloud-schedule-cron"
+                value={cronExpr}
+                placeholder="0 9 * * *"
+                onChange={(event) => setCronExpr(event.target.value)}
+              />
+            </Field>
+          ) : (
+            <Field label={t('cloudScheduleRunAtLabel')} htmlFor="cloud-schedule-run-at">
+              <Input
+                id="cloud-schedule-run-at"
+                type="datetime-local"
+                value={runAtLocal}
+                onChange={(event) => setRunAtLocal(event.target.value)}
+              />
+            </Field>
+          )}
+
+          <Field label={t('cloudScheduleTimezoneLabel')} htmlFor="cloud-schedule-tz">
+            <Input
+              id="cloud-schedule-tz"
+              value={timezone}
+              placeholder="Asia/Shanghai"
+              onChange={(event) => setTimezone(event.target.value)}
+            />
+          </Field>
+
+          <Field label={t('cloudSchedulePromptLabel')} htmlFor="cloud-schedule-prompt">
+            <Textarea
+              id="cloud-schedule-prompt"
+              rows={4}
+              value={prompt}
+              placeholder={t('cloudSchedulePromptPlaceholder')}
+              onChange={(event) => setPrompt(event.target.value)}
+            />
+          </Field>
+
+          {formError && (
+            <Caption role="alert" className="text-danger">
+              {formError}
+            </Caption>
+          )}
+        </div>
+      </Modal>
+
+      <CloudConfirmDangerModal
+        open={Boolean(pendingDelete)}
+        title={t('cloudScheduleDelete')}
+        description={
+          pendingDelete
+            ? t('cloudScheduleDeleteConfirm', { title: pendingDelete.title })
+            : ''
+        }
+        confirmLabel={t('cloudScheduleDelete')}
+        language={language}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={async () => {
+          if (!pendingDelete) return
+          const target = pendingDelete
+          setPendingDelete(null)
+          setBusyId(target.id)
+          try {
+            await onDelete(target.id)
+          } finally {
+            setBusyId(null)
+          }
+        }}
+      />
+    </div>
+  )
+}

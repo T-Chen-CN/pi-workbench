@@ -1211,6 +1211,80 @@ const zh = {
     mcpValidationNameRequired: '请输入服务器显示名称',
     mcpValidationCommandRequired: 'stdio 协议必须填写启动命令',
     mcpValidationUrlRequired: 'HTTP / SSE 协议必须填写有效的 http:// 或 https:// 地址',
+
+    // 云端联网搜索（Personal Agent M1）
+    cloudWebSearchSection: '云端联网搜索',
+    cloudWebSearchDesc:
+      '为云端 Agent 开启实时联网搜索与网页读取。同一时刻启用一家来源；API Key 加密保存在云服务器，不会回传给前端。',
+    cloudWebSearchKeyHint: 'API Key 以 AES-256-GCM 加密保存在云端，留空提交将保留已保存密钥。',
+    cloudWebSearchKeyConfigured: '已保存密钥（留空保持不变，输入新值可覆盖）',
+    cloudWebSearchClearKey: '清除已保存密钥',
+    cloudWebSearchSaved: '云端联网配置已保存，将在空闲或下一轮生效',
+    cloudWebSearchSaveFailed: '保存云端联网配置失败：{error}',
+
+    // 云端定时任务与提醒（Personal Agent M2a）
+    cloudSchedulesSection: '定时任务',
+    cloudSchedulesDesc:
+      '设置周期性巡检、每日早报或一次性提醒；到点后自动唤醒云端 Agent 并推送结果。',
+    cloudSchedulesEmpty: '暂无定时任务',
+    cloudSchedulesEmptyDesc: '新建一条定时任务，或直接在对话中让云端 Agent 帮你设定提醒。',
+    cloudScheduleAdd: '新建定时任务',
+    cloudScheduleEdit: '编辑定时任务',
+    cloudScheduleDelete: '删除任务',
+    cloudScheduleDeleteConfirm: '确定删除定时任务「{title}」？删除后将不再触发。',
+    cloudScheduleRunNow: '立即执行',
+    cloudScheduleRunTriggered: '已触发定时任务，请返回对话查看结果',
+    cloudScheduleTitleLabel: '任务名称',
+    cloudScheduleTitlePlaceholder: '例如 每日 AI 早报',
+    cloudScheduleKindLabel: '触发类型',
+    cloudScheduleKindCron: '周期执行 (Cron)',
+    cloudScheduleKindOnce: '单次提醒',
+    cloudScheduleCronLabel: 'Cron 表达式（5 段）',
+    cloudScheduleCronHint: '格式：分 时 日 月 周（例如 0 9 * * * 表示每天 09:00；最短间隔 5 分钟）',
+    cloudScheduleRunAtLabel: '提醒时间',
+    cloudScheduleTimezoneLabel: '时区 (IANA)',
+    cloudSchedulePromptLabel: '执行指令',
+    cloudSchedulePromptPlaceholder: '到点后希望云端 Agent 做什么（例如搜索今天重要新闻并总结 3 条）',
+    cloudScheduleNextRun: '下次触发',
+    cloudScheduleLastRun: '上次执行',
+    cloudScheduleNeverRun: '尚未执行',
+    cloudScheduleEnabled: '已启用',
+    cloudSchedulePaused: '已暂停',
+    cloudScheduleRecentRuns: '最近触发记录',
+    cloudScheduleNoRuns: '暂无执行记录',
+    cloudScheduleSaved: '定时任务已保存',
+    cloudScheduleDeleted: '定时任务已删除',
+
+    // 云端对话重试与编辑重发（Personal Agent M2b）
+    cloudRetryLast: '重试回复',
+    cloudEditResend: '编辑重发',
+    cloudEditResendSubmit: '保存并重发',
+
+    // 多模态附件与个人知识库（Personal Agent M3）
+    cloudAttachFiles: '添加附件',
+    cloudUploadingAttachment: '正在上传附件…',
+    cloudRemoveAttachment: '移除附件',
+    cloudKnowledgeSection: '知识库',
+    cloudKnowledgeDesc:
+      '上传 PDF、Office、Markdown 或保存个人笔记到云端知识库；云端 Agent 对话时可按需全文检索引用。',
+    cloudKnowledgeEmpty: '知识库为空',
+    cloudKnowledgeEmptyDesc: '上传常用资料或新建一条个人笔记，Agent 即可随时检索调用。',
+    cloudKnowledgeUpload: '上传文档',
+    cloudKnowledgeAddNote: '新建笔记',
+    cloudKnowledgeSearchPlaceholder: '搜索知识库全文（支持中英文）…',
+    cloudKnowledgeSearchAction: '搜索',
+    cloudKnowledgeSearchEmpty: '没有匹配的知识库片段',
+    cloudKnowledgeTitleLabel: '标题',
+    cloudKnowledgeTitlePlaceholder: '例如 2026 年度报销规范',
+    cloudKnowledgeTagsLabel: '标签（逗号分隔，可选）',
+    cloudKnowledgeTagsPlaceholder: '例如 财务, 规范',
+    cloudKnowledgeContentLabel: '正文内容',
+    cloudKnowledgeContentPlaceholder: '输入 Markdown 或纯文本内容…',
+    cloudKnowledgeChunksCount: '{count} 段',
+    cloudKnowledgeDelete: '删除资料',
+    cloudKnowledgeDeleteConfirm: '确定从知识库删除「{title}」？索引将一并清除。',
+    cloudKnowledgeSaved: '已加入个人知识库',
+    cloudKnowledgeDeleted: '已从知识库删除',
 }
 
 export type TranslationKey = keyof typeof zh
@@ -2448,6 +2522,84 @@ const en: Record<TranslationKey, string> = {
     mcpValidationNameRequired: 'Server display name is required',
     mcpValidationCommandRequired: 'Command is required for stdio transport',
     mcpValidationUrlRequired: 'A valid http:// or https:// URL is required for HTTP/SSE transport',
+
+    // Cloud web search (Personal Agent M1)
+    cloudWebSearchSection: 'Cloud Web Search',
+    cloudWebSearchDesc:
+      'Enable live web search and webpage reading for the Cloud Agent. One provider is active at a time; API keys are encrypted at rest on the cloud server.',
+    cloudWebSearchKeyHint:
+      'Encrypted with AES-256-GCM on the cloud server. Leave blank to keep the existing key.',
+    cloudWebSearchKeyConfigured: 'Key saved (leave blank to keep, or enter a new key to replace)',
+    cloudWebSearchClearKey: 'Clear saved key',
+    cloudWebSearchSaved: 'Cloud web search settings saved (takes effect when idle or on next turn)',
+    cloudWebSearchSaveFailed: 'Failed to save cloud web search settings: {error}',
+
+    // Cloud schedules & reminders (Personal Agent M2a)
+    cloudSchedulesSection: 'Schedules',
+    cloudSchedulesDesc:
+      'Configure recurring cron jobs or one-shot reminders that wake the Cloud Agent automatically.',
+    cloudSchedulesEmpty: 'No schedules configured',
+    cloudSchedulesEmptyDesc:
+      'Create a schedule here or simply ask the Cloud Agent in chat to remind you.',
+    cloudScheduleAdd: 'New schedule',
+    cloudScheduleEdit: 'Edit schedule',
+    cloudScheduleDelete: 'Delete schedule',
+    cloudScheduleDeleteConfirm: 'Delete schedule "{title}"? It will no longer run.',
+    cloudScheduleRunNow: 'Run now',
+    cloudScheduleRunTriggered: 'Schedule triggered — check the chat tab for the reply',
+    cloudScheduleTitleLabel: 'Title',
+    cloudScheduleTitlePlaceholder: 'e.g. Daily AI briefing',
+    cloudScheduleKindLabel: 'Type',
+    cloudScheduleKindCron: 'Recurring (Cron)',
+    cloudScheduleKindOnce: 'One-shot reminder',
+    cloudScheduleCronLabel: 'Cron expression (5-part)',
+    cloudScheduleCronHint: 'Format: min hour day month weekday (e.g. 0 9 * * *; min interval 5 min)',
+    cloudScheduleRunAtLabel: 'Run at',
+    cloudScheduleTimezoneLabel: 'Timezone (IANA)',
+    cloudSchedulePromptLabel: 'Instruction',
+    cloudSchedulePromptPlaceholder:
+      'What the Cloud Agent should do when triggered (e.g. search today news and summarize 3 highlights)',
+    cloudScheduleNextRun: 'Next run',
+    cloudScheduleLastRun: 'Last run',
+    cloudScheduleNeverRun: 'Never',
+    cloudScheduleEnabled: 'Enabled',
+    cloudSchedulePaused: 'Paused',
+    cloudScheduleRecentRuns: 'Recent runs',
+    cloudScheduleNoRuns: 'No runs recorded yet',
+    cloudScheduleSaved: 'Schedule saved',
+    cloudScheduleDeleted: 'Schedule deleted',
+
+    // Cloud retry & edit-resend (Personal Agent M2b)
+    cloudRetryLast: 'Retry',
+    cloudEditResend: 'Edit & resend',
+    cloudEditResendSubmit: 'Save & resend',
+
+    // Multimodal attachments & personal knowledge base (Personal Agent M3)
+    cloudAttachFiles: 'Attach files',
+    cloudUploadingAttachment: 'Uploading…',
+    cloudRemoveAttachment: 'Remove attachment',
+    cloudKnowledgeSection: 'Knowledge',
+    cloudKnowledgeDesc:
+      'Upload PDF, Office, Markdown files or save notes to your personal cloud knowledge base for full-text retrieval by the Cloud Agent.',
+    cloudKnowledgeEmpty: 'Knowledge base is empty',
+    cloudKnowledgeEmptyDesc:
+      'Upload reference documents or add a note so the Cloud Agent can search and cite them.',
+    cloudKnowledgeUpload: 'Upload document',
+    cloudKnowledgeAddNote: 'New note',
+    cloudKnowledgeSearchPlaceholder: 'Search knowledge base…',
+    cloudKnowledgeSearchAction: 'Search',
+    cloudKnowledgeSearchEmpty: 'No matching chunks found',
+    cloudKnowledgeTitleLabel: 'Title',
+    cloudKnowledgeTitlePlaceholder: 'e.g. Travel Policy 2026',
+    cloudKnowledgeTagsLabel: 'Tags (comma-separated, optional)',
+    cloudKnowledgeTagsPlaceholder: 'e.g. finance, guide',
+    cloudKnowledgeContentLabel: 'Content',
+    cloudKnowledgeContentPlaceholder: 'Enter Markdown or plain text…',
+    cloudKnowledgeChunksCount: '{count} chunks',
+    cloudKnowledgeDelete: 'Delete document',
+    cloudKnowledgeDeleteConfirm: 'Delete "{title}" from your knowledge base? Its search index will be removed.',
+    cloudKnowledgeSaved: 'Added to knowledge base',
+    cloudKnowledgeDeleted: 'Removed from knowledge base',
 }
 
 export const translations = { zh, en } as const satisfies Record<Language, Record<TranslationKey, string>>

@@ -2,11 +2,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BookOpen,
+  Clock,
   Cloud,
+  FileText,
+  Image as ImageIcon,
+  Library,
   PanelRightClose,
   PanelRightOpen,
   PenLine,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Unplug,
 } from 'lucide-react'
@@ -16,11 +21,14 @@ import {
   CloudAuthorizationCard,
   CloudChatComposer,
   CloudConfigForm,
+  CloudWebSearchForm,
   CloudConfirmPlanModal,
   CloudDeviceList,
+  CloudKnowledgeManager,
   CloudMcpManager,
   CloudMemoryManager,
   CloudNoticeCard,
+  CloudScheduleManager,
   CloudTaskCard,
   CloudTraceSection,
   CloudUnitCard,
@@ -28,8 +36,13 @@ import {
   TaskResultSection,
   cloudMcpStatusToInput,
   formatCloudTime,
+  type CloudAttachmentRow,
+  type CloudKnowledgeDocItem,
+  type CloudScheduleItem,
+  type CloudScheduleRunItem,
 } from '@pi-workbench/cloud-ui'
 import type { McpServerInput, McpServerStatus } from 'pi-bridge/mcp'
+import type { WebSearchConfigView, WebSearchProviderId } from 'pi-bridge/web-search'
 import { useCloudStore } from '../../store/cloudStore'
 import { useI18nStore } from '../../store/i18nStore'
 import { toast } from '../../store/toastStore'
@@ -44,7 +57,7 @@ import type { CloudCatalogModel } from '../../types/electron'
 import { api } from '../../api'
 import { StreamingMarkdown } from '../chat/AgentMarkdown'
 import { StreamingTranscript, type StreamingTranscriptHandle } from '../ui/StreamingTranscript'
-import { Button, EmptyState, Field, IconButton, Input, Modal, Spinner } from '../ui/ui'
+import { Button, EmptyState, Field, IconButton, Input, Modal, Spinner, Textarea } from '../ui/ui'
 import { SectionHeader, StatusText } from '../ui/patterns'
 
 /**
@@ -57,19 +70,53 @@ import { SectionHeader, StatusText } from '../ui/patterns'
 const ACTIVE_STATUSES = CLOUD_ACTIVE_TASK_STATUSES
 const formatTime = (value?: number) => formatCloudTime(value, false)
 
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
+
 const CloudMessageItem = React.memo(function CloudMessageItem({
   message,
   language,
+  canRetry,
+  canEdit,
+  onRetry,
+  onEditResend,
 }: {
   message: CloudChatRow
   language: 'zh' | 'en'
+  canRetry?: boolean
+  canEdit?: boolean
+  onRetry?: () => void
+  onEditResend?: (nextText: string) => void
 }) {
+  const t = useI18nStore((state) => state.t)
+  const [editing, setEditing] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+
+  const startEdit = () => {
+    setEditDraft(message.text)
+    setEditing(true)
+  }
+
+  const submitEdit = () => {
+    const clean = editDraft.trim()
+    if (!clean) return
+    setEditing(false)
+    onEditResend?.(clean)
+  }
+
   return (
     <article
       className={
         message.role === 'user'
-          ? 'flex flex-col gap-1 border-l-2 border-accent pl-3'
-          : 'flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
+          ? 'group flex flex-col gap-1 border-l-2 border-accent pl-3'
+          : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
       }
     >
       <div className="flex items-center gap-2 type-caption text-ink-muted">
@@ -80,6 +127,26 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
             aria-hidden="true"
             className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
           />
+        )}
+        {!editing && (canEdit || canRetry) && (
+          <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            {canEdit && (
+              <IconButton
+                size="sm"
+                icon={PenLine}
+                label={t('cloudEditResend')}
+                onClick={startEdit}
+              />
+            )}
+            {canRetry && (
+              <IconButton
+                size="sm"
+                icon={RotateCcw}
+                label={t('cloudRetryLast')}
+                onClick={() => onRetry?.()}
+              />
+            )}
+          </div>
         )}
       </div>
       {message.role === 'assistant' && (
@@ -94,7 +161,33 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
           language={language}
         />
       )}
-      {message.text &&
+      {editing ? (
+        <div className="mt-1 flex flex-col gap-2">
+          <Textarea
+            rows={3}
+            value={editDraft}
+            aria-label={t('cloudEditResend')}
+            onChange={(event) => setEditDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setEditing(false)
+              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault()
+                submitEdit()
+              }
+            }}
+          />
+          <div className="flex items-center gap-2">
+            <Button variant="primary" size="sm" onClick={submitEdit} disabled={!editDraft.trim()}>
+              {t('cloudEditResendSubmit')}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
+              {t('cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        message.text &&
         (message.role === 'user' ? (
           <p className="whitespace-pre-wrap break-words type-body text-ink">{message.text}</p>
         ) : (
@@ -106,7 +199,27 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
               highlight={message.text.length <= 20_000}
             />
           </div>
-        ))}
+        ))
+      )}
+      {message.attachments && message.attachments.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {message.attachments.map((att) => (
+            <span
+              key={att.id}
+              className="inline-flex max-w-[240px] items-center gap-1 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted"
+            >
+              {att.kind === 'image' ? (
+                <ImageIcon size={11} className="flex-shrink-0 text-accent" aria-hidden="true" />
+              ) : (
+                <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
+              )}
+              <span className="truncate" title={att.filename}>
+                {att.filename}
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
       {message.error && <p className="type-data text-danger">{message.error}</p>}
     </article>
   )
@@ -140,6 +253,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const openClient = useCloudStore((state) => state.openClient)
   const unlink = useCloudStore((state) => state.unlink)
   const say = useCloudStore((state) => state.say)
+  const retryLast = useCloudStore((state) => state.retryLast)
+  const editResendLast = useCloudStore((state) => state.editResendLast)
   const stopReply = useCloudStore((state) => state.stopReply)
   const stopTask = useCloudStore((state) => state.stopTask)
   const answerQuestion = useCloudStore((state) => state.answerQuestion)
@@ -147,7 +262,11 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const closeUnit = useCloudStore((state) => state.closeUnit)
 
   const [draft, setDraft] = useState('')
+  const [pendingAttachments, setPendingAttachments] = useState<CloudAttachmentRow[]>([])
+  const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const [authorizeOpen, setAuthorizeOpen] = useState(false)
+  const [schedulesOpen, setSchedulesOpen] = useState(false)
+  const [knowledgeOpen, setKnowledgeOpen] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
   const [configOpen, setConfigOpen] = useState(false)
   const [asideCollapsed, setAsideCollapsed] = useState(false)
@@ -212,12 +331,50 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       ? clientState.error
       : null
 
+  const handleAttachFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    setUploadingAttachments(true)
+    try {
+      for (const file of files.slice(0, Math.max(0, 6 - pendingAttachments.length))) {
+        const contentBase64 = await fileToBase64(file)
+        const res = await api.cloudAttachmentsUpload({
+          filename: file.name,
+          mimeType: file.type || undefined,
+          contentBase64,
+        })
+        if (!res.success || !res.attachment) {
+          toast.error(res.error ?? t('unknownError'))
+          continue
+        }
+        const uploaded = res.attachment
+        setPendingAttachments((prev) =>
+          prev.length >= 6
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: uploaded.id,
+                  filename: uploaded.filename,
+                  mimeType: uploaded.mimeType,
+                  kind: uploaded.kind,
+                  sizeBytes: uploaded.sizeBytes,
+                },
+              ]
+        )
+      }
+    } finally {
+      setUploadingAttachments(false)
+    }
+  }
+
   const send = () => {
     const body = draft.trim()
-    if (!body) return
+    if (!body && pendingAttachments.length === 0) return
+    const toSend = pendingAttachments
     transcriptHandleRef.current?.scrollToBottom()
     setDraft('')
-    void say(body)
+    setPendingAttachments([])
+    void say(body, toSend)
   }
 
   const unpair = async () => {
@@ -279,6 +436,18 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
             <Button variant="ghost" size="sm" onClick={() => setConfigOpen(true)}>
               <SlidersHorizontal size={13} />
               {t('cloudConfigTitle')}
+            </Button>
+          )}
+          {linked && (
+            <Button variant="ghost" size="sm" onClick={() => setSchedulesOpen(true)}>
+              <Clock size={13} />
+              {t('cloudSchedulesSection')}
+            </Button>
+          )}
+          {linked && (
+            <Button variant="ghost" size="sm" onClick={() => setKnowledgeOpen(true)}>
+              <Library size={13} />
+              {t('cloudKnowledgeSection')}
             </Button>
           )}
           {linked && (
@@ -345,9 +514,37 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                     description={error ?? t('cloudSessionEmpty')}
                   />
                 ) : (
-                  messages.map((message) => (
-                    <CloudMessageItem key={message.id} message={message} language={language} />
-                  ))
+                  (() => {
+                    let lastUserIndex = -1
+                    for (let i = messages.length - 1; i >= 0; i -= 1) {
+                      if (messages[i].role === 'user') {
+                        lastUserIndex = i
+                        break
+                      }
+                    }
+                    const canRewindNow = !canStopReply && clientState.status === 'open' && lastUserIndex >= 0
+                    return messages.map((message, index) => {
+                      const isLastUser = index === lastUserIndex
+                      const isLastMessage = index === messages.length - 1
+                      return (
+                        <CloudMessageItem
+                          key={message.id}
+                          message={message}
+                          language={language}
+                          canEdit={canRewindNow && isLastUser}
+                          canRetry={canRewindNow && isLastMessage}
+                          onRetry={() => {
+                            transcriptHandleRef.current?.scrollToBottom()
+                            void retryLast()
+                          }}
+                          onEditResend={(nextText) => {
+                            transcriptHandleRef.current?.scrollToBottom()
+                            void editResendLast(nextText)
+                          }}
+                        />
+                      )
+                    })
+                  })()
                 )}
               </StreamingTranscript>
 
@@ -358,6 +555,12 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 canStopReply={canStopReply}
                 onStopReply={() => void stopReply()}
                 agentStatus={agentStatus}
+                attachments={pendingAttachments}
+                uploadingAttachments={uploadingAttachments}
+                onSelectFiles={(files) => void handleAttachFiles(files)}
+                onRemoveAttachment={(id) =>
+                  setPendingAttachments((prev) => prev.filter((item) => item.id !== id))
+                }
                 language={language}
                 showIcons
                 stopButtonVariant="ghost"
@@ -479,6 +682,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       </div>
 
       <AuthorizeDialog open={authorizeOpen} onClose={() => setAuthorizeOpen(false)} />
+      <CloudScheduleModal open={schedulesOpen} onClose={() => setSchedulesOpen(false)} />
+      <CloudKnowledgeModal open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} />
       <CloudMemoryModal open={memoryOpen} onClose={() => setMemoryOpen(false)} />
       <CloudConfigModal open={configOpen} onClose={() => setConfigOpen(false)} />
     </div>
@@ -556,7 +761,7 @@ const PairingPane: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) => {
 const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
-  const [settingsTab, setSettingsTab] = useState<'model' | 'mcp'>('model')
+  const [settingsTab, setSettingsTab] = useState<'model' | 'web-search' | 'mcp'>('model')
   const [providerId, setProviderId] = useState('deepseek')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -566,10 +771,34 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [saving, setSaving] = useState(false)
   const catalogReqRef = useRef(0)
 
+  const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigView | null>(null)
+  const [webSearchLoading, setWebSearchLoading] = useState(false)
+  const [webSearchLoaded, setWebSearchLoaded] = useState(false)
+
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
   const [mcpLoading, setMcpLoading] = useState(false)
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null)
+
+  const loadWebSearchConfig = useCallback(async () => {
+    if (typeof api.cloudWebSearchGet !== 'function') return
+    setWebSearchLoading(true)
+    try {
+      const res = await api.cloudWebSearchGet()
+      if (res.success && res.config) {
+        setWebSearchConfig({
+          provider: res.config.provider as WebSearchProviderId | null,
+          endpoint: res.config.endpoint,
+          configuredKeys: res.config.configuredKeys as Partial<Record<WebSearchProviderId, boolean>>,
+        })
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+      setWebSearchLoaded(true)
+    } finally {
+      setWebSearchLoading(false)
+    }
+  }, [])
 
   const loadMcpServers = useCallback(async () => {
     if (typeof api.cloudMcpList !== 'function') return
@@ -621,6 +850,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
     if (!open) {
       catalogReqRef.current += 1
       setSettingsTab('model')
+      setWebSearchLoaded(false)
       setMcpLoaded(false)
       return
     }
@@ -648,6 +878,12 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       catalogReqRef.current += 1
     }
   }, [open, loadCatalog])
+
+  useEffect(() => {
+    if (open && settingsTab === 'web-search' && !webSearchLoaded && !webSearchLoading) {
+      void loadWebSearchConfig()
+    }
+  }, [open, settingsTab, webSearchLoaded, webSearchLoading, loadWebSearchConfig])
 
   useEffect(() => {
     if (open && settingsTab === 'mcp' && !mcpLoaded && !mcpLoading) {
@@ -739,6 +975,11 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           onSelect={() => setSettingsTab('model')}
         />
         <Tab
+          active={settingsTab === 'web-search'}
+          label={t('cloudWebSearchSection')}
+          onSelect={() => setSettingsTab('web-search')}
+        />
+        <Tab
           active={settingsTab === 'mcp'}
           label={t('mcpCloudSection')}
           onSelect={() => setSettingsTab('mcp')}
@@ -765,6 +1006,39 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           }}
           onModelChange={setModel}
           onApiKeyChange={setApiKey}
+        />
+      ) : settingsTab === 'web-search' ? (
+        <CloudWebSearchForm
+          className="px-5 py-4"
+          idPrefix="cloud-desktop-web-search"
+          framed={false}
+          language={language}
+          config={webSearchConfig}
+          loading={webSearchLoading}
+          onRefresh={loadWebSearchConfig}
+          onSave={async (payload) => {
+            const res = await api.cloudWebSearchSave({
+              provider: payload.provider,
+              endpoint: payload.endpoint,
+              ...(payload.keys ? { keys: payload.keys as Record<string, string> } : {}),
+              ...(payload.clearKeys ? { clearKeys: payload.clearKeys } : {}),
+            })
+            if (!res.success) {
+              toast.error(res.error ?? t('unknownError'))
+              return { ok: false, error: res.error }
+            }
+            if (res.config) {
+              setWebSearchConfig({
+                provider: res.config.provider as WebSearchProviderId | null,
+                endpoint: res.config.endpoint,
+                configuredKeys: res.config.configuredKeys as Partial<
+                  Record<WebSearchProviderId, boolean>
+                >,
+              })
+            }
+            toast.success(t('cloudWebSearchSaved'))
+            return { ok: true }
+          }}
         />
       ) : (
         <div className="p-4">
@@ -978,6 +1252,188 @@ const CloudMemoryModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
             return { ok: false, error: err }
           }}
         />
+      )}
+    </Modal>
+  )
+}
+
+/** 云端定时任务与提醒弹窗（Personal Agent M2a）：薄包装 `@pi-workbench/cloud-ui` 的 `CloudScheduleManager` */
+const CloudScheduleModal: React.FC<{ open: boolean; onClose: () => void }> = ({
+  open,
+  onClose,
+}) => {
+  const t = useI18nStore((state) => state.t)
+  const language = useI18nStore((state) => state.language)
+  const [loading, setLoading] = useState(false)
+  const [schedules, setSchedules] = useState<CloudScheduleItem[]>([])
+  const [runs, setRuns] = useState<CloudScheduleRunItem[]>([])
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await api.cloudSchedulesList()
+      if (res.success) {
+        setSchedules(res.schedules)
+        setRuns(res.runs ?? [])
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('cloudSchedulesSection')}
+      size="lg"
+      closeLabel={t('close')}
+    >
+      {open && (
+        <div className="p-4">
+          <CloudScheduleManager
+            schedules={schedules}
+            recentRuns={runs}
+            loading={loading}
+            language={language}
+            onRefresh={refresh}
+            onCreate={async (input) => {
+              const res = await api.cloudSchedulesCreate(input)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudScheduleSaved'))
+              await refresh()
+              return { ok: true }
+            }}
+            onUpdate={async (id, patch) => {
+              const res = await api.cloudSchedulesUpdate({ id, ...patch })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudScheduleSaved'))
+              await refresh()
+              return { ok: true }
+            }}
+            onDelete={async (id) => {
+              const res = await api.cloudSchedulesDelete(id)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudScheduleDeleted'))
+              await refresh()
+              return { ok: true }
+            }}
+            onRunNow={async (id) => {
+              const res = await api.cloudSchedulesRunNow(id)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudScheduleRunTriggered'))
+              await refresh()
+              return { ok: true }
+            }}
+          />
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+/** 云端个人知识库弹窗（Personal Agent M3）：薄包装 `@pi-workbench/cloud-ui` 的 `CloudKnowledgeManager` */
+const CloudKnowledgeModal: React.FC<{ open: boolean; onClose: () => void }> = ({
+  open,
+  onClose,
+}) => {
+  const t = useI18nStore((state) => state.t)
+  const language = useI18nStore((state) => state.language)
+  const [loading, setLoading] = useState(false)
+  const [docs, setDocs] = useState<CloudKnowledgeDocItem[]>([])
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await api.cloudKnowledgeList()
+      if (res.success) {
+        setDocs(res.docs)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('cloudKnowledgeSection')}
+      size="lg"
+      closeLabel={t('close')}
+    >
+      {open && (
+        <div className="p-4">
+          <CloudKnowledgeManager
+            docs={docs}
+            loading={loading}
+            language={language}
+            onRefresh={refresh}
+            onUploadFile={async (file) => {
+              const contentBase64 = await fileToBase64(file)
+              const res = await api.cloudKnowledgeUpload({
+                filename: file.name,
+                mimeType: file.type || undefined,
+                contentBase64,
+              })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudKnowledgeSaved'))
+              await refresh()
+              return { ok: true }
+            }}
+            onAddNote={async (input) => {
+              const res = await api.cloudKnowledgeAddNote(input)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudKnowledgeSaved'))
+              await refresh()
+              return { ok: true }
+            }}
+            onDelete={async (docId) => {
+              const res = await api.cloudKnowledgeDelete(docId)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              toast.success(t('cloudKnowledgeDeleted'))
+              await refresh()
+              return { ok: true }
+            }}
+            onSearch={async (query) => {
+              const res = await api.cloudKnowledgeSearch({ query, limit: 10 })
+              return res.success ? res.hits : []
+            }}
+          />
+        </div>
       )}
     </Modal>
   )

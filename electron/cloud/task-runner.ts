@@ -26,6 +26,7 @@ import {
   type CloudTaskStatus,
   type McpServerConfig,
 } from 'pi-bridge'
+import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
 import { getBridgeEntryUrl } from '../app-paths.js'
 import { readJsonWithBackup, writeJsonAtomic, writeJsonAtomicAsync } from '../atomic-json.js'
 import { childRegistry } from '../child-registry.js'
@@ -47,7 +48,7 @@ import { sanitizeTerminalEnv } from '../terminal-manager.js'
 
 const execFileAsync = promisify(execFile)
 
-/** 工单会话允许的工具：读、写、搜、看、跑命令与 ask_cloud；其余一律不激活 */
+/** 工单会话允许的工具：读、写、搜、看、跑命令、只读联网检索与 ask_cloud；其余一律不激活 */
 export const TASK_TOOL_ALLOWLIST = [
   'read',
   'ls',
@@ -57,6 +58,7 @@ export const TASK_TOOL_ALLOWLIST = [
   'write',
   'bash',
   ...(process.platform === 'win32' ? ['powershell'] : []),
+  ...WEB_SEARCH_TOOL_NAMES,
   'ask_cloud',
 ]
 
@@ -159,6 +161,8 @@ export interface CloudTaskRunnerDeps {
     workspacePath: string,
     worktreePath: string
   ) => McpServerConfig[] | Promise<McpServerConfig[]>
+  /** 复用桌面端已配好的内置联网扩展路径与配置版本（缺省不挂联网扩展） */
+  getWebAccessConfig?: () => { extensionPaths: string[]; version: string }
   /** 可覆盖工单 AgentManager 构造器（测试注入用，缺省动态加载 pi-bridge AgentManager） */
   createAgentManager?: () => TaskAgentManager | Promise<TaskAgentManager>
   onResult: (taskId: string, result: CloudTaskResult) => void
@@ -523,8 +527,11 @@ export class CloudTaskRunner {
         : []
     const mcpServers = Array.isArray(resolvedMcpServers) ? resolvedMcpServers : []
     const mcpKey = serializeMcpServersKey(mcpServers, mcpServers.length > 0 ? worktreePath : undefined)
-    // 指纹只在换 key 时变；OAuth token 刷新不重建工单运行时（D21），但 overrides 或生效 MCP 变化必须重建
-    const key = `${config.providerId}|${config.modelId}|${config.fingerprint}|${serializeApiOverrides(config.overrides)}|${mcpKey}`
+    const webAccess = this.deps.getWebAccessConfig?.() ?? { extensionPaths: [], version: '' }
+    const webAccessPaths = Array.isArray(webAccess.extensionPaths) ? webAccess.extensionPaths : []
+    const webAccessKey = `${webAccessPaths.join(',')}:${webAccess.version ?? ''}`
+    // 指纹只在换 key 时变；OAuth token 刷新不重建工单运行时（D21），但 overrides、生效 MCP 或联网配置变化必须重建
+    const key = `${config.providerId}|${config.modelId}|${config.fingerprint}|${serializeApiOverrides(config.overrides)}|${mcpKey}|${webAccessKey}`
     if (this.manager && this.managerKey === key) return this.manager
 
     const manager = this.deps.createAgentManager
@@ -552,6 +559,7 @@ export class CloudTaskRunner {
       logger: this.deps.logger,
       // 工单会话：不挂计划与工作树扩展（worktree 扩展用的是实例级 workspaceDir）
       builtinExtensions: { plan: false, worktree: false },
+      ...(webAccessPaths.length > 0 ? { webAccessExtensionPaths: webAccessPaths } : {}),
       toolAllowlist: [...TASK_TOOL_ALLOWLIST],
       allowMcpTools: true,
       mcpServers,

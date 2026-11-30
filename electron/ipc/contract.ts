@@ -385,6 +385,143 @@ export interface CloudConfigInput {
   apiKey: string
 }
 
+/** 云端联网搜索脱敏配置与保存契约（明文 Key 永不回传渲染层） */
+export interface CloudWebSearchConfigViewContract {
+  provider: string | null
+  endpoint: 'global' | 'china'
+  configuredKeys: Record<string, boolean>
+}
+
+export interface CloudWebSearchSaveInput {
+  provider: string | null
+  endpoint: 'global' | 'china'
+  keys?: Record<string, string>
+  clearKeys?: string[]
+}
+
+export interface CloudWebSearchGetResult {
+  success: boolean
+  config?: CloudWebSearchConfigViewContract
+  error?: string
+}
+
+export interface CloudWebSearchSaveResult {
+  success: boolean
+  config?: CloudWebSearchConfigViewContract
+  error?: string
+}
+
+/** 云端定时任务与提醒记录契约（Personal Agent M2a） */
+export type CloudScheduleKindContract = 'cron' | 'once'
+export type CloudScheduleRunStatusContract = 'triggered' | 'completed' | 'failed' | 'skipped'
+
+export interface CloudScheduleItemContract {
+  id: string
+  title: string
+  kind: CloudScheduleKindContract
+  cronExpr: string | null
+  runAt: number | null
+  timezone: string
+  prompt: string
+  enabled: boolean
+  lastRunAt: number | null
+  nextRunAt: number | null
+  lastStatus: CloudScheduleRunStatusContract | null
+  lastError: string | null
+  createdBy: 'user' | 'agent'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudScheduleRunItemContract {
+  id: string
+  scheduleId: string
+  scheduleTitle: string
+  firedAt: number
+  completedAt: number | null
+  status: CloudScheduleRunStatusContract
+  summary: string | null
+  error: string | null
+}
+
+export interface CloudScheduleCreateInputContract {
+  title: string
+  kind: CloudScheduleKindContract
+  cronExpr?: string | null
+  runAt?: number | string | null
+  timezone?: string
+  prompt: string
+  enabled?: boolean
+}
+
+export interface CloudScheduleUpdateInputContract {
+  id: string
+  title?: string
+  kind?: CloudScheduleKindContract
+  cronExpr?: string | null
+  runAt?: number | string | null
+  timezone?: string
+  prompt?: string
+  enabled?: boolean
+}
+
+/** 云端多模态附件与个人知识库契约（Personal Agent M3） */
+export interface CloudAttachmentItemContract {
+  id: string
+  filename: string
+  mimeType: string
+  kind: 'image' | 'document'
+  sizeBytes: number
+  createdAt?: number
+  excerpt?: string
+}
+
+export interface CloudAttachmentUploadInputContract {
+  filename: string
+  mimeType?: string
+  contentBase64: string
+}
+
+export interface CloudKnowledgeDocItemContract {
+  id: string
+  title: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  tags: string[]
+  chunkCount: number
+  charCount: number
+  source: 'upload' | 'note'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudKnowledgeSearchHitContract {
+  docId: string
+  title: string
+  filename: string
+  tags: string[]
+  chunkIndex: number
+  heading: string
+  snippet: string
+  content: string
+  score: number
+}
+
+export interface CloudKnowledgeAddNoteInputContract {
+  title: string
+  content: string
+  tags?: string[]
+}
+
+export interface CloudKnowledgeUploadInputContract {
+  filename: string
+  mimeType?: string
+  contentBase64: string
+  title?: string
+  tags?: string[]
+}
+
 /** 客户端通道状态（与 electron/cloud/client-link.ts 的 CloudClientState 对应） */
 export type CloudClientState =
   | { status: 'closed' }
@@ -394,7 +531,9 @@ export type CloudClientState =
 
 /** 渲染层能发的客户端帧（不再新增类型：帧格式由 pi-bridge 冻结） */
 export type CloudClientOutgoingFrame =
-  | { type: 'say'; text: string; clientMessageId: string }
+  | { type: 'say'; text: string; clientMessageId: string; attachmentIds?: string[] }
+  | { type: 'retry'; clientMessageId?: string }
+  | { type: 'edit_resend'; text: string; clientMessageId?: string }
   | {
       type: 'confirm_plan'
       planText: string
@@ -1633,6 +1772,20 @@ export const IPC_INVOKE_CHANNELS = {
   cloudMcpSave: 'cloud:mcp:save',
   cloudMcpDelete: 'cloud:mcp:delete',
   cloudMcpTest: 'cloud:mcp:test',
+  cloudWebSearchGet: 'cloud:webSearch:get',
+  cloudWebSearchSave: 'cloud:webSearch:save',
+  cloudSchedulesList: 'cloud:schedules:list',
+  cloudSchedulesCreate: 'cloud:schedules:create',
+  cloudSchedulesUpdate: 'cloud:schedules:update',
+  cloudSchedulesDelete: 'cloud:schedules:delete',
+  cloudSchedulesRunNow: 'cloud:schedules:runNow',
+  cloudSchedulesRuns: 'cloud:schedules:runs',
+  cloudAttachmentsUpload: 'cloud:attachments:upload',
+  cloudKnowledgeList: 'cloud:knowledge:list',
+  cloudKnowledgeAddNote: 'cloud:knowledge:addNote',
+  cloudKnowledgeUpload: 'cloud:knowledge:upload',
+  cloudKnowledgeDelete: 'cloud:knowledge:delete',
+  cloudKnowledgeSearch: 'cloud:knowledge:search',
 
   // 工作台插件
   pluginsList: 'plugins:list',
@@ -2130,6 +2283,65 @@ export interface IpcInvokeContract {
   'cloud:mcp:save': { args: [input: McpServerSaveInput]; result: CloudMcpSaveResult }
   'cloud:mcp:delete': { args: [id: string]; result: CloudMcpDeleteResult }
   'cloud:mcp:test': { args: [payload: CloudMcpTestInput]; result: CloudMcpTestResult }
+  'cloud:webSearch:get': { args: []; result: CloudWebSearchGetResult }
+  'cloud:webSearch:save': { args: [input: CloudWebSearchSaveInput]; result: CloudWebSearchSaveResult }
+  'cloud:schedules:list': {
+    args: []
+    result: {
+      success: boolean
+      schedules: CloudScheduleItemContract[]
+      runs?: CloudScheduleRunItemContract[]
+      error?: string
+    }
+  }
+  'cloud:schedules:create': {
+    args: [input: CloudScheduleCreateInputContract]
+    result: { success: boolean; schedule?: CloudScheduleItemContract; error?: string }
+  }
+  'cloud:schedules:update': {
+    args: [input: CloudScheduleUpdateInputContract]
+    result: { success: boolean; schedule?: CloudScheduleItemContract; error?: string }
+  }
+  'cloud:schedules:delete': { args: [id: string]; result: { success: boolean; error?: string } }
+  'cloud:schedules:runNow': {
+    args: [id: string]
+    result: { success: boolean; run?: CloudScheduleRunItemContract; error?: string }
+  }
+  'cloud:schedules:runs': {
+    args: [scheduleId?: string]
+    result: { success: boolean; runs: CloudScheduleRunItemContract[]; error?: string }
+  }
+  'cloud:attachments:upload': {
+    args: [input: CloudAttachmentUploadInputContract]
+    result: { success: boolean; attachment?: CloudAttachmentItemContract; error?: string }
+  }
+  'cloud:knowledge:list': {
+    args: []
+    result: { success: boolean; docs: CloudKnowledgeDocItemContract[]; error?: string }
+  }
+  'cloud:knowledge:addNote': {
+    args: [input: CloudKnowledgeAddNoteInputContract]
+    result: {
+      success: boolean
+      doc?: CloudKnowledgeDocItemContract
+      deduplicated?: boolean
+      error?: string
+    }
+  }
+  'cloud:knowledge:upload': {
+    args: [input: CloudKnowledgeUploadInputContract]
+    result: {
+      success: boolean
+      doc?: CloudKnowledgeDocItemContract
+      deduplicated?: boolean
+      error?: string
+    }
+  }
+  'cloud:knowledge:delete': { args: [id: string]; result: { success: boolean; error?: string } }
+  'cloud:knowledge:search': {
+    args: [input: { query: string; tag?: string; limit?: number }]
+    result: { success: boolean; hits: CloudKnowledgeSearchHitContract[]; error?: string }
+  }
 
   // 工作台插件
   'plugins:list': { args: [workspaceDir: string]; result: PluginsListResult }
@@ -2540,6 +2752,63 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           message: 'Either id or config is required.',
         }),
     ]),
+    'cloud:webSearch:save': z.tuple([
+      z.object({
+        provider: z.string().min(1).max(64).nullable(),
+        endpoint: z.enum(['global', 'china']),
+        keys: z.record(z.string().min(1).max(64), z.string().max(4096)).optional(),
+        clearKeys: z.array(z.string().min(1).max(64)).max(32).optional(),
+      }),
+    ]),
+    'cloud:schedules:create': z.tuple([
+      z.object({
+        title: z.string().min(1).max(120),
+        kind: z.enum(['cron', 'once']),
+        cronExpr: z.string().max(120).nullable().optional(),
+        runAt: z.union([z.number().finite(), z.string().max(64)]).nullable().optional(),
+        timezone: z.string().max(64).optional(),
+        prompt: z.string().min(1).max(4000),
+        enabled: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:schedules:update': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64),
+        title: z.string().min(1).max(120).optional(),
+        kind: z.enum(['cron', 'once']).optional(),
+        cronExpr: z.string().max(120).nullable().optional(),
+        runAt: z.union([z.number().finite(), z.string().max(64)]).nullable().optional(),
+        timezone: z.string().max(64).optional(),
+        prompt: z.string().min(1).max(4000).optional(),
+        enabled: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:schedules:delete': z.tuple([z.string().min(1).max(64)]),
+    'cloud:schedules:runNow': z.tuple([z.string().min(1).max(64)]),
+    'cloud:attachments:upload': z.tuple([
+      z.object({
+        filename: z.string().min(1).max(256),
+        mimeType: z.string().max(128).optional(),
+        contentBase64: z.string().min(1).max(22 * 1024 * 1024),
+      }),
+    ]),
+    'cloud:knowledge:addNote': z.tuple([
+      z.object({
+        title: z.string().min(1).max(120),
+        content: z.string().min(1).max(300_000),
+        tags: z.array(z.string().max(32)).max(12).optional(),
+      }),
+    ]),
+    'cloud:knowledge:upload': z.tuple([
+      z.object({
+        filename: z.string().min(1).max(256),
+        mimeType: z.string().max(128).optional(),
+        contentBase64: z.string().min(1).max(22 * 1024 * 1024),
+        title: z.string().max(120).optional(),
+        tags: z.array(z.string().max(32)).max(12).optional(),
+      }),
+    ]),
+    'cloud:knowledge:delete': z.tuple([z.string().min(1).max(64)]),
   }
 }
 

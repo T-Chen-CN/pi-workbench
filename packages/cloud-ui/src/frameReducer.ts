@@ -6,6 +6,7 @@ import {
   CLOUD_PROTOCOL_VERSION,
   isCloudTaskActiveStatus,
   type CloudAgentStatusName,
+  type CloudAttachmentRow,
   type CloudAuthorizationRow,
   type CloudAwaySummaryRow,
   type CloudChangedFileRow,
@@ -56,8 +57,23 @@ export function normalizeCloudSecretHits(raw: unknown): CloudSecretHitRow[] {
     .filter((item) => Boolean(item.path) && item.line > 0 && Boolean(item.kind))
 }
 
+function normalizeCloudAttachments(raw: unknown): CloudAttachmentRow[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: String(item.id ?? ''),
+      filename: String(item.filename ?? 'attachment'),
+      mimeType: String(item.mimeType ?? 'application/octet-stream'),
+      kind: (item.kind === 'image' ? 'image' : 'document') as 'image' | 'document',
+      sizeBytes: Number(item.sizeBytes ?? 0),
+    }))
+    .filter((item) => Boolean(item.id))
+}
+
 export function hydrateCloudMessage(raw: unknown, now = Date.now()): CloudChatRow {
   const obj = asRecord(raw) ?? {}
+  const attachments = normalizeCloudAttachments(obj.attachments)
   return {
     id: String(obj.id ?? fallbackMessageId(now)),
     role: obj.role === 'user' ? 'user' : 'assistant',
@@ -89,6 +105,7 @@ export function hydrateCloudMessage(raw: unknown, now = Date.now()): CloudChatRo
           }
         })
       : [],
+    ...(attachments.length > 0 ? { attachments } : {}),
     error: typeof obj.error === 'string' ? obj.error : undefined,
   }
 }
@@ -446,6 +463,7 @@ export function applyCloudFrame(
           row.thinkingStartedAt && row.thinkingDurationMs === undefined
             ? Math.max(0, now - row.thinkingStartedAt)
             : row.thinkingDurationMs
+        const attachments = normalizeCloudAttachments(event.attachments)
         return {
           ...row,
           text: event.text !== undefined ? String(event.text) : row.text,
@@ -453,6 +471,7 @@ export function applyCloudFrame(
           pendingTrace: false,
           thinkingStartedAt: undefined,
           ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
           error: typeof event.error === 'string' ? event.error : undefined,
         }
       }
