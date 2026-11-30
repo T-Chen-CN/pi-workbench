@@ -13,14 +13,21 @@ import {
   CLOUD_TASK_EVENT_CUSTOM_TYPE,
   CLOUD_TASK_TERMINAL_STATUSES,
   DEVICE_TO_SERVER_TYPES,
+  SERVER_TO_CLIENT_TYPES,
+  SERVER_TO_DEVICE_TYPES,
   buildSnapshotRequest,
   buildTaskEventMessage,
   classifyConnectError,
   clientCursorQuery,
+  clientToServerFrameSchema,
   decodeFrame,
+  deviceToServerFrameSchema,
   encodeFrame,
   isTerminalTaskStatus,
   normalizeResumeCursor,
+  parseClientToServerFrame,
+  serverToClientFrameSchema,
+  serverToDeviceFrameSchema,
 } from '../../pi-bridge/src/cloud-protocol'
 
 describe('版本号只有一处真相', () => {
@@ -80,20 +87,44 @@ describe('帧编解码', () => {
     for (const type of ['say', 'confirm_plan', 'stop_reply', 'stop_task', 'ack', 'ping', 'resume']) {
       expect(CLIENT_TO_SERVER_TYPES.has(type)).toBe(true)
     }
-    for (const type of [
-      'hello',
-      'workspaces',
-      'heartbeat',
-      'task_status',
-      'task_worktree',
-      'task_milestone',
-      'task_question',
-      'task_result',
-      'task_failed',
-      'task_interrupted',
-    ]) {
-      expect(DEVICE_TO_SERVER_TYPES.has(type)).toBe(true)
-    }
+  })
+
+  it('登记表与全部四个 Zod discriminatedUnion 帧 Schema 一一对应（防新增帧漏登导致线上被拒）', () => {
+    const extractUnionTypes = (schema: { options: ReadonlyArray<{ shape: { type: { value: string } } }> }) =>
+      schema.options.map((opt) => opt.shape.type.value).sort()
+
+    expect([...CLIENT_TO_SERVER_TYPES].sort()).toEqual(
+      extractUnionTypes(clientToServerFrameSchema as never)
+    )
+    expect([...DEVICE_TO_SERVER_TYPES].sort()).toEqual(
+      extractUnionTypes(deviceToServerFrameSchema as never)
+    )
+    expect([...SERVER_TO_CLIENT_TYPES].sort()).toEqual(
+      extractUnionTypes(serverToClientFrameSchema as never)
+    )
+    expect([...SERVER_TO_DEVICE_TYPES].sort()).toEqual(
+      extractUnionTypes(serverToDeviceFrameSchema as never)
+    )
+
+    // P0-1 & P0-2 新增上行帧往返解析验证
+    const approveParsed = parseClientToServerFrame(
+      encodeFrame({
+        v: CLOUD_PROTOCOL_VERSION,
+        type: 'approval_response',
+        requestId: 'cappr-1',
+        action: 'allow-tool',
+      })
+    )
+    expect(approveParsed.ok).toBe(true)
+
+    const cancelParsed = parseClientToServerFrame(
+      encodeFrame({
+        v: CLOUD_PROTOCOL_VERSION,
+        type: 'cancel_subtask',
+        runId: 'sub-1',
+      })
+    )
+    expect(cancelParsed.ok).toBe(true)
   })
 })
 

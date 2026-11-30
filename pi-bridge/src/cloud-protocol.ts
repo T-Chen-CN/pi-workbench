@@ -197,6 +197,8 @@ export const CLIENT_TO_SERVER_TYPES: ReadonlySet<string> = new Set([
   'close_unit',
   'mark_read',
   'task_message',
+  'approval_response',
+  'cancel_subtask',
   'ping',
 ])
 

@@ -21,10 +21,17 @@ function channels(source: string, pattern: RegExp): string[] {
 }
 
 describe('preload 与 cloud IPC 通道一一对应', () => {
-  it('每个注册的 cloud 通道都在 preload 里转发', () => {
-    const registered = channels(cloudIpc, /handleIpc\(\s*'(cloud:[A-Za-z]+)'/g)
-    const forwarded = channels(preload, /invoke\(\s*'(cloud:[A-Za-z]+)'/g)
-    expect(registered.length).toBeGreaterThan(5)
+  it('每个注册的 cloud 通道（含多级冒号通道）都在 preload 里转发', () => {
+    const registered = channels(cloudIpc, /handleIpc\(\s*'(cloud:[A-Za-z0-9:_-]+)'/g)
+    const forwarded = channels(preload, /invoke\(\s*'(cloud:[A-Za-z0-9:_-]+)'/g)
+    expect(registered.length).toBeGreaterThan(25)
+    expect(registered).toContain('cloud:approvals:list')
+    expect(registered).toContain('cloud:approvals:respond')
+    expect(registered).toContain('cloud:approvals:setPolicy')
+    expect(registered).toContain('cloud:approvals:deletePolicy')
+    expect(registered).toContain('cloud:subtasks:list')
+    expect(registered).toContain('cloud:subtasks:get')
+    expect(registered).toContain('cloud:subtasks:cancel')
     expect(registered.filter((name) => !forwarded.includes(name))).toEqual([])
   })
 
