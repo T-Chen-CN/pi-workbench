@@ -27,6 +27,7 @@ import {
   type CloudScheduler,
 } from '../scheduler/scheduler.js'
 import type { CloudKnowledgeService } from '../knowledge/knowledge-service.js'
+import type { CloudSubagentRunner } from '../subagent/runner.js'
 
 export interface CloudToolsDeps {
   store: CloudStore
@@ -579,6 +580,12 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
             type: 'string',
             description: 'Self-contained instruction to execute when the schedule fires',
           },
+          executionMode: {
+            type: 'string',
+            enum: ['main', 'subagent'],
+            description:
+              '"main" (default) wakes the main chat session directly; "subagent" runs read-only research in an isolated background sub-agent first and delivers only the concise summary + archived knowledge doc back to the main session (recommended for daily briefings / monitoring).',
+          },
         },
         required: ['title', 'kind', 'prompt'],
       } as any,
@@ -591,6 +598,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           runAt?: string | number
           timezone?: string
           prompt?: string
+          executionMode?: 'main' | 'subagent'
         }
       ) {
         const created = scheduler.create({
@@ -600,6 +608,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           runAt: params?.runAt ?? null,
           timezone: params?.timezone || DEFAULT_SCHEDULE_TIMEZONE,
           prompt: String(params?.prompt ?? ''),
+          executionMode: params?.executionMode === 'subagent' ? 'subagent' : 'main',
           enabled: true,
           createdBy: 'agent',
         })
@@ -607,7 +616,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
         const s = created.schedule
         const nextText = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'
         return toolText(
-          `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, tz=${s.timezone}, nextRun=${nextText})`
+          `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, mode=${s.executionMode}, tz=${s.timezone}, nextRun=${nextText})`
         )
       },
     })
@@ -625,7 +634,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           const spec = s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${s.runAt ? new Date(s.runAt).toISOString() : '?'}`
           const next = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'disabled'
           const last = s.lastRunAt ? `${new Date(s.lastRunAt).toISOString()} (${s.lastStatus ?? '?'})` : 'never'
-          return `- [${s.id}] ${s.enabled ? 'ENABLED' : 'PAUSED'} "${s.title}" · ${spec} · tz=${s.timezone} · next=${next} · last=${last}\n  prompt: ${s.prompt}`
+          return `- [${s.id}] ${s.enabled ? 'ENABLED' : 'PAUSED'} "${s.title}" · ${spec} · mode=${s.executionMode} · tz=${s.timezone} · next=${next} · last=${last}\n  prompt: ${s.prompt}`
         })
         return toolText(lines.join('\n'))
       },
@@ -646,6 +655,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           runAt: { type: 'string' },
           timezone: { type: 'string' },
           prompt: { type: 'string' },
+          executionMode: { type: 'string', enum: ['main', 'subagent'] },
         },
         required: ['id'],
       } as any,
@@ -659,6 +669,7 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           runAt?: string | number
           timezone?: string
           prompt?: string
+          executionMode?: 'main' | 'subagent'
         }
       ) {
         const id = String(params?.id ?? '').trim()
@@ -670,6 +681,9 @@ export function createCloudScheduleToolsExtension(scheduler: CloudScheduler): Ex
           ...(params?.runAt !== undefined ? { runAt: params.runAt } : {}),
           ...(params?.timezone !== undefined ? { timezone: params.timezone } : {}),
           ...(params?.prompt !== undefined ? { prompt: params.prompt } : {}),
+          ...(params?.executionMode !== undefined
+            ? { executionMode: params.executionMode === 'subagent' ? 'subagent' : 'main' }
+            : {}),
         })
         if (!updated.ok) return toolError(updated.error)
         const s = updated.schedule
@@ -805,6 +819,143 @@ export function createCloudKnowledgeToolsExtension(
         return toolText(
           `Document "${doc.title}" (${doc.filename}, ${doc.chunkCount} chunks total):\n\n${body}`
         )
+      },
+    })
+  }
+}
+
+/**
+ * 后台轻量 Sub-Agent 派发与查询工具（Personal Agent P0-2）：
+ * - 非阻塞派发，主会话可立刻继续响应日常对话；
+ * - 子任务在纯内存隔离上下文中运行只读调研工具，完成后异步唤醒主会话汇报精炼摘要。
+ */
+export function createCloudSubagentToolsExtension(
+  subagents: CloudSubagentRunner
+): ExtensionFactory {
+  return (pi) => {
+    pi.registerTool({
+      name: 'spawn_subtask',
+      label: 'Spawn background research subtask',
+      description:
+        'Launch an isolated, read-only background sub-agent to handle time-consuming research, multi-page web reading, or knowledge synthesis without blocking the main conversation or polluting its context. Returns immediately with runId; you will be woken up automatically when it finishes.',
+      promptSnippet:
+        'spawn_subtask: launch an isolated read-only background research sub-agent (non-blocking)',
+      promptGuidelines: [
+        'Use spawn_subtask when the user requests deep research, comparing multiple sources/webpages, or reading large reference sets so the main chat stays fast and clean.',
+        'After calling spawn_subtask, immediately tell the user the task has started in the background and that they can keep chatting while waiting.',
+        'Background subtasks are strictly read-only and cannot write external services or dispatch terminal tasks.',
+      ],
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Short descriptive title (e.g. "Compare 5 cloud vector DBs")' },
+          prompt: {
+            type: 'string',
+            description: 'Self-contained research goal, scope, and desired output structure',
+          },
+          saveToKnowledge: {
+            type: 'boolean',
+            description: 'Always archive the final report into the personal knowledge base (long reports >= 2500 chars are archived automatically)',
+          },
+        },
+        required: ['title', 'prompt'],
+      } as any,
+      async execute(
+        _id: string,
+        params: { title?: string; prompt?: string; saveToKnowledge?: boolean }
+      ) {
+        const spawned = await subagents.spawn({
+          title: String(params?.title ?? ''),
+          prompt: String(params?.prompt ?? ''),
+          saveToKnowledge: params?.saveToKnowledge === true,
+        })
+        if (!spawned.ok) return toolError(spawned.error)
+        return toolText(
+          `Started background subtask ${spawned.run.id}: "${spawned.run.title}" (status=running). Do NOT poll in a loop — inform the user it is running in the background and you will report back automatically once it finishes.`
+        )
+      },
+    })
+
+    pi.registerTool({
+      name: 'list_subtasks',
+      label: 'List background subtasks',
+      description: 'List active and recent background sub-agent runs with status, tool calls, and knowledge archive ids.',
+      promptSnippet: 'list_subtasks: list active and recent background research subtasks',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Max runs to list (1–30, default 10)' },
+        },
+        required: [],
+      } as any,
+      async execute(_id: string, params: { limit?: number }) {
+        const limit =
+          typeof params?.limit === 'number' && Number.isFinite(params.limit)
+            ? Math.min(30, Math.max(1, Math.floor(params.limit)))
+            : 10
+        const runs = subagents.list(limit)
+        if (runs.length === 0) return toolText('No background subtasks found.')
+        const lines = runs.map((run) => {
+          const toolPart = run.currentTool ? ` · running ${run.currentTool}` : ''
+          const kbPart = run.knowledgeDocId ? ` · kb=${run.knowledgeDocId}` : ''
+          return `- [${run.id}] ${run.status.toUpperCase()} "${run.title}" (tools=${run.toolCallsCount}${toolPart}${kbPart})`
+        })
+        return toolText(lines.join('\n'))
+      },
+    })
+
+    pi.registerTool({
+      name: 'get_subtask',
+      label: 'Get background subtask result',
+      description: 'Read the status, summary, or full report of a specific background subtask by runId.',
+      promptSnippet: 'get_subtask: inspect status or full report of a background subtask',
+      parameters: {
+        type: 'object',
+        properties: {
+          runId: { type: 'string', description: 'Subtask run id (e.g. sub-...)' },
+        },
+        required: ['runId'],
+      } as any,
+      async execute(_id: string, params: { runId?: string }) {
+        const runId = String(params?.runId ?? '').trim()
+        if (!runId) return toolError('runId is required.')
+        const run = subagents.get(runId)
+        if (!run) return toolError(`Background subtask not found: ${runId}`)
+        const parts = [
+          `Subtask ${run.id}: "${run.title}"`,
+          `Status: ${run.status} (toolCalls=${run.toolCallsCount})`,
+          ...(run.currentTool ? [`Current tool: ${run.currentTool}`] : []),
+          ...(run.knowledgeDocId ? [`Knowledge doc: ${run.knowledgeDocId}`] : []),
+          ...(run.error ? [`Error: ${run.error}`] : []),
+          ...(run.report
+            ? ['', run.report.length > 8_000 ? `${run.report.slice(0, 8_000)}…\n[Truncated — use read_knowledge_doc if archived]` : run.report]
+            : run.summary
+              ? ['', run.summary]
+              : []),
+        ]
+        return toolText(parts.join('\n'))
+      },
+    })
+
+    pi.registerTool({
+      name: 'cancel_subtask',
+      label: 'Cancel background subtask',
+      description: 'Stop a currently running background subtask by runId.',
+      promptSnippet: 'cancel_subtask: abort a running background subtask',
+      parameters: {
+        type: 'object',
+        properties: {
+          runId: { type: 'string', description: 'Subtask run id (e.g. sub-...)' },
+        },
+        required: ['runId'],
+      } as any,
+      async execute(_id: string, params: { runId?: string }) {
+        const runId = String(params?.runId ?? '').trim()
+        if (!runId) return toolError('runId is required.')
+        const cancelled = subagents.cancel(runId)
+        return cancelled
+          ? toolText(`Cancellation requested for background subtask ${runId}.`)
+          : toolError(`Background subtask is not currently running: ${runId}`)
       },
     })
   }

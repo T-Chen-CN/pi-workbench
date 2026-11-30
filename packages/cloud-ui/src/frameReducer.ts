@@ -13,8 +13,11 @@ import {
   type CloudChatRow,
   type CloudDeviceRow,
   type CloudNotice,
+  type CloudPendingApprovalRow,
   type CloudSecretHitRow,
   type CloudSessionState,
+  type CloudSubagentRunRow,
+  type CloudSubagentStatusName,
   type CloudTaskRow,
   type CloudTaskStatusName,
   type CloudTraceRow,
@@ -233,6 +236,70 @@ function normalizeAgentStatus(raw: unknown): CloudAgentStatusName {
   return 'idle'
 }
 
+function normalizePendingApproval(raw: unknown, now = Date.now()): CloudPendingApprovalRow | null {
+  const obj = asRecord(raw)
+  if (!obj) return null
+  const requestId = String(obj.requestId ?? '')
+  const toolName = String(obj.toolName ?? '')
+  if (!requestId || !toolName) return null
+  return {
+    requestId,
+    toolCallId: String(obj.toolCallId ?? ''),
+    toolName,
+    ...(typeof obj.serverId === 'string' && obj.serverId ? { serverId: obj.serverId } : {}),
+    ...(typeof obj.serverName === 'string' && obj.serverName ? { serverName: obj.serverName } : {}),
+    ...(typeof obj.rawToolName === 'string' && obj.rawToolName
+      ? { rawToolName: obj.rawToolName }
+      : {}),
+    ...(obj.destructive === true ? { destructive: true } : {}),
+    summary: String(obj.summary ?? toolName),
+    ...(typeof obj.argsPreview === 'string' && obj.argsPreview
+      ? { argsPreview: obj.argsPreview }
+      : {}),
+    createdAt: Number(obj.createdAt ?? now),
+    expiresAt: Number(obj.expiresAt ?? now + 5 * 60_000),
+  }
+}
+
+function normalizeSubagentStatus(raw: unknown): CloudSubagentStatusName {
+  if (
+    raw === 'running' ||
+    raw === 'completed' ||
+    raw === 'failed' ||
+    raw === 'cancelled' ||
+    raw === 'interrupted'
+  ) {
+    return raw
+  }
+  return 'failed'
+}
+
+function normalizeSubagentRun(raw: unknown, now = Date.now()): CloudSubagentRunRow | null {
+  const obj = asRecord(raw)
+  if (!obj) return null
+  const id = String(obj.id ?? '')
+  if (!id) return null
+  return {
+    id,
+    title: String(obj.title ?? id),
+    status: normalizeSubagentStatus(obj.status),
+    ...(typeof obj.currentTool === 'string' && obj.currentTool
+      ? { currentTool: obj.currentTool }
+      : {}),
+    toolCallsCount: Number(obj.toolCallsCount ?? 0),
+    ...(typeof obj.summary === 'string' ? { summary: obj.summary } : {}),
+    ...(typeof obj.report === 'string' ? { report: obj.report } : {}),
+    ...(typeof obj.error === 'string' ? { error: obj.error } : {}),
+    ...(typeof obj.knowledgeDocId === 'string' && obj.knowledgeDocId
+      ? { knowledgeDocId: obj.knowledgeDocId }
+      : {}),
+    ...(typeof obj.scheduleId === 'string' && obj.scheduleId ? { scheduleId: obj.scheduleId } : {}),
+    createdAt: Number(obj.createdAt ?? now),
+    ...(typeof obj.startedAt === 'number' ? { startedAt: obj.startedAt } : {}),
+    ...(typeof obj.finishedAt === 'number' ? { finishedAt: obj.finishedAt } : {}),
+  }
+}
+
 export interface ApplyCloudFrameOptions {
   /** 桌面端乐观发送 `c-...` 用户消息后，收到服务端回显 `u-c-...` 时原地替换 id 去重 */
   matchOptimisticUserEcho?: boolean
@@ -306,6 +373,18 @@ export function applyCloudFrame(
             .filter(
               (row: CloudAuthorizationRow | null): row is CloudAuthorizationRow => row !== null
             )
+        : [],
+      pendingApprovals: Array.isArray(snap.pendingApprovals)
+        ? snap.pendingApprovals
+            .map((item: unknown) => normalizePendingApproval(item, now))
+            .filter(
+              (row: CloudPendingApprovalRow | null): row is CloudPendingApprovalRow => row !== null
+            )
+        : [],
+      subagentRuns: Array.isArray(snap.subagentRuns)
+        ? snap.subagentRuns
+            .map((item: unknown) => normalizeSubagentRun(item, now))
+            .filter((row: CloudSubagentRunRow | null): row is CloudSubagentRunRow => row !== null)
         : [],
       awaySummary,
       lastReadSeq: Number(snap.lastReadSeq ?? 0),
@@ -684,6 +763,54 @@ export function applyCloudFrame(
       return {
         state: { ...base, lastReadSeq: nextLastReadSeq, unreadCount },
         unreadWorthy: false,
+        snapshotUnread: false,
+      }
+    }
+    case 'approval_request': {
+      const approval = normalizePendingApproval(event.approval, now)
+      if (!approval) return { state: base, unreadWorthy: false, snapshotUnread: false }
+      const pendingApprovals = [
+        ...base.pendingApprovals.filter((item) => item.requestId !== approval.requestId),
+        approval,
+      ]
+      return {
+        state: {
+          ...base,
+          pendingApprovals,
+          unreadCount: incrementUnread ? base.unreadCount + 1 : base.unreadCount,
+        },
+        unreadWorthy: true,
+        snapshotUnread: false,
+      }
+    }
+    case 'approval_resolved': {
+      const requestId = String(event.requestId ?? '')
+      if (!requestId) return { state: base, unreadWorthy: false, snapshotUnread: false }
+      return {
+        state: {
+          ...base,
+          pendingApprovals: base.pendingApprovals.filter((item) => item.requestId !== requestId),
+        },
+        unreadWorthy: false,
+        snapshotUnread: false,
+      }
+    }
+    case 'subagent_run': {
+      const run = normalizeSubagentRun(event.run, now)
+      if (!run) return { state: base, unreadWorthy: false, snapshotUnread: false }
+      const prevRow = base.subagentRuns.find((item) => item.id === run.id)
+      const runs = [run, ...base.subagentRuns.filter((item) => item.id !== run.id)]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 50)
+      const unreadWorthy =
+        prevRow?.status !== run.status && (run.status === 'completed' || run.status === 'failed')
+      return {
+        state: {
+          ...base,
+          subagentRuns: runs,
+          unreadCount: incrementUnread && unreadWorthy ? base.unreadCount + 1 : base.unreadCount,
+        },
+        unreadWorthy,
         snapshotUnread: false,
       }
     }

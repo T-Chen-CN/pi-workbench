@@ -5,7 +5,13 @@
  * Uses @earendil-works/pi-coding-agent for AI-powered development assistance.
  */
 
-export { AgentManager, AgentRuntimeHost } from './agent-manager.js'
+export {
+  AgentManager,
+  AgentRuntimeHost,
+  type EphemeralPromptOptions,
+  type EphemeralPromptProgress,
+  type EphemeralPromptResult,
+} from './agent-manager.js'
 export {
   SessionController,
   buildSessionExtensionFactories,
@@ -62,7 +68,9 @@ export {
   normalizePermissionPolicy,
   normalizeSessionPermission,
   resolvePermissionPolicy,
+  sanitizeApprovalText,
 } from './approval-policy.js'
+export { summarizeToolArgs } from './text-utils.js'
 export type {
   ApprovalDecision,
   ApprovalDetails,

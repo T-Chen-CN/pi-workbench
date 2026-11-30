@@ -20,6 +20,7 @@ import { formatCloudTime } from './format'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import type {
   CloudScheduleCreateInput,
+  CloudScheduleExecutionMode,
   CloudScheduleItem,
   CloudScheduleKind,
   CloudScheduleRunItem,
@@ -83,6 +84,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
   const [runAtLocal, setRunAtLocal] = useState(() => toDatetimeLocalValue(null))
   const [timezone, setTimezone] = useState(() => defaultTimezone())
   const [prompt, setPrompt] = useState('')
+  const [executionMode, setExecutionMode] = useState<CloudScheduleExecutionMode>('main')
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
 
@@ -97,6 +99,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
     setRunAtLocal(toDatetimeLocalValue(null))
     setTimezone(defaultTimezone())
     setPrompt('')
+    setExecutionMode('main')
     setFormError('')
     setEditorOpen(true)
   }
@@ -109,6 +112,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
     setRunAtLocal(toDatetimeLocalValue(item.runAt))
     setTimezone(item.timezone || defaultTimezone())
     setPrompt(item.prompt)
+    setExecutionMode(item.executionMode === 'subagent' ? 'subagent' : 'main')
     setFormError('')
     setEditorOpen(true)
   }
@@ -125,6 +129,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       kind,
       timezone: timezone.trim() || 'Asia/Shanghai',
       prompt: cleanPrompt,
+      executionMode,
       ...(kind === 'cron'
         ? { cronExpr: cronExpr.trim() }
         : { runAt: new Date(runAtLocal).getTime() }),
@@ -204,6 +209,11 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                       <StatusText tone={item.enabled ? 'success' : 'muted'} dot>
                         {item.enabled ? t('cloudScheduleEnabled') : t('cloudSchedulePaused')}
                       </StatusText>
+                      {item.executionMode === 'subagent' && (
+                        <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
+                          {t('cloudScheduleModeSubagentBadge')}
+                        </Caption>
+                      )}
                       <DataText className="text-ink-muted">
                         {item.kind === 'cron'
                           ? `${item.cronExpr ?? ''} · ${item.timezone}`
@@ -341,6 +351,19 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
             >
               <option value="cron">{t('cloudScheduleKindCron')}</option>
               <option value="once">{t('cloudScheduleKindOnce')}</option>
+            </Select>
+          </Field>
+
+          <Field label={t('cloudScheduleModeLabel')} htmlFor="cloud-schedule-mode">
+            <Select
+              id="cloud-schedule-mode"
+              value={executionMode}
+              onChange={(event) =>
+                setExecutionMode(event.target.value === 'subagent' ? 'subagent' : 'main')
+              }
+            >
+              <option value="main">{t('cloudScheduleModeMain')}</option>
+              <option value="subagent">{t('cloudScheduleModeSubagent')}</option>
             </Select>
           </Field>
 

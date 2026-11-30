@@ -30,7 +30,15 @@ import {
   type CloudUnitRow,
 } from '@pi-workbench/cloud-ui'
 
-export type WebTab = 'chat' | 'tasks' | 'schedules' | 'knowledge' | 'devices' | 'memory' | 'settings'
+export type WebTab =
+  | 'chat'
+  | 'tasks'
+  | 'subtasks'
+  | 'schedules'
+  | 'knowledge'
+  | 'devices'
+  | 'memory'
+  | 'settings'
 export type WebTheme = 'light' | 'dark'
 export type WebWsStatus = 'connecting' | 'open' | 'closed'
 

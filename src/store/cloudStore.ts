@@ -24,6 +24,7 @@ import type {
   CloudLinkView,
   CloudNotice,
   CloudTaskRow,
+  CloudToolApprovalAction,
   CloudTraceRow,
   CloudUnitRow,
 } from '../types/cloud'
@@ -48,6 +49,14 @@ interface CloudState extends CloudSessionState {
   editResendLast: (text: string) => Promise<boolean>
   stopReply: () => Promise<void>
   stopTask: (taskId: string) => Promise<void>
+  /** P0-1：响应云端工具审批请求 */
+  respondApproval: (
+    requestId: string,
+    action: CloudToolApprovalAction,
+    reason?: string
+  ) => Promise<boolean>
+  /** P0-2：中止运行中的后台 Sub-Agent 任务 */
+  cancelSubtask: (runId: string) => Promise<boolean>
   /** 结束工作单元（F-19a 的人工入口，脏树 / 用户放弃时用）；false = 没送到，调用方要提示 */
   closeUnit: (unitId: string) => Promise<boolean>
   answerQuestion: (taskId: string, text: string) => Promise<void>
@@ -90,6 +99,8 @@ function pickSessionSlice(state: CloudState): CloudSessionState {
     devices: state.devices,
     units: state.units,
     authorizations: state.authorizations,
+    pendingApprovals: state.pendingApprovals,
+    subagentRuns: state.subagentRuns,
     notices: state.notices,
     awaySummary: state.awaySummary,
     lastSeq: state.lastSeq,
@@ -301,6 +312,29 @@ export const useCloudStore = create<CloudState>((set, get) => ({
         return { stoppingTaskIds: next }
       })
     }
+  },
+
+  respondApproval: async (requestId, action, reason) => {
+    const result = await api.cloudClientSend({
+      type: 'approval_response',
+      requestId,
+      action,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+    if (!result.success) {
+      set({ error: result.error ?? '审批响应未送达' })
+      return false
+    }
+    return true
+  },
+
+  cancelSubtask: async (runId) => {
+    const result = await api.cloudClientSend({ type: 'cancel_subtask', runId })
+    if (!result.success) {
+      set({ error: result.error ?? '中止后台任务指令未送达' })
+      return false
+    }
+    return true
   },
 
   closeUnit: async (unitId) => {

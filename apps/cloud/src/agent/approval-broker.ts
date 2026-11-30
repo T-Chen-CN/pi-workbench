@@ -1,0 +1,276 @@
+/**
+ * 云端外部写操作分级审批代理与拦截扩展（Personal Agent P0-1）。
+ *
+ * 规则：
+ * 1. 云端内置受控工具（`CLOUD_TOOL_NAMES`）与声明 `readOnlyHint: true` 的 MCP 只读工具默认自动放行；
+ * 2. 所有未声明只读的 `mcp__*` 工具默认按 fail-closed 拦截并推送审批卡（可按单工具名持久化覆盖 `allow`/`ask`/`deny`）；
+ * 3. “始终信任”严格按单个 `toolName` 持久化，绝不跨工具/跨大类连带放行；
+ * 4. 非交互轮次（无人值守的定时任务 / 后台唤醒）命中需确认工具时绝不挂起等待，直接 fail-closed 拒绝并提示 Agent 汇报给用户。
+ */
+
+import { randomBytes } from 'node:crypto'
+import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
+import {
+  CLOUD_APPROVAL_TIMEOUT_MS,
+  buildApprovalDetails,
+  isMcpToolName,
+  sanitizeApprovalText,
+  summarizeToolArgs,
+  type CloudPendingApproval,
+  type CloudToolApprovalAction,
+  type CloudToolApprovalPolicy,
+  type McpToolInfo,
+} from 'pi-bridge'
+import type { CloudStore, CloudToolApprovalPolicyRecord } from '../store/store.js'
+import type { Hub } from '../ws/hub.js'
+
+const MAX_REASON_LENGTH = 500
+const MIN_TIMEOUT_MS = 1_000
+const MAX_TIMEOUT_MS = 15 * 60_000
+
+export interface CloudApprovalDecision {
+  action: CloudToolApprovalAction
+  reason?: string
+}
+
+export interface CloudApprovalBrokerDeps {
+  store: CloudStore
+  hub: Hub
+  logger: {
+    info: (...args: unknown[]) => void
+    warn: (...args: unknown[]) => void
+  }
+  /** 判断工具是否为已知云端内置受控工具 */
+  isBuiltinAllowedTool: (toolName: string) => boolean
+  /** 查询已发现的 MCP 工具元信息（只读 / 破坏性注解 / 服务器名） */
+  getMcpToolInfo: (qualifiedName: string) => McpToolInfo | null
+  /** 当前主会话轮次是否由在线用户交互发起（false 表示定时/后台唤醒，禁止阻塞等人工确认） */
+  isInteractiveTurn: () => boolean
+  timeoutMs?: number
+  now?: () => number
+}
+
+interface PendingEntry {
+  approval: CloudPendingApproval
+  resolve: (decision: CloudApprovalDecision) => void
+  timer: NodeJS.Timeout
+}
+
+export function normalizeCloudApprovalDecision(input: unknown): CloudApprovalDecision | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null
+  const record = input as Record<string, unknown>
+  const action = record.action
+  if (action !== 'allow-once' && action !== 'allow-tool' && action !== 'deny') return null
+  const reason =
+    typeof record.reason === 'string' && record.reason.trim()
+      ? sanitizeApprovalText(record.reason.trim()).slice(0, MAX_REASON_LENGTH)
+      : undefined
+  return { action, ...(reason ? { reason } : {}) }
+}
+
+export class CloudApprovalBroker {
+  private readonly pending = new Map<string, PendingEntry>()
+
+  constructor(private readonly deps: CloudApprovalBrokerDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private effectiveTimeoutMs(): number {
+    const raw = this.deps.timeoutMs ?? CLOUD_APPROVAL_TIMEOUT_MS
+    return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(raw)))
+  }
+
+  listPending(): CloudPendingApproval[] {
+    return [...this.pending.values()].map((entry) => ({ ...entry.approval }))
+  }
+
+  listPolicies(): CloudToolApprovalPolicyRecord[] {
+    return this.deps.store.listToolApprovalPolicies()
+  }
+
+  setPolicy(toolName: string, policy: CloudToolApprovalPolicy): CloudToolApprovalPolicyRecord {
+    const cleaned = toolName.trim()
+    return this.deps.store.upsertToolApprovalPolicy(cleaned, policy, this.now())
+  }
+
+  deletePolicy(toolName: string): boolean {
+    return this.deps.store.deleteToolApprovalPolicy(toolName.trim())
+  }
+
+  /** 解析指定工具当前应采取的审批策略：allow / ask / deny */
+  resolvePolicy(toolName: string): CloudToolApprovalPolicy {
+    if (this.deps.isBuiltinAllowedTool(toolName)) {
+      return 'allow'
+    }
+    if (isMcpToolName(toolName)) {
+      const override = this.deps.store.getToolApprovalPolicy(toolName)
+      if (override) return override.policy
+      const info = this.deps.getMcpToolInfo(toolName)
+      return info?.readOnly === true ? 'allow' : 'ask'
+    }
+    return 'deny'
+  }
+
+  /** 发起审批并广播至所有已连接客户端；超时 / 中止 / 关闭均按 fail-closed 拒绝 */
+  request(
+    toolName: string,
+    toolCallId: string,
+    args: unknown,
+    signal?: AbortSignal
+  ): Promise<CloudApprovalDecision> {
+    if (signal?.aborted) {
+      return Promise.resolve({ action: 'deny', reason: 'Tool call was aborted.' })
+    }
+
+    const now = this.now()
+    const timeoutMs = this.effectiveTimeoutMs()
+    const requestId = `cappr-${now.toString(36)}-${randomBytes(4).toString('hex')}`
+    const info = isMcpToolName(toolName) ? this.deps.getMcpToolInfo(toolName) : null
+    const details = buildApprovalDetails(toolName, args)
+    const summary = sanitizeApprovalText(summarizeToolArgs(toolName, args)).slice(0, 600)
+
+    const approval: CloudPendingApproval = {
+      requestId,
+      toolCallId,
+      toolName,
+      ...(info?.serverId ? { serverId: info.serverId } : {}),
+      ...(info?.serverName ? { serverName: sanitizeApprovalText(info.serverName) } : {}),
+      ...(info?.name ? { rawToolName: sanitizeApprovalText(info.name) } : {}),
+      ...(info?.destructive ? { destructive: true } : {}),
+      summary,
+      ...(details.preview ? { argsPreview: details.preview } : {}),
+      createdAt: now,
+      expiresAt: now + timeoutMs,
+    }
+
+    return new Promise<CloudApprovalDecision>((resolve) => {
+      let settled = false
+      const settle = (decision: CloudApprovalDecision, emitResolved = true) => {
+        if (settled) return
+        settled = true
+        const entry = this.pending.get(requestId)
+        if (entry) {
+          this.pending.delete(requestId)
+          clearTimeout(entry.timer)
+        }
+        signal?.removeEventListener('abort', onAbort)
+        if (decision.action === 'allow-tool') {
+          try {
+            this.deps.store.upsertToolApprovalPolicy(toolName, 'allow', this.now())
+          } catch (error) {
+            this.deps.logger.warn('[cloud] failed to persist tool approval policy:', error)
+          }
+        }
+        if (emitResolved) {
+          this.deps.hub.publish({
+            type: 'approval_resolved',
+            requestId,
+            toolName,
+            action: decision.action,
+            ...(decision.reason ? { reason: decision.reason } : {}),
+            at: this.now(),
+          })
+        }
+        resolve(decision)
+      }
+
+      const onAbort = () => {
+        settle({ action: 'deny', reason: 'Tool call was aborted.' })
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      const timer = setTimeout(() => {
+        settle({ action: 'deny', reason: 'The approval request timed out.' })
+      }, timeoutMs)
+      timer.unref?.()
+
+      this.pending.set(requestId, { approval, resolve: (d) => settle(d), timer })
+      this.deps.logger.info(
+        `[cloud] approval requested: ${requestId} (${toolName}${info?.destructive ? ', destructive' : ''})`
+      )
+      this.deps.hub.publish({ type: 'approval_request', approval })
+    })
+  }
+
+  /** 客户端（WS 或 REST）响应指定审批；重复或已过期返回 false */
+  respond(requestId: string, decision: CloudApprovalDecision): boolean {
+    const entry = this.pending.get(requestId)
+    if (!entry) return false
+    this.deps.logger.info(`[cloud] approval resolved: ${requestId} -> ${decision.action}`)
+    entry.resolve(decision)
+    return true
+  }
+
+  /** 中止全部待决审批（服务停机或运行时重载） */
+  dispose(reason = 'Cloud agent runtime was reloaded or shut down.'): void {
+    for (const entry of [...this.pending.values()]) {
+      entry.resolve({ action: 'deny', reason })
+    }
+  }
+
+  /** 构造注册到云端主会话的 Pi SDK `tool_call` 拦截扩展 */
+  createExtension(): ExtensionFactory {
+    return (pi) => {
+      pi.on('tool_call', async (event: unknown, ctx?: { signal?: AbortSignal }) => {
+        try {
+          const ev = (event ?? {}) as {
+            toolName?: unknown
+            toolCallId?: unknown
+            input?: unknown
+            args?: unknown
+          }
+          const signal = ctx?.signal
+          if (signal?.aborted) {
+            return { block: true, reason: 'Tool call was aborted.' }
+          }
+          const toolName = String(ev.toolName ?? '')
+          const policy = this.resolvePolicy(toolName)
+          if (policy === 'allow') return undefined
+          if (policy === 'deny') {
+            this.deps.logger.info(`[cloud] blocked tool by approval policy: ${toolName}`)
+            return {
+              block: true,
+              reason: `Tool "${toolName}" is blocked by the cloud approval policy.`,
+            }
+          }
+
+          // 非交互轮次（无人值守的定时提醒或后台回流）绝不挂起等待人工审批
+          if (!this.deps.isInteractiveTurn()) {
+            this.deps.logger.info(
+              `[cloud] blocked tool in non-interactive turn (requires approval): ${toolName}`
+            )
+            return {
+              block: true,
+              reason: `Tool "${toolName}" requires interactive user approval and cannot execute autonomously during a background or scheduled turn. Summarize the proposed action for the user so they can confirm it in chat.`,
+            }
+          }
+
+          const decision = await this.request(
+            toolName,
+            String(ev.toolCallId ?? ''),
+            ev.input ?? ev.args ?? {},
+            signal
+          )
+          if (decision.action === 'allow-once' || decision.action === 'allow-tool') {
+            return undefined
+          }
+          const reason = decision.reason?.trim()
+          return {
+            block: true,
+            reason: reason
+              ? `The user denied this tool call: ${reason}`
+              : 'The user denied this tool call.',
+          }
+        } catch (error) {
+          this.deps.logger.warn('[cloud] tool approval hook error (fail-closed):', error)
+          return {
+            block: true,
+            reason: `Tool approval failed closed: ${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+      })
+    }
+  }
+}

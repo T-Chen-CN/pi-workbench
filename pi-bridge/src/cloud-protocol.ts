@@ -27,6 +27,8 @@ export const CLOUD_PROTOCOL_CAPABILITIES = [
   'diff-sidecar',
   'session-rewind',
   'attachments',
+  'tool-approval',
+  'subagents',
 ] as const
 
 export type CloudProtocolCapability = (typeof CLOUD_PROTOCOL_CAPABILITIES)[number]
@@ -55,6 +57,7 @@ export const CLOUD_WS_PATHS = {
 /** 事件唤醒用的 custom message 类型；落盘为 custom_message，不冒充用户授权 */
 export const CLOUD_TASK_EVENT_CUSTOM_TYPE = 'task-event'
 export const CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE = 'schedule-event'
+export const CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE = 'subagent-event'
 
 // ---------------------------------------------------------------------------
 // 连接游标（「我收到哪了」）
@@ -99,6 +102,8 @@ export const CLOUD_OFFLINE_TIMEOUT_MS = 60_000
 /** `queued` 只覆盖“服务端已生成工单、终端尚未 ack”的窗口 */
 export const CLOUD_QUEUED_ACK_WINDOW_MS = 60_000
 export const CLOUD_WAITING_HUMAN_TIMEOUT_MS = 2 * 60 * 60 * 1000
+/** 云端外部写操作审批超时窗口：5 分钟无人确认自动 fail-closed 拒绝 */
+export const CLOUD_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
 /** 里程碑汇报节流：同一工单 ≥2 s 合并一次 */
 export const CLOUD_EVENT_THROTTLE_MS = 2_000
 /** 客户端通道 outbox 上限：超过就丢掉旧增量，resume 时回 snapshot */
@@ -509,6 +514,52 @@ const cloudAwaySummarySchema = z
   })
   .loose()
 
+export const cloudToolApprovalPolicySchema = z.enum(['allow', 'ask', 'deny'])
+
+const cloudToolApprovalActionSchema = z.enum(['allow-once', 'allow-tool', 'deny'])
+
+const cloudPendingApprovalSchema = z
+  .object({
+    requestId: idStr,
+    toolCallId: z.string().max(256),
+    toolName: nonEmptyStr.max(256),
+    serverId: z.string().max(128).optional(),
+    serverName: z.string().max(256).optional(),
+    rawToolName: z.string().max(256).optional(),
+    destructive: z.boolean().optional(),
+    summary: z.string().max(4_000),
+    argsPreview: z.string().max(8_000).optional(),
+    createdAt: finiteNum,
+    expiresAt: finiteNum,
+  })
+  .loose()
+
+const cloudSubagentStatusSchema = z.enum([
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+])
+
+const cloudSubagentRunSchema = z
+  .object({
+    id: idStr,
+    title: z.string().max(512),
+    status: cloudSubagentStatusSchema,
+    currentTool: z.string().max(256).optional(),
+    toolCallsCount: finiteNum,
+    summary: z.string().max(16_000).optional(),
+    report: z.string().max(200_000).optional(),
+    error: z.string().max(8_000).optional(),
+    knowledgeDocId: z.string().max(256).optional(),
+    scheduleId: z.string().max(256).optional(),
+    createdAt: finiteNum,
+    startedAt: finiteNum.optional(),
+    finishedAt: finiteNum.optional(),
+  })
+  .loose()
+
 const cloudSnapshotSchema = z
   .object({
     serverVersion: z.string().max(128),
@@ -522,6 +573,8 @@ const cloudSnapshotSchema = z
     devices: z.array(cloudDeviceSnapshotSchema).max(500),
     units: z.array(cloudUnitViewSchema).max(500),
     authorizations: z.array(cloudAuthorizationViewSchema).max(500),
+    pendingApprovals: z.array(cloudPendingApprovalSchema).max(100).optional(),
+    subagentRuns: z.array(cloudSubagentRunSchema).max(100).optional(),
     capabilities: z.array(z.string().max(64)).max(64).optional(),
     awaySummary: cloudAwaySummarySchema.optional(),
   })
@@ -584,6 +637,28 @@ const cloudEventSchema = z.discriminatedUnion('type', [
       lastReadSeq: finiteNum,
       unreadCount: finiteNum,
       at: finiteNum,
+    })
+    .loose(),
+  z
+    .object({
+      type: z.literal('approval_request'),
+      approval: cloudPendingApprovalSchema,
+    })
+    .loose(),
+  z
+    .object({
+      type: z.literal('approval_resolved'),
+      requestId: idStr,
+      toolName: nonEmptyStr.max(256),
+      action: cloudToolApprovalActionSchema,
+      reason: z.string().max(2_000).optional(),
+      at: finiteNum,
+    })
+    .loose(),
+  z
+    .object({
+      type: z.literal('subagent_run'),
+      run: cloudSubagentRunSchema,
     })
     .loose(),
 ])
@@ -652,6 +727,22 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
       taskId: idStr,
       text: z.string().max(200_000),
       at: finiteNum.optional(),
+    })
+    .loose(),
+  z
+    .object({
+      v: versionField,
+      type: z.literal('approval_response'),
+      requestId: idStr,
+      action: cloudToolApprovalActionSchema,
+      reason: z.string().max(1_000).optional(),
+    })
+    .loose(),
+  z
+    .object({
+      v: versionField,
+      type: z.literal('cancel_subtask'),
+      runId: idStr,
     })
     .loose(),
   z.object({ v: versionField, type: z.literal('ping'), at: finiteNum }).loose(),
@@ -1258,6 +1349,47 @@ export interface CloudAwaySummary {
   text: string
 }
 
+export type CloudToolApprovalPolicy = 'allow' | 'ask' | 'deny'
+
+export type CloudToolApprovalAction = 'allow-once' | 'allow-tool' | 'deny'
+
+export interface CloudPendingApproval {
+  requestId: string
+  toolCallId: string
+  toolName: string
+  serverId?: string
+  serverName?: string
+  rawToolName?: string
+  destructive?: boolean
+  summary: string
+  argsPreview?: string
+  createdAt: number
+  expiresAt: number
+}
+
+export type CloudSubagentStatus =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface CloudSubagentRunSnapshot {
+  id: string
+  title: string
+  status: CloudSubagentStatus
+  currentTool?: string
+  toolCallsCount: number
+  summary?: string
+  report?: string
+  error?: string
+  knowledgeDocId?: string
+  scheduleId?: string
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+}
+
 export interface CloudSnapshot {
   serverVersion: string
   protocol: typeof CLOUD_PROTOCOL_VERSION
@@ -1274,6 +1406,10 @@ export interface CloudSnapshot {
   units: CloudUnitView[]
   /** 当前有效的授权（UI 用来显示「已授权 N 张 / 剩 M 张」） */
   authorizations: CloudAuthorizationView[]
+  /** 当前等待用户确认的云端工具调用（P0-1 分级审批） */
+  pendingApprovals?: CloudPendingApproval[]
+  /** 最近后台 Sub-Agent 任务快照（P0-2） */
+  subagentRuns?: CloudSubagentRunSnapshot[]
   /** 服务端支持的可协商协议能力 */
   capabilities?: CloudProtocolCapability[]
   /** 客户端离线期间的工单汇总（F-51 / A-23）；无变化时省略 */
@@ -1344,6 +1480,25 @@ export type CloudEvent =
       unreadCount: number
       at: number
     }
+  /** 云端外部写操作审批请求（P0-1） */
+  | {
+      type: 'approval_request'
+      approval: CloudPendingApproval
+    }
+  /** 云端审批解除（任一端确认 / 拒绝 / 超时 / 中止后同步消卡） */
+  | {
+      type: 'approval_resolved'
+      requestId: string
+      toolName: string
+      action: CloudToolApprovalAction
+      reason?: string
+      at: number
+    }
+  /** 后台 Sub-Agent 任务状态/进度更新（P0-2） */
+  | {
+      type: 'subagent_run'
+      run: CloudSubagentRunSnapshot
+    }
 
 // ---------------------------------------------------------------------------
 // 客户端通道（桌面端 / Web）
@@ -1376,6 +1531,15 @@ export type ClientToServerFrame =
   | ({ type: 'mark_read'; seq?: number; at?: number } & FrameBase)
   /** C-03d：直接向运行中 / 等待回答的工单发送追加指令或回复 */
   | ({ type: 'task_message'; taskId: string; text: string; at?: number } & FrameBase)
+  /** P0-1：响应云端工具审批请求 */
+  | ({
+      type: 'approval_response'
+      requestId: string
+      action: CloudToolApprovalAction
+      reason?: string
+    } & FrameBase)
+  /** P0-2：中止运行中的后台 Sub-Agent 任务 */
+  | ({ type: 'cancel_subtask'; runId: string } & FrameBase)
   | ({ type: 'ping'; at: number } & FrameBase)
 
 export type ServerToClientFrame =

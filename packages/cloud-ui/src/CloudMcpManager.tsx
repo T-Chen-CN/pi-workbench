@@ -43,6 +43,7 @@ import {
   type McpTransportType,
 } from 'pi-bridge/mcp'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
+import type { CloudToolApprovalPolicy, CloudToolApprovalPolicyRow } from './types'
 
 export interface CloudMcpMutationResult {
   ok: boolean
@@ -54,6 +55,13 @@ export interface CloudMcpManagerProps {
   servers: McpServerStatus[]
   loading?: boolean
   busyId?: string | null
+  /** 已保存的逐工具审批策略覆盖（Personal Agent P0-1） */
+  toolPolicies?: CloudToolApprovalPolicyRow[]
+  onSetToolPolicy?: (
+    toolName: string,
+    policy: CloudToolApprovalPolicy
+  ) => Promise<CloudMcpMutationResult>
+  onDeleteToolPolicy?: (toolName: string) => Promise<CloudMcpMutationResult>
   onRefresh: () => Promise<void> | void
   onSave: (input: McpServerInput) => Promise<CloudMcpMutationResult>
   onToggle: (server: McpServerStatus, enabled: boolean) => Promise<CloudMcpMutationResult>
@@ -260,22 +268,47 @@ const ToolsPreviewList: React.FC<{
   tools: McpToolInfo[]
   readOnlyLabel: string
   heading: string
-}> = ({ tools, readOnlyLabel, heading }) => {
+  policyMap?: Map<string, CloudToolApprovalPolicy>
+  onChangePolicy?: (toolName: string, next: CloudToolApprovalPolicy | 'default') => void
+  t?: (key: TranslationKey, params?: TranslationParams) => string
+}> = ({ tools, readOnlyLabel, heading, policyMap, onChangePolicy, t }) => {
   if (tools.length === 0) return null
   return (
     <div className="mt-2 border-t border-rule-divide pt-2">
       <Caption className="block text-ink-muted">{heading}</Caption>
       <ul className="m-0 mt-1.5 flex list-none flex-wrap gap-1.5 p-0">
-        {tools.map((tool) => (
-          <li
-            key={tool.qualifiedName}
-            title={tool.description || tool.qualifiedName}
-            className="inline-flex items-center gap-1.5 rounded-sm border border-rule-hairline bg-sunken px-2 py-0.5"
-          >
-            <DataText className="text-ink">{tool.name}</DataText>
-            {tool.readOnly && <Caption className="text-accent">{readOnlyLabel}</Caption>}
-          </li>
-        ))}
+        {tools.map((tool) => {
+          const override = policyMap?.get(tool.qualifiedName)
+          return (
+            <li
+              key={tool.qualifiedName}
+              title={tool.description || tool.qualifiedName}
+              className="inline-flex items-center gap-1.5 rounded-sm border border-rule-hairline bg-sunken px-2 py-0.5"
+            >
+              <DataText className="text-ink">{tool.name}</DataText>
+              {tool.readOnly && <Caption className="text-accent">{readOnlyLabel}</Caption>}
+              {onChangePolicy && t && (
+                <select
+                  aria-label={`${tool.name} policy`}
+                  value={override ?? 'default'}
+                  onChange={(event) => {
+                    const val = event.target.value
+                    onChangePolicy(
+                      tool.qualifiedName,
+                      val === 'allow' || val === 'ask' || val === 'deny' ? val : 'default'
+                    )
+                  }}
+                  className="rounded-sm border border-rule-hairline bg-panel px-1 py-0.5 type-caption text-ink"
+                >
+                  <option value="default">{t('cloudApprovalPolicyDefault')}</option>
+                  <option value="allow">{t('cloudApprovalPolicyAllow')}</option>
+                  <option value="ask">{t('cloudApprovalPolicyAsk')}</option>
+                  <option value="deny">{t('cloudApprovalPolicyDeny')}</option>
+                </select>
+              )}
+            </li>
+          )
+        })}
       </ul>
     </div>
   )
@@ -319,6 +352,9 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
   servers,
   loading = false,
   busyId = null,
+  toolPolicies = [],
+  onSetToolPolicy,
+  onDeleteToolPolicy,
   onRefresh,
   onSave,
   onToggle,
@@ -329,6 +365,23 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
     (key: TranslationKey, params?: TranslationParams) => translate(language, key, params),
     [language]
   )
+
+  const policyMap = new Map<string, CloudToolApprovalPolicy>(
+    toolPolicies.map((item) => [item.toolName, item.policy])
+  )
+
+  const handleChangeToolPolicy = async (
+    toolName: string,
+    next: CloudToolApprovalPolicy | 'default'
+  ) => {
+    const res =
+      next === 'default'
+        ? await onDeleteToolPolicy?.(toolName)
+        : await onSetToolPolicy?.(toolName, next)
+    if (res && !res.ok && res.error) {
+      setFeedback({ text: res.error, tone: 'error' })
+    }
+  }
 
   const [refreshing, setRefreshing] = useState(false)
   const [localBusyId, setLocalBusyId] = useState<string | null>(null)
@@ -720,12 +773,51 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
                       tools={server.tools}
                       readOnlyLabel={t('mcpToolReadOnly')}
                       heading={t('mcpToolsDiscovered', { count: server.tools.length })}
+                      policyMap={onSetToolPolicy || onDeleteToolPolicy ? policyMap : undefined}
+                      onChangePolicy={
+                        onSetToolPolicy || onDeleteToolPolicy
+                          ? (name, next) => void handleChangeToolPolicy(name, next)
+                          : undefined
+                      }
+                      t={t}
                     />
                   )}
                   {testRes && <TestResultBanner result={testRes} t={t} />}
                 </div>
               )
             })}
+          </div>
+        )}
+
+        {toolPolicies.length > 0 && onDeleteToolPolicy && (
+          <div className="border-t border-rule-divide pt-3">
+            <Caption className="block text-ink-muted">{t('cloudApprovalPoliciesHeading')}</Caption>
+            <div className="mt-1.5 flex flex-col gap-1.5">
+              {toolPolicies.map((item) => (
+                <div
+                  key={item.toolName}
+                  className="flex items-center justify-between gap-2 rounded-sm border border-rule-hairline bg-sunken px-2.5 py-1.5"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <DataText className="truncate text-ink">{item.toolName}</DataText>
+                    <Caption className="flex-shrink-0 text-accent">
+                      {item.policy === 'allow'
+                        ? t('cloudApprovalPolicyAllow')
+                        : item.policy === 'deny'
+                          ? t('cloudApprovalPolicyDeny')
+                          : t('cloudApprovalPolicyAsk')}
+                    </Caption>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void handleChangeToolPolicy(item.toolName, 'default')}
+                  >
+                    {t('cloudApprovalPolicyReset')}
+                  </Button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

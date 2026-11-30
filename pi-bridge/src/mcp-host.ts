@@ -280,6 +280,8 @@ export class McpClientHost {
           qualifiedName,
           description: tool.description,
           readOnly: tool.annotations?.readOnlyHint === true,
+          ...(tool.annotations?.destructiveHint === true ? { destructive: true } : {}),
+          ...(tool.annotations?.openWorldHint === true ? { openWorld: true } : {}),
           inputSchema: normalizeInputSchema(tool.inputSchema),
         })
       }
@@ -735,6 +737,15 @@ export class McpClientHost {
 
   isReadOnlyTool(qualifiedName: string): boolean {
     return this.toolLookup.get(qualifiedName)?.info.readOnly === true
+  }
+
+  getToolInfo(qualifiedName: string): McpToolInfo | null {
+    const entry = this.toolLookup.get(qualifiedName)
+    if (!entry) return null
+    return {
+      ...entry.info,
+      inputSchema: { ...entry.info.inputSchema },
+    }
   }
 
   getStatuses(): McpServerStatus[] {

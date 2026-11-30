@@ -64,6 +64,8 @@ const CLIENT_FRAME_TYPES = new Set([
   'close_unit',
   'mark_read',
   'task_message',
+  'approval_response',
+  'cancel_subtask',
   'ack',
   'ping',
 ])
@@ -802,6 +804,81 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       return { success: true, hits: Array.isArray(res.data.hits) ? res.data.hits : [] }
     }
   )
+
+  // ------------------------------ 云端分级审批与后台 Sub-Agent 代理（Personal Agent P0） ------------------------------
+
+  handleIpc('cloud:approvals:list', async () => {
+    const res = await cloudRequest('GET', '/v1/approvals')
+    if (!res.ok) return { success: false, pending: [], policies: [], error: res.error }
+    return {
+      success: true,
+      pending: Array.isArray(res.data.pending) ? res.data.pending : [],
+      policies: Array.isArray(res.data.policies) ? res.data.policies : [],
+    }
+  })
+
+  handleIpc(
+    'cloud:approvals:respond',
+    async (
+      _event,
+      input: { requestId: string; action: 'allow-once' | 'allow-tool' | 'deny'; reason?: string }
+    ) => {
+      const id = String(input?.requestId ?? '').trim()
+      if (!id) return { success: false, error: 'requestId is required' }
+      const res = await cloudRequest('POST', `/v1/approvals/${encodeURIComponent(id)}/respond`, {
+        action: input.action,
+        ...(input.reason ? { reason: input.reason } : {}),
+      })
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true }
+    }
+  )
+
+  handleIpc(
+    'cloud:approvals:setPolicy',
+    async (_event, input: { toolName: string; policy: 'allow' | 'ask' | 'deny' }) => {
+      const res = await cloudRequest('PUT', '/v1/approvals/policies', input ?? {})
+      if (!res.ok) return { success: false, error: res.error }
+      return { success: true, policy: res.data.policy }
+    }
+  )
+
+  handleIpc('cloud:approvals:deletePolicy', async (_event, toolName: string) => {
+    const clean = String(toolName ?? '').trim()
+    if (!clean) return { success: false, error: 'toolName is required' }
+    const res = await cloudRequest(
+      'DELETE',
+      `/v1/approvals/policies/${encodeURIComponent(clean)}`
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  handleIpc('cloud:subtasks:list', async (_event, limit?: number) => {
+    const suffix =
+      typeof limit === 'number' && Number.isFinite(limit)
+        ? `?limit=${Math.min(100, Math.max(1, Math.floor(limit)))}`
+        : ''
+    const res = await cloudRequest('GET', `/v1/subtasks${suffix}`)
+    if (!res.ok) return { success: false, runs: [], error: res.error }
+    return { success: true, runs: Array.isArray(res.data.runs) ? res.data.runs : [] }
+  })
+
+  handleIpc('cloud:subtasks:get', async (_event, runId: string) => {
+    const clean = String(runId ?? '').trim()
+    if (!clean) return { success: false, error: 'runId is required' }
+    const res = await cloudRequest('GET', `/v1/subtasks/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, run: res.data.run }
+  })
+
+  handleIpc('cloud:subtasks:cancel', async (_event, runId: string) => {
+    const clean = String(runId ?? '').trim()
+    if (!clean) return { success: false, error: 'runId is required' }
+    const res = await cloudRequest('POST', `/v1/subtasks/${encodeURIComponent(clean)}/cancel`, {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
 }
 
 /** 工作区清单变化：让设备代理立刻重报（离线时进 outbox，重连后补） */

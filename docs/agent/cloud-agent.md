@@ -30,7 +30,7 @@
 
 | 文件 / 目录 | 内容 |
 | --- | --- |
-| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v5 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型与联网搜索配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（过期/撤销保留最近 500 条）、多端已读游标、结构化记忆与梦境表（`memories` / `dreams`）、定时任务与执行日志表（`schedules` / `schedule_runs`，Schema v4）、以及多模态附件与 FTS5 知识库表（`attachments` / `knowledge_docs` / `knowledge_chunks` / `knowledge_chunks_fts` `trigram`，Schema v5）；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
+| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v6 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型与联网搜索配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（过期/撤销保留最近 500 条）、多端已读游标、结构化记忆与梦境表（`memories` / `dreams`）、定时任务与执行日志表（`schedules` 含 `execution_mode` / `schedule_runs`，Schema v4+v6）、多模态附件与 FTS5 知识库表（`attachments` / `knowledge_docs` / `knowledge_chunks` / `knowledge_chunks_fts` `trigram`，Schema v5），以及逐工具审批策略与后台子任务表（`tool_approval_policies` / `subagent_runs`，Schema v6）；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
 | `attachments/` | 对话上传附件落盘目录（图片与文档原件，通过 `/v1/attachments` 管理，图片魔数校验 ≤5 MiB、文档 ≤15 MiB） |
 | `memory/` | 留存文档目录（每日 `backup.sh` 自动备份）：`AGENTS.md` / `SOUL.md` 白名单留存 Markdown 文档，Web 与桌面端透明可查可编辑（结构化记忆与梦境记录已迁入 `cloud.db`） |
 | `agent/` | 云端会话（Pi SDK 的 agentDir）：`sessions/*.jsonl` 是历史与导出的唯一真相源；联网搜索配置写入 `agent/web-search.json`（只保存环境变量占位符，密文仍在 `cloud.db`） |
@@ -216,7 +216,7 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
 云端总控 Agent 支持同时挂载**远程 Streamable HTTP / SSE** 与**部署在自托管云主机本地的 `stdio`** 两类 MCP 服务器：
 
 - **加密落盘（`cloud.db` schema v3 `mcp_servers` 表）**：完整配置（含 `env`、`headers`、`command`/`args`/`cwd`、`url`）经 `AES-256-GCM` 加密后存入 `config_cipher`，数据库不保存明文密钥；所有管理接口仅回脱敏掩码（`••••••••`），更新时自动保留未改动的既有密钥。
-- **直接执行、无需二次审批**：云端会话以 `builtinExtensions.approval = false`、`mode = 'auto'`、`allowMcpTools = true` 运行，管理员配置的云端 MCP 工具与 6 个内置云端工具一同直接放行（本地 `fs`/`bash`/`git` 仍严格禁止）；工具输出经 128 KB 截断与密钥脱敏。
+- **分级审批与安全边界**：云端内置工具（联网/记忆/定时/知识库/派活控制/后台子任务）与声明 `readOnlyHint: true` 的 MCP 只读工具自动放行；未声明只读的 MCP 外部写工具默认由 `CloudApprovalBroker` 拦截并推送多端确认卡（支持逐工具持久化 `allow`/`ask`/`deny` 覆盖，绝不跨大类连带放行；本地 `fs`/`bash`/`git` 仍严格禁止）；工具输出经 128 KB 截断与密钥脱敏。
 - **热重载与轮次边界隔离**：新增/编辑/启停/删除 MCP 服务器后，空闲时立即平滑重建云端 Agent 运行时以刷新工具注册表与实时连接状态；若当前正执行轮次则**绝不打断**，延迟至下一轮次边界 `ensureAgent()` 生效；服务关闭时 `agent.dispose()` 统一关闭全部 MCP 传输与 stdio 子进程。
 - **接口与双端共享管理 UI**：控制面提供 `GET /v1/mcp`、`PUT /v1/mcp/:id`、`DELETE /v1/mcp/:id`、`POST /v1/mcp/test`（复用 `requireUser`：Cookie 写操作强制同源 CSRF 校验，桌面端经 `cloud:mcp:{list,save,delete,test}` IPC 持 `clientToken` 代理）；Web 控制台「设置」页与桌面端 `CloudView` 设置弹窗共用 `@pi-workbench/cloud-ui` 的 `CloudMcpManager`（支持中英文）。
 - **云主机本地 `stdio` 部署位置**：`apps/cloud/deploy/pi-cloud.service` 在保留 `ProtectSystem=strict` 等全部加固项的前提下新增可选 `ReadOnlyPaths=-/opt/pi-cloud/mcp`（目录不存在时自动忽略）；自托管 VPS 可将只读 stdio MCP 可执行脚本/包部署于 `/opt/pi-cloud/mcp`，需写状态的放 `/var/lib/pi-cloud/mcp`。
@@ -230,6 +230,8 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
 - **多模态附件与 SQLite FTS5 个人知识库（`apps/cloud/src/knowledge/` + `pi-bridge/documents`，Schema v5）**：
   - `POST/GET/DELETE /v1/attachments` 支持二进制/base64 上传并落盘 `${dataDir}/attachments/`（图片经魔数核验 ≤5 MiB，文档 ≤15 MiB；Caddy 单独对 `/v1/attachments*` 与 `/v1/knowledge*` 放宽 `request_body max_size 25MB`，其余路由维持 `1MB`）；`say.attachmentIds` 将图片直传模型 `images`、将文档经 `pi-bridge/documents`（`fflate` + `saxes` + 云端 `unpdf`）抽取后以每轮随机 nonce 边界的不可信 XML 包裹注入。
   - 知识库由 `knowledge_docs` / `knowledge_chunks` / `knowledge_chunks_fts`（`fts5` + `trigram` 分词，不足 3 字符查询自动回退转义 `LIKE`）提供毫秒级中英文检索，支持纯文本笔记与 PDF/Office/Markdown/代码文件上传分块入库；提供 Agent 工具 `search_knowledge` / `read_knowledge_doc`、REST `/v1/knowledge*`、桌面 IPC `cloud:knowledge:*` 及双端共享 `CloudKnowledgeManager`。
+- **外部写操作分级审批闸门（`apps/cloud/src/agent/approval-broker.ts`，Schema v6 / WS v1 `tool-approval`）**：通过 Pi SDK `tool_call` 拦截未声明 `readOnlyHint: true` 的 `mcp__*` 工具并读取 `destructiveHint` 标识高危操作；支持 5 分钟超时 fail-closed、中止即刻解锁、多端 `approval_request`/`approval_resolved` 同步消卡、单工具粒度 `allow-tool` 持久化（`tool_approval_policies`）与 REST `/v1/approvals*` + 共享 `CloudApprovalCard`；无人值守的定时/后台轮次命中需确认工具时绝不挂起阻塞，直接 fail-closed 拒绝并提示汇报用户。
+- **后台轻量 Sub-Agent 与定时任务联动（`apps/cloud/src/subagent/runner.ts` + `AgentManager.runEphemeralPrompt`，Schema v6 / WS v1 `subagents`）**：同进程复用 `ModelRuntime`/`McpClientHost` 与 Pi SDK `SessionManager.inMemory()` 跑纯内存隔离只读子会话（不落盘 JSONL、不污染主上下文）；严格只读 + Depth=1 防递归 + 最多 3 并发 + 单次最多 20 次工具调用/5 分钟超时 + 重启 `running → interrupted` 恢复；长报告（≥2500 字）或指定 `saveToKnowledge` 自动归档 FTS5 知识库并以 `subagent-event` 异步唤醒主会话汇报精炼摘要；支持 `spawn_subtask`/`list_subtasks`/`get_subtask`/`cancel_subtask` 工具、定时任务 `executionMode: 'subagent'` 模式、REST `/v1/subtasks*`、桌面 IPC `cloud:subtasks:*` 及共享 `CloudSubtaskStrip`/`CloudSubtaskManager`。
 
 **Web 客户端的两条铁律**：
 

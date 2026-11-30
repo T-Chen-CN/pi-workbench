@@ -16,6 +16,8 @@ import type {
   StatementSync as SqliteStatementSync,
 } from 'node:sqlite'
 import type {
+  CloudSubagentStatus,
+  CloudToolApprovalPolicy,
   CloudWorkspaceInfo,
   CloudTaskResult,
   CloudTaskSnapshot,
@@ -116,8 +118,9 @@ export interface CloudWebSearchRecord {
 export type CloudScheduleKind = 'cron' | 'once'
 export type CloudScheduleRunStatus = 'triggered' | 'completed' | 'failed' | 'skipped'
 export type CloudScheduleCreator = 'user' | 'agent'
+export type CloudScheduleExecutionMode = 'main' | 'subagent'
 
-/** 定时任务 / 提醒持久化记录（Schema v4） */
+/** 定时任务 / 提醒持久化记录（Schema v4 + v6 executionMode） */
 export interface CloudScheduleRecord {
   id: string
   title: string
@@ -126,6 +129,7 @@ export interface CloudScheduleRecord {
   runAt: number | null
   timezone: string
   prompt: string
+  executionMode: CloudScheduleExecutionMode
   enabled: boolean
   lastRunAt: number | null
   nextRunAt: number | null
@@ -134,6 +138,31 @@ export interface CloudScheduleRecord {
   createdBy: CloudScheduleCreator
   createdAt: number
   updatedAt: number
+}
+
+/** 云端工具审批持久化策略（Schema v6：精确到单个工具名） */
+export interface CloudToolApprovalPolicyRecord {
+  toolName: string
+  policy: CloudToolApprovalPolicy
+  updatedAt: number
+}
+
+/** 后台 Sub-Agent 运行记录（Schema v6） */
+export interface CloudSubagentRunRecord {
+  id: string
+  title: string
+  prompt: string
+  status: CloudSubagentStatus
+  summary: string | null
+  report: string | null
+  error: string | null
+  toolCallsCount: number
+  knowledgeDocId: string | null
+  scheduleId: string | null
+  saveToKnowledge: boolean
+  createdAt: number
+  startedAt: number | null
+  finishedAt: number | null
 }
 
 /** 定时任务触发记录 / 结构化提醒流（面向 Web、桌面与未来手机 App） */
@@ -261,7 +290,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 5
+export const CLOUD_DB_SCHEMA_VERSION = 6
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -356,6 +385,7 @@ interface ScheduleDbRow {
   run_at: number | null
   timezone: string
   prompt: string
+  execution_mode?: string | null
   enabled: number
   last_run_at: number | null
   next_run_at: number | null
@@ -364,6 +394,29 @@ interface ScheduleDbRow {
   created_by: string
   created_at: number
   updated_at: number
+}
+
+interface ToolApprovalPolicyDbRow {
+  tool_name: string
+  policy: string
+  updated_at: number
+}
+
+interface SubagentRunDbRow {
+  id: string
+  title: string
+  prompt: string
+  status: string
+  summary: string | null
+  report: string | null
+  error: string | null
+  tool_calls_count: number
+  knowledge_doc_id: string | null
+  schedule_id: string | null
+  save_to_knowledge: number
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
 }
 
 interface ScheduleRunDbRow {
@@ -386,6 +439,7 @@ function rowToScheduleRecord(row: ScheduleDbRow): CloudScheduleRecord {
     runAt: row.run_at,
     timezone: row.timezone,
     prompt: row.prompt,
+    executionMode: row.execution_mode === 'subagent' ? 'subagent' : 'main',
     enabled: Boolean(row.enabled),
     lastRunAt: row.last_run_at,
     nextRunAt: row.next_run_at,
@@ -394,6 +448,43 @@ function rowToScheduleRecord(row: ScheduleDbRow): CloudScheduleRecord {
     createdBy: row.created_by === 'agent' ? 'agent' : 'user',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  }
+}
+
+function rowToToolApprovalPolicyRecord(row: ToolApprovalPolicyDbRow): CloudToolApprovalPolicyRecord {
+  const policy: CloudToolApprovalPolicy =
+    row.policy === 'allow' || row.policy === 'deny' ? row.policy : 'ask'
+  return {
+    toolName: row.tool_name,
+    policy,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToSubagentRunRecord(row: SubagentRunDbRow): CloudSubagentRunRecord {
+  const status: CloudSubagentStatus =
+    row.status === 'running' ||
+    row.status === 'completed' ||
+    row.status === 'failed' ||
+    row.status === 'cancelled' ||
+    row.status === 'interrupted'
+      ? row.status
+      : 'failed'
+  return {
+    id: row.id,
+    title: row.title,
+    prompt: row.prompt,
+    status,
+    summary: row.summary,
+    report: row.report,
+    error: row.error,
+    toolCallsCount: Number(row.tool_calls_count ?? 0),
+    knowledgeDocId: row.knowledge_doc_id,
+    scheduleId: row.schedule_id,
+    saveToKnowledge: Boolean(row.save_to_knowledge),
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
   }
 }
 
@@ -626,6 +717,17 @@ interface PreparedStatements {
   listKnowledgeChunksRange: SqliteStatementSync
   searchKnowledgeFts: SqliteStatementSync
   searchKnowledgeLike: SqliteStatementSync
+
+  listToolApprovalPolicies: SqliteStatementSync
+  getToolApprovalPolicy: SqliteStatementSync
+  upsertToolApprovalPolicy: SqliteStatementSync
+  deleteToolApprovalPolicy: SqliteStatementSync
+
+  listSubagentRuns: SqliteStatementSync
+  getSubagentRun: SqliteStatementSync
+  upsertSubagentRun: SqliteStatementSync
+  markRunningSubagentRunsInterrupted: SqliteStatementSync
+  pruneSubagentRuns: SqliteStatementSync
 }
 
 function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
@@ -760,14 +862,14 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deleteMcpServer: db.prepare('DELETE FROM mcp_servers WHERE id = ?'),
 
     listSchedules: db.prepare(
-      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC'
+      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, updated_at DESC'
     ),
     getSchedule: db.prepare(
-      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules WHERE id = ?'
+      'SELECT id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at FROM schedules WHERE id = ?'
     ),
     countEnabledSchedules: db.prepare('SELECT COUNT(*) AS cnt FROM schedules WHERE enabled = 1'),
     upsertSchedule: db.prepare(
-      'INSERT INTO schedules (id, title, kind, cron_expr, run_at, timezone, prompt, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
+      'INSERT INTO schedules (id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, execution_mode = excluded.execution_mode, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
     ),
     deleteSchedule: db.prepare('DELETE FROM schedules WHERE id = ?'),
 
@@ -846,6 +948,33 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
         ORDER BY d.updated_at DESC, c.chunk_index ASC
         LIMIT ?`
     ),
+
+    listToolApprovalPolicies: db.prepare(
+      'SELECT tool_name, policy, updated_at FROM tool_approval_policies ORDER BY updated_at DESC, tool_name ASC'
+    ),
+    getToolApprovalPolicy: db.prepare(
+      'SELECT tool_name, policy, updated_at FROM tool_approval_policies WHERE tool_name = ?'
+    ),
+    upsertToolApprovalPolicy: db.prepare(
+      'INSERT INTO tool_approval_policies (tool_name, policy, updated_at) VALUES (?, ?, ?) ON CONFLICT(tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at'
+    ),
+    deleteToolApprovalPolicy: db.prepare('DELETE FROM tool_approval_policies WHERE tool_name = ?'),
+
+    listSubagentRuns: db.prepare(
+      'SELECT id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
+    ),
+    getSubagentRun: db.prepare(
+      'SELECT id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs WHERE id = ?'
+    ),
+    upsertSubagentRun: db.prepare(
+      'INSERT INTO subagent_runs (id, title, prompt, status, summary, report, error, tool_calls_count, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, status = excluded.status, summary = excluded.summary, report = excluded.report, error = excluded.error, tool_calls_count = excluded.tool_calls_count, knowledge_doc_id = excluded.knowledge_doc_id, started_at = excluded.started_at, finished_at = excluded.finished_at'
+    ),
+    markRunningSubagentRunsInterrupted: db.prepare(
+      "UPDATE subagent_runs SET status = 'interrupted', error = COALESCE(error, ?), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'"
+    ),
+    pruneSubagentRuns: db.prepare(
+      'DELETE FROM subagent_runs WHERE id IN (SELECT id FROM subagent_runs ORDER BY created_at DESC LIMIT -1 OFFSET ?)'
+    ),
   }
 }
 
@@ -892,6 +1021,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 5) {
         CloudStore.applyMigrationV5(db)
+      }
+
+      if (readSchemaVersion(db) < 6) {
+        CloudStore.applyMigrationV6(db)
       }
 
       return new CloudStore(db)
@@ -1234,6 +1367,57 @@ export class CloudStore {
         );
 
         PRAGMA user_version = 5;
+      `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v5 → v6：云端工具审批策略表 + 后台 Sub-Agent 任务表 + schedules.execution_mode 列 */
+  private static applyMigrationV6(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const scheduleCols = new Set(
+        (db.prepare('PRAGMA table_info(schedules)').all() as Array<{ name: string }>).map((c) => c.name)
+      )
+      if (!scheduleCols.has('execution_mode')) {
+        db.exec("ALTER TABLE schedules ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'main'")
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS tool_approval_policies (
+          tool_name TEXT PRIMARY KEY,
+          policy TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS subagent_runs (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          status TEXT NOT NULL,
+          summary TEXT,
+          report TEXT,
+          error TEXT,
+          tool_calls_count INTEGER NOT NULL DEFAULT 0,
+          knowledge_doc_id TEXT,
+          schedule_id TEXT,
+          save_to_knowledge INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          started_at INTEGER,
+          finished_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_created
+          ON subagent_runs(created_at DESC);
+
+        PRAGMA user_version = 6;
       `)
       db.exec('COMMIT')
     } catch (error) {
@@ -2250,6 +2434,7 @@ export class CloudStore {
         record.runAt ?? null,
         record.timezone,
         record.prompt,
+        record.executionMode === 'subagent' ? 'subagent' : 'main',
         record.enabled ? 1 : 0,
         record.lastRunAt ?? null,
         record.nextRunAt ?? null,
@@ -2514,6 +2699,87 @@ export class CloudStore {
       : rawHits
 
     return filtered.slice(0, limit)
+  }
+
+  // ------------------------------ 云端工具审批策略（Schema v6） ------------------------------
+
+  listToolApprovalPolicies(): CloudToolApprovalPolicyRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listToolApprovalPolicies.all() as unknown as ToolApprovalPolicyDbRow[]
+    return rows.map(rowToToolApprovalPolicyRecord)
+  }
+
+  getToolApprovalPolicy(toolName: string): CloudToolApprovalPolicyRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getToolApprovalPolicy.get(toolName) as unknown as
+      | ToolApprovalPolicyDbRow
+      | undefined
+    return row ? rowToToolApprovalPolicyRecord(row) : null
+  }
+
+  upsertToolApprovalPolicy(
+    toolName: string,
+    policy: CloudToolApprovalPolicy,
+    updatedAt = Date.now()
+  ): CloudToolApprovalPolicyRecord {
+    this.runTransaction(() => {
+      this.stmts.upsertToolApprovalPolicy.run(toolName, policy, updatedAt)
+    })
+    return { toolName, policy, updatedAt }
+  }
+
+  deleteToolApprovalPolicy(toolName: string): boolean {
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteToolApprovalPolicy.run(toolName)
+      return Number(info.changes) > 0
+    })
+  }
+
+  // ------------------------------ 后台 Sub-Agent 任务记录（Schema v6） ------------------------------
+
+  listSubagentRuns(limit = 30): CloudSubagentRunRecord[] {
+    if (this.closed) return []
+    const capped = Math.min(200, Math.max(1, Math.floor(limit)))
+    const rows = this.stmts.listSubagentRuns.all(capped) as unknown as SubagentRunDbRow[]
+    return rows.map(rowToSubagentRunRecord)
+  }
+
+  getSubagentRun(id: string): CloudSubagentRunRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getSubagentRun.get(id) as unknown as SubagentRunDbRow | undefined
+    return row ? rowToSubagentRunRecord(row) : null
+  }
+
+  upsertSubagentRun(record: CloudSubagentRunRecord, maxKept = 100): void {
+    this.runTransaction(() => {
+      this.stmts.upsertSubagentRun.run(
+        record.id,
+        record.title,
+        record.prompt,
+        record.status,
+        record.summary ?? null,
+        record.report ?? null,
+        record.error ?? null,
+        Math.max(0, Math.floor(record.toolCallsCount)),
+        record.knowledgeDocId ?? null,
+        record.scheduleId ?? null,
+        record.saveToKnowledge ? 1 : 0,
+        record.createdAt,
+        record.startedAt ?? null,
+        record.finishedAt ?? null
+      )
+      this.stmts.pruneSubagentRuns.run(maxKept)
+    })
+  }
+
+  markRunningSubagentRunsInterrupted(
+    finishedAt = Date.now(),
+    reason = 'Cloud service restarted while this background task was running.'
+  ): number {
+    return this.runTransaction(() => {
+      const info = this.stmts.markRunningSubagentRunsInterrupted.run(reason, finishedAt)
+      return Number(info.changes)
+    })
   }
 
   // ------------------------------ 客户端离线游标（F-51） ------------------------------

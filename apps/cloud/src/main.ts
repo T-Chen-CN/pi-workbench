@@ -24,7 +24,12 @@ import {
   type CloudWorkspaceInfo,
   type DeviceToServerFrame,
 } from 'pi-bridge'
-import { AgentManager, createFileModelsStore } from 'pi-bridge'
+import {
+  AgentManager,
+  createFileModelsStore,
+  type EphemeralPromptOptions,
+  type EphemeralPromptResult,
+} from 'pi-bridge'
 import { loadConfig, type CloudConfig } from './config.js'
 import { CloudStore } from './store/store.js'
 import { AttemptLimiter } from './auth/rate-limit.js'
@@ -38,12 +43,18 @@ import {
   authorizationView,
 } from './agent/cloud-session.js'
 import {
+  CloudApprovalBroker,
+  normalizeCloudApprovalDecision,
+} from './agent/approval-broker.js'
+import {
   createCloudKnowledgeToolsExtension,
   createCloudMemoryToolsExtension,
   createCloudScheduleToolsExtension,
+  createCloudSubagentToolsExtension,
   createCloudToolsExtension,
 } from './agent/tools.js'
 import { CloudScheduler } from './scheduler/scheduler.js'
+import { CloudSubagentRunner } from './subagent/runner.js'
 import { CloudAttachmentStore } from './knowledge/attachments.js'
 import { CloudKnowledgeService } from './knowledge/knowledge-service.js'
 import {
@@ -83,6 +94,8 @@ export interface CloudServer {
   scheduler: CloudScheduler
   attachments: CloudAttachmentStore
   knowledge: CloudKnowledgeService
+  approvalBroker: CloudApprovalBroker
+  subagents: CloudSubagentRunner
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -101,6 +114,10 @@ export interface CloudServerHooks {
   completeAuxiliary?: AuxiliaryCompleter
   /** 覆盖联网扩展路径解析（默认解析内置 pi-web-access；测试可传 [] 隔离加载） */
   webAccessExtensionPaths?: () => string[]
+  /** 覆盖后台 Sub-Agent 纯内存执行器（测试注入确定性替身） */
+  runEphemeralPrompt?: (options: EphemeralPromptOptions) => Promise<EphemeralPromptResult>
+  /** 覆盖云端审批超时窗口（毫秒，测试可缩短） */
+  approvalTimeoutMs?: number
 }
 
 export async function createCloudServer(
@@ -208,6 +225,13 @@ export async function createCloudServer(
       seenTaskUnreadKeys.add(key)
       if (seenTaskUnreadKeys.size > 500) seenTaskUnreadKeys.clear()
       unreadEventSeqs.push(seq)
+    } else if (event.type === 'approval_request') {
+      unreadEventSeqs.push(seq)
+    } else if (
+      event.type === 'subagent_run' &&
+      (event.run.status === 'completed' || event.run.status === 'failed')
+    ) {
+      unreadEventSeqs.push(seq)
     } else {
       return
     }
@@ -314,11 +338,71 @@ export async function createCloudServer(
   ;(session as unknown as { deps: { hub: Hub; dispatcher: TaskDispatcher } }).deps.dispatcher =
     dispatcher
 
+  const builtinCloudToolSet = new Set<string>(CLOUD_TOOL_NAMES)
+  const approvalBroker = new CloudApprovalBroker({
+    store,
+    hub,
+    logger,
+    isBuiltinAllowedTool: (name) => builtinCloudToolSet.has(name),
+    getMcpToolInfo: (name) =>
+      typeof agent.getMcpToolInfo === 'function' ? agent.getMcpToolInfo(name) : null,
+    isInteractiveTurn: () => session.isInteractiveTurn(),
+    ...(hooks.approvalTimeoutMs !== undefined ? { timeoutMs: hooks.approvalTimeoutMs } : {}),
+  })
+
+  const subagents = new CloudSubagentRunner({
+    store,
+    hub,
+    knowledge,
+    logger,
+    ensureReady: () => ensureAgent({ applyPendingConfig: false }),
+    runPrompt:
+      hooks.runEphemeralPrompt ??
+      ((options) => agent.runEphemeralPrompt(options)),
+    buildExtensionFactories: () => [
+      createCloudWebGuardExtension(logger),
+      createCloudToolsExtension({ store, hub, dispatcher }),
+      createCloudMemoryToolsExtension(memoryStore),
+      createCloudKnowledgeToolsExtension(knowledge),
+    ],
+    onCompleted: async (run) => {
+      await session.triggerSubagentEvent(run)
+    },
+    onAllIdle: () => {
+      if (
+        !closing &&
+        agentReady &&
+        !session.isBusy() &&
+        (pendingConfigStamp() !== null || hasPendingMcpReload())
+      ) {
+        void applyConfig().catch((error) => {
+          logger.warn('[cloud] deferred config reload after subagents idle failed:', error)
+        })
+      }
+    },
+  })
+  subagents.recoverStaleRuns()
+
   const scheduler = new CloudScheduler({
     store,
     logger,
-    onFire: (schedule, ctx) =>
-      session.triggerScheduleEvent({
+    onFire: async (schedule, ctx) => {
+      if (schedule.executionMode === 'subagent') {
+        const spawned = await subagents.spawn({
+          title: schedule.title,
+          prompt: schedule.prompt,
+          scheduleId: schedule.id,
+          saveToKnowledge: true,
+        })
+        if (!spawned.ok) {
+          return { ok: false, error: spawned.error }
+        }
+        return {
+          ok: true,
+          summary: `Started background subtask ${spawned.run.id} for schedule "${schedule.title}"`,
+        }
+      }
+      return session.triggerScheduleEvent({
         scheduleId: schedule.id,
         title: schedule.title,
         kind: schedule.kind,
@@ -326,7 +410,8 @@ export async function createCloudServer(
         prompt: schedule.prompt,
         firedAt: ctx.firedAt,
         trigger: ctx.trigger,
-      }),
+      })
+    },
     onNotice: (level, text, key) => {
       hub.publish({ type: 'notice', level, text, at: Date.now(), key })
     },
@@ -357,6 +442,8 @@ export async function createCloudServer(
       devices: dispatcher.deviceSnapshots(),
       units: dispatcher.unitViews(),
       authorizations: store.activeAuthorizations().map(authorizationView),
+      pendingApprovals: approvalBroker.listPending(),
+      subagentRuns: subagents.list(30),
       ...(activeAwaySummary ? { awaySummary: activeAwaySummary } : {}),
     }
   }
@@ -390,6 +477,8 @@ export async function createCloudServer(
     scheduler,
     attachments,
     knowledge,
+    approvalBroker,
+    subagents,
     isProduction,
     logger,
   })
@@ -703,6 +792,41 @@ export async function createCloudServer(
         }
         return
       }
+      case 'approval_response': {
+        const decision = normalizeCloudApprovalDecision({
+          action: frame.action,
+          reason: frame.reason,
+        })
+        if (!decision) {
+          hub.sendError(peer, 'invalid-frame', 'Invalid approval decision.', false)
+          return
+        }
+        const handled = approvalBroker.respond(frame.requestId, decision)
+        if (!handled) {
+          hub.publish({
+            type: 'notice',
+            level: 'info',
+            text: '该操作确认请求已处理或已超时',
+            at: Date.now(),
+            key: `approval-miss-${frame.requestId}`,
+          })
+        }
+        return
+      }
+      case 'cancel_subtask': {
+        if (typeof frame.runId !== 'string' || !frame.runId) return
+        const cancelled = subagents.cancel(frame.runId)
+        if (!cancelled) {
+          hub.publish({
+            type: 'notice',
+            level: 'info',
+            text: '该后台任务已结束或不存在',
+            at: Date.now(),
+            key: `cancel-subtask-${frame.runId}`,
+          })
+        }
+        return
+      }
       default:
         return
     }
@@ -933,7 +1057,7 @@ export async function createCloudServer(
    */
   function scheduleMcpReload(): void {
     mcpRevision += 1
-    if (closing || !agentReady || session.isBusy()) return
+    if (closing || !agentReady || session.isBusy() || subagents.hasActiveRuns()) return
     void applyConfig().catch((error) => {
       logger.warn('[cloud] scheduled MCP reload failed:', error)
     })
@@ -941,7 +1065,7 @@ export async function createCloudServer(
 
   function scheduleWebSearchReload(): void {
     webSearchRevision += 1
-    if (closing || !agentReady || session.isBusy()) return
+    if (closing || !agentReady || session.isBusy() || subagents.hasActiveRuns()) return
     void applyConfig().catch((error) => {
       logger.warn('[cloud] scheduled web search reload failed:', error)
     })
@@ -1019,10 +1143,12 @@ export async function createCloudServer(
       mcpOutputRedactor: redactCloudMcpOutput,
       extensionFactories: [
         createCloudWebGuardExtension(logger),
+        approvalBroker.createExtension(),
         createCloudToolsExtension({ store, hub, dispatcher }),
         createCloudMemoryToolsExtension(memoryStore),
         createCloudScheduleToolsExtension(scheduler),
         createCloudKnowledgeToolsExtension(knowledge),
+        createCloudSubagentToolsExtension(subagents),
         createCloudMemoryExtension(memoryStore, {
           complete: completeAuxiliary,
           logger,
@@ -1078,11 +1204,12 @@ export async function createCloudServer(
     const configPending = pendingConfigStamp() !== null
     const mcpPending = hasPendingMcpReload()
     if (!configPending && !mcpPending) return
-    // 本轮在跑就不动它：下一次入口（下一轮开始前）再生效
-    if (session.isBusy()) return
+    // 本轮或后台子任务在跑就不动它：等全部空闲或下一次入口边界再生效
+    if (session.isBusy() || subagents.hasActiveRuns()) return
 
     let restarted = false
     applyingConfig = (async () => {
+      approvalBroker.dispose('Cloud agent runtime is reloading.')
       if (!configPending && mcpPending) {
         const current = lastGoodConfig ?? resolveConfig()
         if (!current) return
@@ -1155,7 +1282,13 @@ export async function createCloudServer(
       applyingConfig = null
     }
     // 重载窗口内若又有新的 MCP 变更且当前空闲，顺手补齐最后一版
-    if (restarted && !closing && !session.isBusy() && (pendingConfigStamp() !== null || hasPendingMcpReload())) {
+    if (
+      restarted &&
+      !closing &&
+      !session.isBusy() &&
+      !subagents.hasActiveRuns() &&
+      (pendingConfigStamp() !== null || hasPendingMcpReload())
+    ) {
       await applyConfig()
     }
   }
@@ -1216,6 +1349,7 @@ export async function createCloudServer(
       agentReady &&
       !dreamRunning &&
       !session.isBusy() &&
+      !subagents.hasActiveRuns() &&
       !hasActiveTasks() &&
       now - lastActivityAt >= CLOUD_DREAM_IDLE_MS &&
       lastActivityAt > memoryStore.lastDreamAt() &&
@@ -1235,6 +1369,8 @@ export async function createCloudServer(
     scheduler,
     attachments,
     knowledge,
+    approvalBroker,
+    subagents,
     hub,
     dispatcher,
     session,
@@ -1288,8 +1424,10 @@ export async function createCloudServer(
             }),
           ])
         }
-        // 2. 停止调度器与 WS 连接（同步解除升级后 TCP 句柄对 server.close() 的占用）并等在途设备帧收尾
+        // 2. 停止调度器、审批代理、后台子任务与 WS 连接并等在途设备帧收尾
         scheduler.stop()
+        approvalBroker.dispose('Cloud service is shutting down.')
+        subagents.dispose()
         hub.stop()
         wsServer.close()
         await serverClosed

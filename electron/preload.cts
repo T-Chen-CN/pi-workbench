@@ -15,6 +15,8 @@ import {
   type CloudPairInput,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
+  type CloudToolApprovalActionContract,
+  type CloudToolApprovalPolicyContract,
   type CloudWebSearchSaveInput,
   type ElectronAPIContract,
   type IpcInvokeChannel,
@@ -172,6 +174,21 @@ const electronAPI: ElectronAPIContract = {
   cloudKnowledgeDelete: (id: string) => invoke('cloud:knowledge:delete', id),
   cloudKnowledgeSearch: (input: { query: string; tag?: string; limit?: number }) =>
     invoke('cloud:knowledge:search', input),
+  cloudApprovalsList: () => invoke('cloud:approvals:list'),
+  cloudApprovalsRespond: (input: {
+    requestId: string
+    action: CloudToolApprovalActionContract
+    reason?: string
+  }) => invoke('cloud:approvals:respond', input),
+  cloudApprovalsSetPolicy: (input: {
+    toolName: string
+    policy: CloudToolApprovalPolicyContract
+  }) => invoke('cloud:approvals:setPolicy', input),
+  cloudApprovalsDeletePolicy: (toolName: string) =>
+    invoke('cloud:approvals:deletePolicy', toolName),
+  cloudSubtasksList: (limit?: number) => invoke('cloud:subtasks:list', limit),
+  cloudSubtasksGet: (runId: string) => invoke('cloud:subtasks:get', runId),
+  cloudSubtasksCancel: (runId: string) => invoke('cloud:subtasks:cancel', runId),
   onCloudState: (callback: (state: CloudDeviceState) => void) => {
     const listener = (_event: IpcRendererEvent, state: CloudDeviceState) => callback(state)
     ipcRenderer.on('cloud:state', listener)

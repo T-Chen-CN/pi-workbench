@@ -7,13 +7,15 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'crypto'
-import type {
-  CloudSnapshot,
-  CloudWorkspaceInfo,
-  McpServerConfig,
-  McpServerStatus,
-  McpTestResult,
-  TrackedModelsStore,
+import {
+  cloudToolApprovalPolicySchema,
+  isMcpToolName,
+  type CloudSnapshot,
+  type CloudWorkspaceInfo,
+  type McpServerConfig,
+  type McpServerStatus,
+  type McpTestResult,
+  type TrackedModelsStore,
 } from 'pi-bridge'
 import { mcpServerIdSchema } from 'pi-bridge/mcp'
 import { toWebSearchConfigView } from 'pi-bridge/web-search'
@@ -92,6 +94,11 @@ import {
   MAX_KNOWLEDGE_FILE_BYTES,
   type CloudKnowledgeService,
 } from '../knowledge/knowledge-service.js'
+import {
+  normalizeCloudApprovalDecision,
+  type CloudApprovalBroker,
+} from '../agent/approval-broker.js'
+import type { CloudSubagentRunner } from '../subagent/runner.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 
 export interface RouteDeps {
@@ -130,6 +137,10 @@ export interface RouteDeps {
   attachments?: CloudAttachmentStore
   /** 个人知识库服务（Personal Agent M3） */
   knowledge?: CloudKnowledgeService
+  /** 云端外部写操作分级审批代理（Personal Agent P0-1） */
+  approvalBroker?: CloudApprovalBroker
+  /** 后台轻量 Sub-Agent 运行器（Personal Agent P0-2） */
+  subagents?: CloudSubagentRunner
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
   modelsStore?: TrackedModelsStore
   /** 隔离测试单台 MCP 服务器（默认走 McpClientHost.testServer；测试可注入替身） */
@@ -1122,6 +1133,96 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!id) throw new HttpError(400, 'Knowledge document id is required')
     const deleted = requireKnowledge().delete(id)
     if (!deleted) throw new HttpError(404, 'Knowledge document not found')
+    return { ok: true }
+  })
+
+  // ------------------------------ 云端分级审批闸门（Personal Agent P0-1） ------------------------------
+
+  const requireApprovals = (): CloudApprovalBroker => {
+    if (!deps.approvalBroker) throw new HttpError(503, 'Approval broker not initialized')
+    return deps.approvalBroker
+  }
+
+  router.get('/v1/approvals', (ctx) => {
+    requireUser(ctx)
+    const broker = requireApprovals()
+    return {
+      pending: broker.listPending(),
+      policies: broker.listPolicies(),
+    }
+  })
+
+  router.post('/v1/approvals/:id/respond', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Approval request id is required')
+    const body = await ctx.json<unknown>(8 * 1024)
+    const decision = normalizeCloudApprovalDecision(body)
+    if (!decision) throw new HttpError(400, 'Invalid approval decision')
+    const handled = requireApprovals().respond(id, decision)
+    if (!handled) throw new HttpError(404, 'Approval request not found or already resolved')
+    return { ok: true }
+  })
+
+  router.put('/v1/approvals/policies', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{ toolName?: unknown; policy?: unknown }>(8 * 1024)
+    const toolName = typeof body?.toolName === 'string' ? body.toolName.trim() : ''
+    if (!toolName || toolName.length > 256 || !isMcpToolName(toolName)) {
+      throw new HttpError(400, 'A valid MCP tool name (mcp__...) is required')
+    }
+    const parsedPolicy = cloudToolApprovalPolicySchema.safeParse(body?.policy)
+    if (!parsedPolicy.success) {
+      throw new HttpError(400, 'policy must be "allow", "ask", or "deny"')
+    }
+    const record = requireApprovals().setPolicy(toolName, parsedPolicy.data)
+    return { policy: record }
+  })
+
+  router.delete('/v1/approvals/policies/:toolName', (ctx) => {
+    requireUser(ctx)
+    const raw = ctx.params.toolName ?? ''
+    let toolName = raw
+    try {
+      toolName = decodeURIComponent(raw)
+    } catch {
+      toolName = raw
+    }
+    toolName = toolName.trim()
+    if (!toolName) throw new HttpError(400, 'toolName is required')
+    const deleted = requireApprovals().deletePolicy(toolName)
+    if (!deleted) throw new HttpError(404, 'Approval policy not found')
+    return { ok: true }
+  })
+
+  // ------------------------------ 后台 Sub-Agent 任务管理（Personal Agent P0-2） ------------------------------
+
+  const requireSubagents = (): CloudSubagentRunner => {
+    if (!deps.subagents) throw new HttpError(503, 'Subagent runner not initialized')
+    return deps.subagents
+  }
+
+  router.get('/v1/subtasks', (ctx) => {
+    requireUser(ctx)
+    const limit = Number(ctx.url.searchParams.get('limit') ?? 30)
+    return { runs: requireSubagents().list(Number.isFinite(limit) ? limit : 30) }
+  })
+
+  router.get('/v1/subtasks/:id', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Subtask id is required')
+    const run = requireSubagents().get(id)
+    if (!run) throw new HttpError(404, 'Subtask not found')
+    return { run }
+  })
+
+  router.post('/v1/subtasks/:id/cancel', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id) throw new HttpError(400, 'Subtask id is required')
+    const cancelled = requireSubagents().cancel(id)
+    if (!cancelled) throw new HttpError(409, 'Subtask is not currently running')
     return { ok: true }
   })
 

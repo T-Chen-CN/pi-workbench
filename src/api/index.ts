@@ -1122,6 +1122,19 @@ export const api = {
     fallback: () => ({ success: true, hits: [] }),
     onError: (error) => ({ success: false, hits: [], error }),
   }),
+  cloudApprovalsList: createContractApiCall(getBridge, 'cloudApprovalsList', {
+    fallback: () => ({ success: true, pending: [], policies: [] }),
+    onError: (error) => ({ success: false, pending: [], policies: [], error }),
+  }),
+  cloudApprovalsRespond: createContractApiCall(getBridge, 'cloudApprovalsRespond'),
+  cloudApprovalsSetPolicy: createContractApiCall(getBridge, 'cloudApprovalsSetPolicy'),
+  cloudApprovalsDeletePolicy: createContractApiCall(getBridge, 'cloudApprovalsDeletePolicy'),
+  cloudSubtasksList: createContractApiCall(getBridge, 'cloudSubtasksList', {
+    fallback: () => ({ success: true, runs: [] }),
+    onError: (error) => ({ success: false, runs: [], error }),
+  }),
+  cloudSubtasksGet: createContractApiCall(getBridge, 'cloudSubtasksGet'),
+  cloudSubtasksCancel: createContractApiCall(getBridge, 'cloudSubtasksCancel'),
   onCloudClientFrame: createContractEventSub(getBridge, 'onCloudClientFrame'),
   onCloudClientState: createContractEventSub(getBridge, 'onCloudClientState'),
 

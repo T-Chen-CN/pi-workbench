@@ -4,6 +4,7 @@ import {
   BookOpen,
   Clock,
   Cloud,
+  Cpu,
   FileText,
   Image as ImageIcon,
   Library,
@@ -18,6 +19,7 @@ import {
 import {
   CLOUD_ACTIVE_TASK_STATUSES,
   CLOUD_PROVIDER_PRESETS,
+  CloudApprovalCard,
   CloudAuthorizationCard,
   CloudChatComposer,
   CloudConfigForm,
@@ -29,6 +31,8 @@ import {
   CloudMemoryManager,
   CloudNoticeCard,
   CloudScheduleManager,
+  CloudSubtaskManager,
+  CloudSubtaskStrip,
   CloudTaskCard,
   CloudTraceSection,
   CloudUnitCard,
@@ -40,6 +44,8 @@ import {
   type CloudKnowledgeDocItem,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSubagentRunRow,
+  type CloudToolApprovalPolicyRow,
 } from '@pi-workbench/cloud-ui'
 import type { McpServerInput, McpServerStatus } from 'pi-bridge/mcp'
 import type { WebSearchConfigView, WebSearchProviderId } from 'pi-bridge/web-search'
@@ -239,6 +245,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const units = useCloudStore((state) => state.units)
   const devices = useCloudStore((state) => state.devices)
   const authorizations = useCloudStore((state) => state.authorizations)
+  const pendingApprovals = useCloudStore((state) => state.pendingApprovals)
+  const subagentRuns = useCloudStore((state) => state.subagentRuns)
   const notices = useCloudStore((state) => state.notices)
   const stoppingTaskIds = useCloudStore((state) => state.stoppingTaskIds)
   const agentStatus = useCloudStore((state) => state.agentStatus)
@@ -257,6 +265,8 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const editResendLast = useCloudStore((state) => state.editResendLast)
   const stopReply = useCloudStore((state) => state.stopReply)
   const stopTask = useCloudStore((state) => state.stopTask)
+  const respondApproval = useCloudStore((state) => state.respondApproval)
+  const cancelSubtask = useCloudStore((state) => state.cancelSubtask)
   const answerQuestion = useCloudStore((state) => state.answerQuestion)
   const sendTaskMessage = useCloudStore((state) => state.sendTaskMessage)
   const closeUnit = useCloudStore((state) => state.closeUnit)
@@ -265,6 +275,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const [pendingAttachments, setPendingAttachments] = useState<CloudAttachmentRow[]>([])
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const [authorizeOpen, setAuthorizeOpen] = useState(false)
+  const [subtasksOpen, setSubtasksOpen] = useState(false)
   const [schedulesOpen, setSchedulesOpen] = useState(false)
   const [knowledgeOpen, setKnowledgeOpen] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
@@ -439,6 +450,15 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
             </Button>
           )}
           {linked && (
+            <Button variant="ghost" size="sm" onClick={() => setSubtasksOpen(true)}>
+              <Cpu size={13} />
+              {t('cloudSubtasksSection')}
+              {subagentRuns.some((r) => r.status === 'running')
+                ? ` (${subagentRuns.filter((r) => r.status === 'running').length})`
+                : ''}
+            </Button>
+          )}
+          {linked && (
             <Button variant="ghost" size="sm" onClick={() => setSchedulesOpen(true)}>
               <Clock size={13} />
               {t('cloudSchedulesSection')}
@@ -547,6 +567,30 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                   })()
                 )}
               </StreamingTranscript>
+
+              {(pendingApprovals.length > 0 ||
+                subagentRuns.some((r) => r.status === 'running')) && (
+                <div className="flex flex-shrink-0 flex-col gap-2 border-t border-rule-divide bg-surface px-4 py-2">
+                  {pendingApprovals.map((approval) => (
+                    <CloudApprovalCard
+                      key={approval.requestId}
+                      approval={approval}
+                      language={language}
+                      onRespond={async (requestId, action, reason) => {
+                        await respondApproval(requestId, action, reason)
+                      }}
+                    />
+                  ))}
+                  <CloudSubtaskStrip
+                    runs={subagentRuns}
+                    language={language}
+                    onCancel={async (runId) => {
+                      await cancelSubtask(runId)
+                    }}
+                    onOpenPanel={() => setSubtasksOpen(true)}
+                  />
+                </div>
+              )}
 
               <CloudChatComposer
                 value={draft}
@@ -682,6 +726,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       </div>
 
       <AuthorizeDialog open={authorizeOpen} onClose={() => setAuthorizeOpen(false)} />
+      <CloudSubtasksModal open={subtasksOpen} onClose={() => setSubtasksOpen(false)} />
       <CloudScheduleModal open={schedulesOpen} onClose={() => setSchedulesOpen(false)} />
       <CloudKnowledgeModal open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} />
       <CloudMemoryModal open={memoryOpen} onClose={() => setMemoryOpen(false)} />
@@ -779,6 +824,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [mcpLoading, setMcpLoading] = useState(false)
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null)
+  const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
 
   const loadWebSearchConfig = useCallback(async () => {
     if (typeof api.cloudWebSearchGet !== 'function') return
@@ -804,11 +850,19 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
     if (typeof api.cloudMcpList !== 'function') return
     setMcpLoading(true)
     try {
-      const res = await api.cloudMcpList()
+      const [res, apprRes] = await Promise.all([
+        api.cloudMcpList(),
+        typeof api.cloudApprovalsList === 'function'
+          ? api.cloudApprovalsList()
+          : Promise.resolve({ success: true, pending: [], policies: [] }),
+      ])
       if (res.success) {
         setMcpServers(res.servers)
       } else if (res.error) {
         toast.error(res.error)
+      }
+      if (apprRes.success) {
+        setApprovalPolicies(apprRes.policies)
       }
       setMcpLoaded(true)
     } finally {
@@ -1047,6 +1101,25 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
             servers={mcpServers}
             loading={mcpLoading}
             busyId={mcpBusyId}
+            toolPolicies={approvalPolicies}
+            onSetToolPolicy={async (toolName, policy) => {
+              const res = await api.cloudApprovalsSetPolicy({ toolName, policy })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              await loadMcpServers()
+              return { ok: true }
+            }}
+            onDeleteToolPolicy={async (toolName) => {
+              const res = await api.cloudApprovalsDeletePolicy(toolName)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              await loadMcpServers()
+              return { ok: true }
+            }}
             onRefresh={loadMcpServers}
             onSave={async (input: McpServerInput) => {
               const res = await api.cloudMcpSave(input)
@@ -1431,6 +1504,73 @@ const CloudKnowledgeModal: React.FC<{ open: boolean; onClose: () => void }> = ({
             onSearch={async (query) => {
               const res = await api.cloudKnowledgeSearch({ query, limit: 10 })
               return res.success ? res.hits : []
+            }}
+          />
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+/** 后台轻量 Sub-Agent 任务与报告弹窗（Personal Agent P0-2） */
+const CloudSubtasksModal: React.FC<{ open: boolean; onClose: () => void }> = ({
+  open,
+  onClose,
+}) => {
+  const t = useI18nStore((state) => state.t)
+  const language = useI18nStore((state) => state.language)
+  const liveRuns = useCloudStore((state) => state.subagentRuns)
+  const cancelSubtask = useCloudStore((state) => state.cancelSubtask)
+  const [loading, setLoading] = useState(false)
+  const [fetchedRuns, setFetchedRuns] = useState<CloudSubagentRunRow[]>([])
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await api.cloudSubtasksList(30)
+      if (res.success) {
+        setFetchedRuns(res.runs)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
+
+  const mergedRuns = useMemo(() => {
+    const byId = new Map<string, CloudSubagentRunRow>()
+    for (const run of fetchedRuns) byId.set(run.id, run)
+    for (const run of liveRuns) byId.set(run.id, run)
+    return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt)
+  }, [fetchedRuns, liveRuns])
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('cloudSubtasksSection')}
+      size="lg"
+      closeLabel={t('close')}
+    >
+      {open && (
+        <div className="p-4">
+          <CloudSubtaskManager
+            runs={mergedRuns}
+            loading={loading}
+            language={language}
+            onRefresh={refresh}
+            onCancel={async (runId) => {
+              await cancelSubtask(runId)
+              await refresh()
+            }}
+            onLoadFullReport={async (runId) => {
+              const res = await api.cloudSubtasksGet(runId)
+              return res.success && res.run ? res.run : null
             }}
           />
         </div>

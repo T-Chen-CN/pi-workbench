@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto'
 import { Cron } from 'croner'
 import type {
   CloudScheduleCreator,
+  CloudScheduleExecutionMode,
   CloudScheduleKind,
   CloudScheduleRecord,
   CloudScheduleRunRecord,
@@ -32,6 +33,7 @@ export interface CreateScheduleInput {
   runAt?: number | string | null
   timezone?: string
   prompt: string
+  executionMode?: CloudScheduleExecutionMode
   enabled?: boolean
   createdBy?: CloudScheduleCreator
 }
@@ -43,6 +45,7 @@ export interface UpdateScheduleInput {
   runAt?: number | string | null
   timezone?: string
   prompt?: string
+  executionMode?: CloudScheduleExecutionMode
   enabled?: boolean
 }
 
@@ -254,6 +257,9 @@ export class CloudScheduler {
       nextRunAt = enabled ? parsedAt : null
     }
 
+    const executionMode: CloudScheduleExecutionMode =
+      input.executionMode === 'subagent' ? 'subagent' : 'main'
+
     const record: CloudScheduleRecord = {
       id: `sch-${randomBytes(4).toString('hex')}`,
       title,
@@ -262,6 +268,7 @@ export class CloudScheduler {
       runAt,
       timezone,
       prompt,
+      executionMode,
       enabled,
       lastRunAt: null,
       nextRunAt,
@@ -333,6 +340,13 @@ export class CloudScheduler {
       nextRunAt = enabled ? runAt : null
     }
 
+    const executionMode: CloudScheduleExecutionMode =
+      patch.executionMode !== undefined
+        ? patch.executionMode === 'subagent'
+          ? 'subagent'
+          : 'main'
+        : existing.executionMode
+
     const updated: CloudScheduleRecord = {
       ...existing,
       title,
@@ -341,6 +355,7 @@ export class CloudScheduler {
       runAt,
       timezone,
       prompt,
+      executionMode,
       enabled,
       nextRunAt,
       updatedAt: now,

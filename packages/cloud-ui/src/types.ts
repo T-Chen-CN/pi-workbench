@@ -191,6 +191,7 @@ export interface CloudDreamItem {
 
 export type CloudScheduleKind = 'cron' | 'once'
 export type CloudScheduleRunStatus = 'triggered' | 'completed' | 'failed' | 'skipped'
+export type CloudScheduleExecutionMode = 'main' | 'subagent'
 
 export interface CloudScheduleItem {
   id: string
@@ -200,6 +201,7 @@ export interface CloudScheduleItem {
   runAt: number | null
   timezone: string
   prompt: string
+  executionMode?: CloudScheduleExecutionMode
   enabled: boolean
   lastRunAt: number | null
   nextRunAt: number | null
@@ -228,6 +230,7 @@ export interface CloudScheduleCreateInput {
   runAt?: number | string | null
   timezone?: string
   prompt: string
+  executionMode?: CloudScheduleExecutionMode
   enabled?: boolean
 }
 
@@ -238,7 +241,54 @@ export interface CloudScheduleUpdateInput {
   runAt?: number | string | null
   timezone?: string
   prompt?: string
+  executionMode?: CloudScheduleExecutionMode
   enabled?: boolean
+}
+
+export type CloudToolApprovalPolicy = 'allow' | 'ask' | 'deny'
+export type CloudToolApprovalAction = 'allow-once' | 'allow-tool' | 'deny'
+
+export interface CloudPendingApprovalRow {
+  requestId: string
+  toolCallId: string
+  toolName: string
+  serverId?: string
+  serverName?: string
+  rawToolName?: string
+  destructive?: boolean
+  summary: string
+  argsPreview?: string
+  createdAt: number
+  expiresAt: number
+}
+
+export interface CloudToolApprovalPolicyRow {
+  toolName: string
+  policy: CloudToolApprovalPolicy
+  updatedAt: number
+}
+
+export type CloudSubagentStatusName =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface CloudSubagentRunRow {
+  id: string
+  title: string
+  status: CloudSubagentStatusName
+  currentTool?: string
+  toolCallsCount: number
+  summary?: string
+  report?: string
+  error?: string
+  knowledgeDocId?: string
+  scheduleId?: string
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
 }
 
 export interface CloudKnowledgeDocItem {
@@ -284,6 +334,8 @@ export interface CloudSessionState {
   devices: CloudDeviceRow[]
   units: CloudUnitRow[]
   authorizations: CloudAuthorizationRow[]
+  pendingApprovals: CloudPendingApprovalRow[]
+  subagentRuns: CloudSubagentRunRow[]
   notices: CloudNotice[]
   awaySummary: CloudAwaySummaryRow | null
   lastSeq: number
@@ -300,6 +352,8 @@ export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
   devices: [],
   units: [],
   authorizations: [],
+  pendingApprovals: [],
+  subagentRuns: [],
   notices: [],
   awaySummary: null,
   lastSeq: 0,

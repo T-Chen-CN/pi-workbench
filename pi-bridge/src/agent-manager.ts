@@ -6,7 +6,14 @@
  * `SessionController` 实例（并发创建去重、轮次边界工作树重建与资源回收）。
  */
 
-import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent'
+import {
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  createAgentSession,
+  type ExtensionFactory,
+} from '@earendil-works/pi-coding-agent'
 import * as path from 'path'
 import { AgentCatalogService, isPiOffline, normalizePiOfflineEnv } from './agent-catalog.js'
 import {
@@ -29,11 +36,12 @@ import {
   type SessionMode,
   type SessionPermission,
 } from './approval-policy.js'
-import { withTimeout } from './async-utils.js'
+import { withTimeout, withTimeoutResult } from './async-utils.js'
 import { ensureBashOnPath } from './environment.js'
 import { validateChatImages } from './images.js'
+import { createMcpExtension } from './mcp-extension.js'
 import { McpClientHost } from './mcp-host.js'
-import type { McpServerConfig, McpServerStatus } from './mcp-types.js'
+import type { McpServerConfig, McpServerStatus, McpToolInfo } from './mcp-types.js'
 import { writeCompactionSettings, writeModelsConfig } from './model-config.js'
 import {
   type PlanStatus,
@@ -94,6 +102,40 @@ export type {
 } from './types.js'
 export type { SessionMode }
 
+export interface EphemeralPromptProgress {
+  currentTool?: string
+  toolCallsCount: number
+}
+
+export interface EphemeralPromptOptions {
+  prompt: string
+  systemPrompt?: string
+  /** 严格允许暴露并执行的内置工具名白名单（子 Agent 不允许递归或写操作） */
+  allowedToolNames: readonly string[]
+  /** 是否同时注入当前已连接的只读 MCP 工具（仅 readOnly === true） */
+  includeReadOnlyMcp?: boolean
+  /** 附加扩展工厂（如云端只读知识库/记忆/设备查询工具与 URL 守卫） */
+  extensionFactories?: ExtensionFactory[]
+  /** 覆盖联网扩展路径；未传时复用主配置 */
+  webAccessExtensionPaths?: string[]
+  /** 单次子任务最大工具调用次数（默认 20） */
+  maxToolCalls?: number
+  /** 单次子任务超时毫秒（默认 5 分钟） */
+  timeoutMs?: number
+  /** 外部中止信号（用户停止或服务关闭） */
+  signal?: AbortSignal
+  /** 工具调用进度回调 */
+  onProgress?: (progress: EphemeralPromptProgress) => void
+}
+
+export interface EphemeralPromptResult {
+  success: boolean
+  response?: string
+  toolCallsCount: number
+  aborted?: boolean
+  error?: string
+}
+
 export class AgentManager {
   private config: AgentConfig | null = null
   private logger: AgentLogger = consoleAgentLogger
@@ -112,6 +154,7 @@ export class AgentManager {
   private lastWebAccessVersion: string | null = null
   private seedPermissions = new Map<string, SessionPermission>()
   private mcpHost: McpClientHost | null = null
+  private activeEphemeralAborts = new Set<AbortController>()
   private disposed = false
 
   private readonly catalogService = new AgentCatalogService({
@@ -1050,6 +1093,301 @@ export class AgentManager {
     return this.mcpHost?.getStatuses() ?? []
   }
 
+  getMcpTools(): McpToolInfo[] {
+    return this.mcpHost?.getTools() ?? []
+  }
+
+  getMcpToolInfo(qualifiedName: string): McpToolInfo | null {
+    return this.mcpHost?.getToolInfo(qualifiedName) ?? null
+  }
+
+  isMcpReadOnlyTool(qualifiedName: string): boolean {
+    return this.mcpHost?.isReadOnlyTool(qualifiedName) ?? false
+  }
+
+  getActiveEphemeralCount(): number {
+    return this.activeEphemeralAborts.size
+  }
+
+  /**
+   * 复用当前共享的 ModelRuntime 与 McpClientHost，在纯内存隔离会话（`SessionManager.inMemory()`）
+   * 中运行一次受限子任务。不落盘 JSONL、不污染主会话历史，并在结束时彻底释放会话。
+   */
+  async runEphemeralPrompt(options: EphemeralPromptOptions): Promise<EphemeralPromptResult> {
+    const runtime = this.modelRuntime
+    const config = this.config
+    if (this.disposed || !runtime || !config) {
+      return { success: false, toolCallsCount: 0, error: 'Agent is not initialized.' }
+    }
+    const model =
+      this.catalogService.resolveActiveModel() ??
+      runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
+    if (!model) {
+      return { success: false, toolCallsCount: 0, error: 'Active model is unavailable.' }
+    }
+
+    const combined = new AbortController()
+    this.activeEphemeralAborts.add(combined)
+    let timedOut = false
+    const timeoutMs = Math.max(5_000, options.timeoutMs ?? 5 * 60_000)
+    const timer = setTimeout(() => {
+      timedOut = true
+      combined.abort()
+    }, timeoutMs)
+    timer.unref?.()
+
+    const onExternalAbort = () => combined.abort()
+    if (options.signal) {
+      if (options.signal.aborted) {
+        combined.abort()
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+
+    let toolCallsCount = 0
+    const maxToolCalls = Math.max(1, options.maxToolCalls ?? 20)
+    const allowedSet = new Set<string>(options.allowedToolNames)
+    const readOnlyMcpNames: string[] = []
+    if (options.includeReadOnlyMcp && this.mcpHost) {
+      for (const tool of this.mcpHost.getTools()) {
+        if (tool.readOnly) {
+          allowedSet.add(tool.qualifiedName)
+          readOnlyMcpNames.push(tool.qualifiedName)
+        }
+      }
+    }
+
+    let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | null = null
+    let detachSessionAbort: (() => void) | null = null
+
+    try {
+      if (combined.signal.aborted) {
+        return {
+          success: false,
+          toolCallsCount: 0,
+          aborted: true,
+          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
+        }
+      }
+
+      const sessionManager = SessionManager.inMemory(config.workspaceDir)
+      const settingsManager = SettingsManager.create(config.workspaceDir, this.agentDir, {
+        projectTrusted: false,
+      })
+
+      const factories: ExtensionFactory[] = []
+      if (options.systemPrompt?.trim()) {
+        const extraSystem = options.systemPrompt.trim()
+        factories.push((pi) => {
+          pi.on('before_agent_start', (event: any) => ({
+            systemPrompt: event?.systemPrompt
+              ? `${String(event.systemPrompt)}\n\n${extraSystem}`
+              : extraSystem,
+          }))
+        })
+      }
+
+      // 纵深防线：即使某工具意外暴露，也在 tool_call 处强制校验白名单、步数上限与中止信号
+      factories.push((pi) => {
+        pi.on('tool_call', (event: any) => {
+          const toolName = String(event?.toolName ?? '')
+          if (combined.signal.aborted) {
+            return { block: true, reason: 'Subtask was cancelled or timed out.' }
+          }
+          if (!allowedSet.has(toolName)) {
+            return {
+              block: true,
+              reason: `Tool "${toolName}" is not permitted inside a read-only background subtask.`,
+            }
+          }
+          if (toolCallsCount >= maxToolCalls) {
+            return {
+              block: true,
+              reason: `Background subtask reached the maximum tool call budget (${maxToolCalls}). Summarize your findings now.`,
+            }
+          }
+          toolCallsCount += 1
+          try {
+            options.onProgress?.({ currentTool: toolName, toolCallsCount })
+          } catch {
+            // ignore progress listener errors
+          }
+          return undefined
+        })
+      })
+
+      if (readOnlyMcpNames.length > 0 && this.mcpHost) {
+        factories.push(createMcpExtension(this.mcpHost))
+      }
+      for (const factory of options.extensionFactories ?? []) {
+        factories.push(factory)
+      }
+
+      const webPaths = options.webAccessExtensionPaths ?? config.webAccessExtensionPaths
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: config.workspaceDir,
+        agentDir: this.agentDir,
+        settingsManager,
+        noExtensions: true,
+        additionalExtensionPaths: webPaths?.length ? webPaths : undefined,
+        extensionFactories: factories,
+      })
+      await resourceLoader.reload()
+
+      const sessionPromise = createAgentSession({
+        cwd: config.workspaceDir,
+        agentDir: this.agentDir,
+        modelRuntime: runtime,
+        model,
+        sessionManager,
+        settingsManager,
+        resourceLoader,
+      })
+      const created = await withTimeoutResult(
+        sessionPromise,
+        INIT_TIMEOUT_MS,
+        'Ephemeral subtask session creation',
+        this.logger
+      )
+      if (!created) {
+        void sessionPromise
+          .then((late) => {
+            try {
+              late.session?.dispose()
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => undefined)
+        return {
+          success: false,
+          toolCallsCount,
+          error: `Subtask session creation timed out after ${INIT_TIMEOUT_MS}ms`,
+        }
+      }
+      session = created.value.session
+
+      if (typeof session.bindExtensions === 'function') {
+        await session.bindExtensions({
+          onError: (err) => {
+            this.logger.warn(
+              `[Agent Manager] Ephemeral extension error (${err.extensionPath}/${err.event}):`,
+              err.error
+            )
+          },
+        })
+      }
+
+      const registeredNames = session
+        .getAllTools()
+        .filter((tool) => tool.exposure !== 'hidden')
+        .map((tool) => tool.name)
+      const activeToolNames = registeredNames.filter((name) => allowedSet.has(name))
+      session.setActiveToolsByName(activeToolNames)
+
+      const abortSession = () => {
+        if (!session) return
+        void Promise.resolve(session.abort()).catch(() => undefined)
+      }
+      if (combined.signal.aborted) {
+        abortSession()
+        return {
+          success: false,
+          toolCallsCount,
+          aborted: true,
+          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
+        }
+      }
+      combined.signal.addEventListener('abort', abortSession, { once: true })
+      detachSessionAbort = () => combined.signal.removeEventListener('abort', abortSession)
+
+      await session.prompt(options.prompt)
+
+      if (combined.signal.aborted) {
+        return {
+          success: false,
+          toolCallsCount,
+          aborted: true,
+          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
+        }
+      }
+
+      const messages = session.messages ?? []
+      let lastAssistant: any = null
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if ((messages[i] as any)?.role === 'assistant') {
+          lastAssistant = messages[i]
+          break
+        }
+      }
+      if (!lastAssistant) {
+        return {
+          success: false,
+          toolCallsCount,
+          error: 'Background subtask produced no response.',
+        }
+      }
+      if (lastAssistant.stopReason === 'aborted') {
+        return {
+          success: false,
+          toolCallsCount,
+          aborted: true,
+          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
+        }
+      }
+      if (lastAssistant.stopReason === 'error') {
+        return {
+          success: false,
+          toolCallsCount,
+          error: String(lastAssistant.errorMessage || 'Background subtask failed.'),
+        }
+      }
+      let responseText = ''
+      if (typeof lastAssistant.content === 'string') {
+        responseText = lastAssistant.content
+      } else if (Array.isArray(lastAssistant.content)) {
+        responseText = lastAssistant.content
+          .filter((part: any) => part?.type === 'text')
+          .map((part: any) => String(part.text ?? ''))
+          .join('\n')
+      }
+      return {
+        success: true,
+        response: responseText.trim(),
+        toolCallsCount,
+      }
+    } catch (error) {
+      if (combined.signal.aborted) {
+        return {
+          success: false,
+          toolCallsCount,
+          aborted: true,
+          error: timedOut ? 'Subtask timed out.' : 'Subtask was cancelled.',
+        }
+      }
+      return {
+        success: false,
+        toolCallsCount,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    } finally {
+      clearTimeout(timer)
+      detachSessionAbort?.()
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort)
+      }
+      this.activeEphemeralAborts.delete(combined)
+      if (session) {
+        try {
+          session.dispose()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   async refreshMcpServers(servers: McpServerConfig[]): Promise<McpServerStatus[]> {
     if (this.disposed) return []
     if (!this.mcpHost) {
@@ -1085,6 +1423,10 @@ export class AgentManager {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    for (const controller of this.activeEphemeralAborts) {
+      controller.abort()
+    }
+    this.activeEphemeralAborts.clear()
     const inflight = [...this.creatingControllers.values(), ...this.rebindingPromises.values()]
     if (inflight.length > 0) await Promise.allSettled(inflight)
     await this.disposeAllControllers()

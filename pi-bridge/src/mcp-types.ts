@@ -33,6 +33,10 @@ export interface McpToolInfo {
   qualifiedName: string
   description?: string
   readOnly: boolean
+  /** MCP annotations.destructiveHint === true 时置 true，用于审批卡危险警示 */
+  destructive?: boolean
+  /** MCP annotations.openWorldHint === true 时置 true */
+  openWorld?: boolean
   inputSchema: Record<string, unknown>
 }
 

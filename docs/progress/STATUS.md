@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 4 项核心能力全面收口：Node 24 `node:sqlite` (WAL) v5 关系化索引 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库入库 + `pi-web-access` 云端/派活只读联网搜索 + 主动记忆工具 + `croner` 定时唤醒与 `/v1/reminders` + 对话 `retry`/`edit_resend` 回退 + 多模态附件与双端 `@pi-workbench/cloud-ui` 共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力与 P0 底座收口：Node 24 `node:sqlite` (WAL) v6 关系化索引 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent 入库 + `pi-web-access` 云端/派活只读联网 + 外部写操作分级审批闸门 + 同进程 `inMemory` 后台只读 Sub-Agent（联动定时任务）+ `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Personal Agent P0 · 分级审批闸门与后台轻量 Sub-Agent（2026-11-30）**：零新增 npm 依赖，SQLite 升级至 Schema v6（`tool_approval_policies` / `subagent_runs` / `schedules.execution_mode`），WS v1 新增 `tool-approval` 与 `subagents` 能力——① 基于 `pi-bridge` MCP 注解（`readOnlyHint` + `destructiveHint`）与 `CloudApprovalBroker` 实现非只读外部 MCP 工具确认卡（5 分钟超时 fail-closed、多端同步消卡、精确到单工具持久化信任与 MCP 设置页逐工具覆盖、非交互定时/后台轮次零阻塞拒绝、`/v1/approvals*` REST 与共享 `CloudApprovalCard`）；② 基于 Pi SDK `SessionManager.inMemory()` 在 `AgentManager.runEphemeralPrompt` 与 `CloudSubagentRunner` 落地同进程纯内存隔离后台 Sub-Agent（纯只读 + Depth=1 防递归 + 3 并发上限 + 20 步/5 分钟护栏 + 长报告自动归档 FTS5 知识库 + `subagent-event` 异步唤醒主会话 + 定时任务 `executionMode: 'subagent'` 模式 + `/v1/subtasks*` REST 与共享 `CloudSubtaskStrip`/`CloudSubtaskManager`）。
 
 - **Cloud Personal Agent 全面进化（2026-11-30）**：在既有云端调度与 MCP 基础上补齐 4 项个人助理核心能力——① 抽离 `pi-bridge/web-search`，在云端（VPS 加固 + URL 纵深守卫 + `/v1/web-search` + `CloudWebSearchForm`）与桌面端派活工单（Option B 复用本地配置）复用 `pi-web-access` 只读联网搜索；② 为云端 Agent 暴露 `remember`/`search_memories`/`forget_memory` 主动记忆工具（保护手工记忆）；③ 引入 `croner` 与 SQLite Schema v4（`schedules`/`schedule_runs`）落地持久化定时任务与提醒唤醒引擎（5 分钟频率下限、50 条启用上限、15 分钟重启宽限补跑、`/v1/schedules*` 与 `/v1/reminders`、4 个调度工具与 `CloudScheduleManager`）；④ 落地云端对话 `retry`/`edit_resend` 分支回退（`BoundedLog.invalidateHistory` + 全客户端快照同步）、多模态附件上传（`/v1/attachments*`、魔数核验与不可信文档 XML 隔离）及基于 `pi-bridge/documents`（`fflate`/`saxes` + 云端 `unpdf`）与 SQLite Schema v5 FTS5 `trigram`（含短词 `LIKE` 回退）的个人知识库（`/v1/knowledge*`、`search_knowledge`/`read_knowledge_doc`、`CloudKnowledgeManager`、`CloudChatComposer`）。
 

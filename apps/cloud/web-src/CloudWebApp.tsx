@@ -21,10 +21,13 @@ import {
 import {
   Button,
   Caption,
+  CloudApprovalCard,
   CloudChatComposer,
   CloudKnowledgeManager,
   CloudMcpManager,
   CloudScheduleManager,
+  CloudSubtaskManager,
+  CloudSubtaskStrip,
   CloudWebSearchForm,
   CloudTraceSection,
   DataText,
@@ -39,6 +42,8 @@ import {
   type CloudKnowledgeSearchHitItem,
   type CloudScheduleItem,
   type CloudScheduleRunItem,
+  type CloudSubagentRunRow,
+  type CloudToolApprovalPolicyRow,
 } from '@pi-workbench/cloud-ui'
 import type { McpServerInput, McpServerStatus, McpTestResult } from 'pi-bridge/mcp'
 import type { WebSearchConfigView } from 'pi-bridge/web-search'
@@ -89,6 +94,7 @@ const FALLBACK_WEB_VERSION =
 const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'chat', labelKey: 'cloudWebTabChat' },
   { id: 'tasks', labelKey: 'cloudWebTabTasks' },
+  { id: 'subtasks', labelKey: 'cloudSubtasksSection' },
   { id: 'schedules', labelKey: 'cloudSchedulesSection' },
   { id: 'knowledge', labelKey: 'cloudKnowledgeSection' },
   { id: 'devices', labelKey: 'cloudWebTabDevices' },
@@ -521,6 +527,8 @@ export const CloudWebApp: React.FC = () => {
   const [mcpBusy, setMcpBusy] = useState(false)
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpMutatingId, setMcpMutatingId] = useState<string | null>(null)
+  const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
+  const [subtasksBusy, setSubtasksBusy] = useState(false)
 
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -711,13 +719,32 @@ export const CloudWebApp: React.FC = () => {
   const loadMcpServers = useCallback(async () => {
     setMcpBusy(true)
     try {
-      const res = await request<{ servers?: McpServerStatus[] }>('GET', '/v1/mcp')
-      if (res.ok && Array.isArray(res.payload?.servers)) {
-        setMcpServers(res.payload.servers)
+      const [mcpRes, apprRes] = await Promise.all([
+        request<{ servers?: McpServerStatus[] }>('GET', '/v1/mcp'),
+        request<{ policies?: CloudToolApprovalPolicyRow[] }>('GET', '/v1/approvals'),
+      ])
+      if (mcpRes.ok && Array.isArray(mcpRes.payload?.servers)) {
+        setMcpServers(mcpRes.payload.servers)
+      }
+      if (apprRes.ok && Array.isArray(apprRes.payload?.policies)) {
+        setApprovalPolicies(apprRes.payload.policies)
       }
       setMcpLoaded(true)
     } finally {
       setMcpBusy(false)
+    }
+  }, [request])
+
+  const loadSubtasks = useCallback(async () => {
+    setSubtasksBusy(true)
+    try {
+      const res = await request<{ runs?: CloudSubagentRunRow[] }>('GET', '/v1/subtasks?limit=30')
+      if (res.ok && Array.isArray(res.payload?.runs)) {
+        const runs = res.payload.runs
+        setSession((prev) => ({ ...prev, subagentRuns: runs }))
+      }
+    } finally {
+      setSubtasksBusy(false)
     }
   }, [request])
 
@@ -1058,18 +1085,24 @@ export const CloudWebApp: React.FC = () => {
           >
             {TAB_KEYS.map((item) => {
               const tabLabel = t(item.labelKey)
+              const runningSubtasksCount = session.subagentRuns.filter(
+                (r) => r.status === 'running'
+              ).length
+              const labelWithBadge =
+                item.id === 'chat' && session.unreadCount > 0
+                  ? `${tabLabel} (${session.unreadCount})`
+                  : item.id === 'subtasks' && runningSubtasksCount > 0
+                    ? `${tabLabel} (${runningSubtasksCount})`
+                    : tabLabel
               return (
                 <Tab
                   key={item.id}
                   active={tab === item.id}
-                  label={
-                    item.id === 'chat' && session.unreadCount > 0
-                      ? `${tabLabel} (${session.unreadCount})`
-                      : tabLabel
-                  }
+                  label={labelWithBadge}
                   onSelect={() => {
                     setTab(item.id)
                     if (item.id === 'chat' && session.unreadCount > 0) markRead()
+                    if (item.id === 'subtasks') void loadSubtasks()
                   }}
                 />
               )
@@ -1223,6 +1256,38 @@ export const CloudWebApp: React.FC = () => {
                   })()
                 )}
               </StreamingTranscript>
+
+              {(session.pendingApprovals.length > 0 ||
+                session.subagentRuns.some((r) => r.status === 'running')) && (
+                <div className="safe-x flex flex-shrink-0 flex-col gap-2 border-t border-rule-divide bg-surface px-3 py-2">
+                  {session.pendingApprovals.map((approval) => (
+                    <CloudApprovalCard
+                      key={approval.requestId}
+                      approval={approval}
+                      language={language}
+                      onRespond={(requestId, action, reason) => {
+                        sendFrame({
+                          type: 'approval_response',
+                          requestId,
+                          action,
+                          ...(reason ? { reason } : {}),
+                        })
+                      }}
+                    />
+                  ))}
+                  <CloudSubtaskStrip
+                    runs={session.subagentRuns}
+                    language={language}
+                    onCancel={(runId) => {
+                      sendFrame({ type: 'cancel_subtask', runId })
+                    }}
+                    onOpenPanel={() => {
+                      setTab('subtasks')
+                      void loadSubtasks()
+                    }}
+                  />
+                </div>
+              )}
 
               <CloudChatComposer
                 className="composer safe-x flex-shrink-0 border-t border-rule-divide bg-panel"
@@ -1405,6 +1470,24 @@ export const CloudWebApp: React.FC = () => {
                     <NoticeCard notices={session.notices} language={language} />
                   </div>
                 </>
+              )}
+              {tab === 'subtasks' && (
+                <CloudSubtaskManager
+                  runs={session.subagentRuns}
+                  loading={subtasksBusy}
+                  language={language}
+                  onRefresh={loadSubtasks}
+                  onCancel={(runId) => {
+                    sendFrame({ type: 'cancel_subtask', runId })
+                  }}
+                  onLoadFullReport={async (runId) => {
+                    const res = await request<{ run?: CloudSubagentRunRow }>(
+                      'GET',
+                      `/v1/subtasks/${encodeURIComponent(runId)}`
+                    )
+                    return res.ok && res.payload?.run ? res.payload.run : null
+                  }}
+                />
               )}
               {tab === 'schedules' && (
                 <CloudScheduleManager
@@ -1598,6 +1681,29 @@ export const CloudWebApp: React.FC = () => {
                     servers={mcpServers}
                     loading={mcpBusy}
                     busyId={mcpMutatingId}
+                    toolPolicies={approvalPolicies}
+                    onSetToolPolicy={async (toolName, policy) => {
+                      const res = await request<{
+                        policy?: CloudToolApprovalPolicyRow
+                        error?: string
+                      }>('PUT', '/v1/approvals/policies', { toolName, policy })
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      await loadMcpServers()
+                      return { ok: true }
+                    }}
+                    onDeleteToolPolicy={async (toolName) => {
+                      const res = await request<{ ok?: boolean; error?: string }>(
+                        'DELETE',
+                        `/v1/approvals/policies/${encodeURIComponent(toolName)}`
+                      )
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      await loadMcpServers()
+                      return { ok: true }
+                    }}
                     onRefresh={loadMcpServers}
                     onSave={async (input: McpServerInput) => {
                       const targetId = input.id?.trim()

@@ -411,9 +411,10 @@ export interface CloudWebSearchSaveResult {
   error?: string
 }
 
-/** 云端定时任务与提醒记录契约（Personal Agent M2a） */
+/** 云端定时任务与提醒记录契约（Personal Agent M2a + P0 executionMode） */
 export type CloudScheduleKindContract = 'cron' | 'once'
 export type CloudScheduleRunStatusContract = 'triggered' | 'completed' | 'failed' | 'skipped'
+export type CloudScheduleExecutionModeContract = 'main' | 'subagent'
 
 export interface CloudScheduleItemContract {
   id: string
@@ -423,6 +424,7 @@ export interface CloudScheduleItemContract {
   runAt: number | null
   timezone: string
   prompt: string
+  executionMode?: CloudScheduleExecutionModeContract
   enabled: boolean
   lastRunAt: number | null
   nextRunAt: number | null
@@ -451,6 +453,7 @@ export interface CloudScheduleCreateInputContract {
   runAt?: number | string | null
   timezone?: string
   prompt: string
+  executionMode?: CloudScheduleExecutionModeContract
   enabled?: boolean
 }
 
@@ -462,6 +465,7 @@ export interface CloudScheduleUpdateInputContract {
   runAt?: number | string | null
   timezone?: string
   prompt?: string
+  executionMode?: CloudScheduleExecutionModeContract
   enabled?: boolean
 }
 
@@ -522,6 +526,53 @@ export interface CloudKnowledgeUploadInputContract {
   tags?: string[]
 }
 
+/** 云端分级审批与后台 Sub-Agent 契约（Personal Agent P0） */
+export type CloudToolApprovalPolicyContract = 'allow' | 'ask' | 'deny'
+export type CloudToolApprovalActionContract = 'allow-once' | 'allow-tool' | 'deny'
+
+export interface CloudPendingApprovalContract {
+  requestId: string
+  toolCallId: string
+  toolName: string
+  serverId?: string
+  serverName?: string
+  rawToolName?: string
+  destructive?: boolean
+  summary: string
+  argsPreview?: string
+  createdAt: number
+  expiresAt: number
+}
+
+export interface CloudToolApprovalPolicyItemContract {
+  toolName: string
+  policy: CloudToolApprovalPolicyContract
+  updatedAt: number
+}
+
+export type CloudSubagentStatusContract =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface CloudSubagentRunItemContract {
+  id: string
+  title: string
+  status: CloudSubagentStatusContract
+  currentTool?: string
+  toolCallsCount: number
+  summary?: string
+  report?: string
+  error?: string
+  knowledgeDocId?: string
+  scheduleId?: string
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+}
+
 /** 客户端通道状态（与 electron/cloud/client-link.ts 的 CloudClientState 对应） */
 export type CloudClientState =
   | { status: 'closed' }
@@ -548,6 +599,15 @@ export type CloudClientOutgoingFrame =
   | { type: 'mark_read'; seq?: number; at?: number }
   /** C-03d：向运行中或待回答工单发送追加指令 / 回复 */
   | { type: 'task_message'; taskId: string; text: string; at?: number }
+  /** P0-1：响应云端工具审批请求 */
+  | {
+      type: 'approval_response'
+      requestId: string
+      action: CloudToolApprovalActionContract
+      reason?: string
+    }
+  /** P0-2：中止运行中的后台 Sub-Agent 任务 */
+  | { type: 'cancel_subtask'; runId: string }
   | { type: 'ack'; seq: number }
   | { type: 'ping'; at: number }
 
@@ -1786,6 +1846,13 @@ export const IPC_INVOKE_CHANNELS = {
   cloudKnowledgeUpload: 'cloud:knowledge:upload',
   cloudKnowledgeDelete: 'cloud:knowledge:delete',
   cloudKnowledgeSearch: 'cloud:knowledge:search',
+  cloudApprovalsList: 'cloud:approvals:list',
+  cloudApprovalsRespond: 'cloud:approvals:respond',
+  cloudApprovalsSetPolicy: 'cloud:approvals:setPolicy',
+  cloudApprovalsDeletePolicy: 'cloud:approvals:deletePolicy',
+  cloudSubtasksList: 'cloud:subtasks:list',
+  cloudSubtasksGet: 'cloud:subtasks:get',
+  cloudSubtasksCancel: 'cloud:subtasks:cancel',
 
   // 工作台插件
   pluginsList: 'plugins:list',
@@ -2342,6 +2409,39 @@ export interface IpcInvokeContract {
     args: [input: { query: string; tag?: string; limit?: number }]
     result: { success: boolean; hits: CloudKnowledgeSearchHitContract[]; error?: string }
   }
+  'cloud:approvals:list': {
+    args: []
+    result: {
+      success: boolean
+      pending: CloudPendingApprovalContract[]
+      policies: CloudToolApprovalPolicyItemContract[]
+      error?: string
+    }
+  }
+  'cloud:approvals:respond': {
+    args: [input: { requestId: string; action: CloudToolApprovalActionContract; reason?: string }]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:approvals:setPolicy': {
+    args: [input: { toolName: string; policy: CloudToolApprovalPolicyContract }]
+    result: { success: boolean; policy?: CloudToolApprovalPolicyItemContract; error?: string }
+  }
+  'cloud:approvals:deletePolicy': {
+    args: [toolName: string]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:subtasks:list': {
+    args: [limit?: number]
+    result: { success: boolean; runs: CloudSubagentRunItemContract[]; error?: string }
+  }
+  'cloud:subtasks:get': {
+    args: [runId: string]
+    result: { success: boolean; run?: CloudSubagentRunItemContract; error?: string }
+  }
+  'cloud:subtasks:cancel': {
+    args: [runId: string]
+    result: { success: boolean; error?: string }
+  }
 
   // 工作台插件
   'plugins:list': { args: [workspaceDir: string]; result: PluginsListResult }
@@ -2768,6 +2868,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         runAt: z.union([z.number().finite(), z.string().max(64)]).nullable().optional(),
         timezone: z.string().max(64).optional(),
         prompt: z.string().min(1).max(4000),
+        executionMode: z.enum(['main', 'subagent']).optional(),
         enabled: z.boolean().optional(),
       }),
     ]),
@@ -2780,6 +2881,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         runAt: z.union([z.number().finite(), z.string().max(64)]).nullable().optional(),
         timezone: z.string().max(64).optional(),
         prompt: z.string().min(1).max(4000).optional(),
+        executionMode: z.enum(['main', 'subagent']).optional(),
         enabled: z.boolean().optional(),
       }),
     ]),
@@ -2809,6 +2911,22 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:knowledge:delete': z.tuple([z.string().min(1).max(64)]),
+    'cloud:approvals:respond': z.tuple([
+      z.object({
+        requestId: z.string().min(1).max(128),
+        action: z.enum(['allow-once', 'allow-tool', 'deny']),
+        reason: z.string().max(500).optional(),
+      }),
+    ]),
+    'cloud:approvals:setPolicy': z.tuple([
+      z.object({
+        toolName: z.string().min(1).max(256),
+        policy: z.enum(['allow', 'ask', 'deny']),
+      }),
+    ]),
+    'cloud:approvals:deletePolicy': z.tuple([z.string().min(1).max(256)]),
+    'cloud:subtasks:get': z.tuple([z.string().min(1).max(64)]),
+    'cloud:subtasks:cancel': z.tuple([z.string().min(1).max(64)]),
   }
 }
 
