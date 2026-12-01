@@ -168,7 +168,9 @@ afterEach(async () => {
   await manager.dispose()
   if (savedOffline === undefined) delete process.env.PI_OFFLINE
   else process.env.PI_OFFLINE = savedOffline
-  await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+  await fs
+    .rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    .catch(() => undefined)
 })
 
 describe('PI_OFFLINE 门禁', () => {
@@ -353,10 +355,26 @@ describe('AgentManager 生命周期与并发修复', () => {
           finishCompact = resolve
         })
     )
-    await manager.initialize(makeConfig())
+    const rootChanges: string[] = []
+    await manager.initialize(
+      makeConfig({
+        onSessionRootChanged: (_sid, nextRoot) => {
+          rootChanges.push(nextRoot)
+        },
+      })
+    )
+
+    const waitForCondition = async (check: () => boolean, label: string) => {
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        if (check()) return
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      throw new Error(`Timed out waiting for ${label}`)
+    }
 
     const compacting = manager.compactContext('s1')
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await waitForCondition(() => session.compact.mock.calls.length > 0, 'compact start')
 
     const targetRoot = path.join(workspaceDir, 'wt-1')
     const duringCompact = await manager.requestSessionRoot('s1', targetRoot)
@@ -364,15 +382,16 @@ describe('AgentManager 生命周期与并发修复', () => {
 
     finishCompact({ summary: 's', firstKeptEntryId: 'e', tokensBefore: 10, estimatedTokensAfter: 5 })
     await compacting
-    // 等压缩收尾后异步派发的 applyPendingRoot 落定
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    // 必须等压缩收尾后异步派发的 applyPendingRoot 重绑并挂好新订阅，再发 agent_start
+    await waitForCondition(() => rootChanges.includes(targetRoot), 'wt-1 root applied')
 
     // 另测 sdkStreaming 忙碌分支
     session.emit({ type: 'agent_start' })
-    const duringStream = await manager.requestSessionRoot('s1', path.join(workspaceDir, 'wt-2'))
+    const secondRoot = path.join(workspaceDir, 'wt-2')
+    const duringStream = await manager.requestSessionRoot('s1', secondRoot)
     expect(duringStream).toEqual({ success: true, scheduled: true })
     session.emit({ type: 'agent_settled', aborted: false })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await waitForCondition(() => rootChanges.includes(secondRoot), 'wt-2 root applied')
   })
 
   it('rejectPlan 在会话忙碌时拒绝执行', async () => {

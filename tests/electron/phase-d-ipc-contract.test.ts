@@ -495,7 +495,10 @@ describe('Phase D2-A · Single-Source IPC Contract', () => {
 
     // 触发 Vite httpServer close 事件，应释放全部 Agent 并清空内部映射
     httpServer.emit('close')
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    const disposeDeadline = Date.now() + 2_000
+    while (Date.now() < disposeDeadline && disposedWorkspaces.length < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
     expect(disposedWorkspaces.sort()).toEqual([path.resolve(wsA), path.resolve(wsB)].sort())
 
     // 关闭后再次请求 chat 应返回未初始化，证明 Map 已清空

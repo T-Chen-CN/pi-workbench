@@ -601,7 +601,10 @@ describe('SessionController turn state machine & lifecycle', () => {
     expect(controller.hasPendingRoot()).toBe(true)
     session.emit({ type: 'agent_settled', aborted: false })
     expect(onAgentSettled).toHaveBeenCalledWith('s-ctrl')
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    const rootDeadline = Date.now() + 2_000
+    while (Date.now() < rootDeadline && onPendingRootReady.mock.calls.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
     expect(onPendingRootReady).toHaveBeenCalledWith(controller)
 
     expect(AgentRuntimeHost).toBe(AgentManager)

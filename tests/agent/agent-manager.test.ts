@@ -1760,7 +1760,8 @@ describe('AgentManager sessions', () => {
 
     await manager.initialize(makeConfig({ onSessionTitle }))
     for (const message of ['a', 'b', 'c', 'd']) await manager.chat(message)
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await until(() => fetchMock.mock.calls.length === 3)
+    await new Promise((resolve) => setTimeout(resolve, 30))
 
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(onSessionTitle).not.toHaveBeenCalled()

@@ -12,7 +12,9 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  await fs.rm(tmpRoot, { recursive: true, force: true })
+  await fs
+    .rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    .catch(() => undefined)
 })
 
 describe('SessionExtrasStore', () => {
@@ -45,8 +47,17 @@ describe('SessionExtrasStore', () => {
     )
 
     await store.load('legacy')
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    const raw = JSON.parse(await fs.readFile(target, 'utf-8'))
+    const deadline = Date.now() + 2_000
+    let raw: Record<string, unknown> = {}
+    while (Date.now() < deadline) {
+      try {
+        raw = JSON.parse(await fs.readFile(target, 'utf-8')) as Record<string, unknown>
+        if (!('toolEdits' in raw)) break
+      } catch {
+        // atomic rename in progress
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
     expect(raw).not.toHaveProperty('toolEdits')
   })
 

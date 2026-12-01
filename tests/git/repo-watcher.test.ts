@@ -42,7 +42,9 @@ describe('RepoWatcher', () => {
   })
 
   afterEach(async () => {
-    await fs.rm(workspace, { recursive: true, force: true })
+    await fs
+      .rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      .catch(() => undefined)
   })
 
   it('reports refs when a commit lands', async () => {
