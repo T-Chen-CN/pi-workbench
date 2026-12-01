@@ -50,7 +50,7 @@ import {
 } from './approval-policy.js'
 import { withTimeout, withTimeoutResult } from './async-utils.js'
 import { createCompactHookExtension } from './compact-hook-extension.js'
-import { validateChatImages } from './images.js'
+import { validateChatImages, type ChatImageInput } from './images.js'
 import { createMcpExtension } from './mcp-extension.js'
 import type { McpClientHost } from './mcp-host.js'
 import { computeCompactionThresholds } from './model-config.js'
@@ -1233,7 +1233,14 @@ export class SessionController {
 
   async rewindToLastUser(
     newText?: string
-  ): Promise<{ success: boolean; text?: string; context?: MessageContext; error?: string }> {
+  ): Promise<{
+    success: boolean
+    text?: string
+    rawText?: string
+    context?: MessageContext
+    images?: ChatImageInput[]
+    error?: string
+  }> {
     try {
       if (this.isBusy()) {
         return { success: false, error: 'Session is running; stop it before retrying.' }
@@ -1247,14 +1254,37 @@ export class SessionController {
         return { success: false, error: 'No user message to retry.' }
       }
       const raw = toMessageText(last.message)
+      const rawContent = (last.message as { content?: unknown }).content
+      const images: ChatImageInput[] = Array.isArray(rawContent)
+        ? rawContent
+            .filter(
+              (part): part is { type: 'image'; data: string; mimeType?: string } =>
+                Boolean(part) &&
+                typeof part === 'object' &&
+                (part as { type?: unknown }).type === 'image' &&
+                typeof (part as { data?: unknown }).data === 'string' &&
+                (part as { data: string }).data.length > 0
+            )
+            .map((part) => ({
+              data: part.data,
+              mimeType: typeof part.mimeType === 'string' && part.mimeType ? part.mimeType : 'image/png',
+            }))
+        : []
       const result = await this.runtime.session.navigateTree(last.id, { summarize: false })
       if (result.cancelled) {
         return { success: false, error: 'Rewind was cancelled.' }
       }
-      // 正文去掉内部上下文块；引用 / 附件单独交回，由渲染层重新打包（重发不丢引用）
-      const text = (newText ?? stripContextBlock(raw)).trim()
+      // 正文去掉内部上下文块；引用 / 图片附件单独交回，由调用方重新打包（重发不丢引用与原图）
+      const originalStripped = stripContextBlock(raw).trim()
+      const text = (newText ?? originalStripped).trim()
       const context = parseContextBlock(raw)
-      return { success: true, text, ...(context ? { context } : {}) }
+      return {
+        success: true,
+        text,
+        rawText: originalStripped,
+        ...(context ? { context } : {}),
+        ...(images.length > 0 ? { images } : {}),
+      }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
     }

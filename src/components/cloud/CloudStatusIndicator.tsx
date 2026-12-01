@@ -42,9 +42,16 @@ export const CloudStatusIndicator: React.FC<{ onOpen: () => void }> = ({ onOpen 
   const tasks = useCloudStore((store) => store.tasks)
   const devices = useCloudStore((store) => store.devices)
   const unreadCount = useCloudStore((store) => store.unreadCount)
+  const pendingApprovals = useCloudStore((store) => store.pendingApprovals)
+  const subagentRuns = useCloudStore((store) => store.subagentRuns)
   const stoppingTaskIds = useCloudStore((store) => store.stoppingTaskIds)
   const stopTask = useCloudStore((store) => store.stopTask)
   const init = useCloudStore((store) => store.init)
+
+  const runningSubagentCount = useMemo(
+    () => subagentRuns.filter((run) => run.status === 'running').length,
+    [subagentRuns]
+  )
 
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -203,6 +210,35 @@ export const CloudStatusIndicator: React.FC<{ onOpen: () => void }> = ({ onOpen 
           {linked && pending > 0 && (
             <span className="text-ink-muted">{t('cloudPendingFrames', { count: pending })}</span>
           )}
+        </button>
+      )}
+
+      {linked && pendingApprovals.length > 0 && (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="rounded-sm bg-danger/10 px-1.5 py-0.5 tabular-nums text-danger transition-colors hover:bg-danger/20"
+          title={t('cloudPendingApprovalsBanner', { count: pendingApprovals.length })}
+        >
+          {t('cloudStatusApprovals', { count: pendingApprovals.length })}
+        </button>
+      )}
+      {linked && runningSubagentCount > 0 && (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="tabular-nums text-accent transition-colors hover:underline"
+        >
+          {t('cloudStatusSubtasks', { count: runningSubagentCount })}
+        </button>
+      )}
+      {linked && (single || multiLatest) && unreadCount > 0 && (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="tabular-nums text-accent transition-colors hover:underline"
+        >
+          {t('cloudUnreadCount', { count: unreadCount })}
         </button>
       )}
 

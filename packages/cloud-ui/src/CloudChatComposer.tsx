@@ -19,6 +19,8 @@ export interface CloudChatComposerProps {
   agentStatusText?: string
   /** 待发送的已上传附件列表 */
   attachments?: CloudAttachmentRow[]
+  /** 可选图片缩略图解析器（Web 传同源 URL，桌面传主进程代理 DataURL） */
+  resolveAttachmentThumbUrl?: (attachment: CloudAttachmentRow) => string | undefined
   uploadingAttachments?: boolean
   onSelectFiles?: (files: File[]) => void | Promise<void>
   onRemoveAttachment?: (attachmentId: string) => void
@@ -48,6 +50,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   agentStatus = 'idle',
   agentStatusText,
   attachments = [],
+  resolveAttachmentThumbUrl,
   uploadingAttachments = false,
   onSelectFiles,
   onRemoveAttachment,
@@ -91,31 +94,40 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
       <div className={innerClassName}>
         {attachments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {attachments.map((att) => (
-              <span
-                key={att.id}
-                className="inline-flex max-w-[220px] items-center gap-1.5 rounded border border-rule-divide bg-surface px-2 py-0.5 type-caption text-ink"
-              >
-                {att.kind === 'image' ? (
-                  <ImageIcon size={12} className="flex-shrink-0 text-accent" aria-hidden="true" />
-                ) : (
-                  <FileText size={12} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
-                )}
-                <span className="truncate" title={att.filename}>
-                  {att.filename}
+            {attachments.map((att) => {
+              const thumbUrl = att.kind === 'image' ? resolveAttachmentThumbUrl?.(att) : undefined
+              return (
+                <span
+                  key={att.id}
+                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded border border-rule-divide bg-surface px-2 py-0.5 type-caption text-ink"
+                >
+                  {thumbUrl ? (
+                    <img
+                      src={thumbUrl}
+                      alt={att.filename}
+                      className="h-5 w-5 flex-shrink-0 rounded-sm object-cover"
+                    />
+                  ) : att.kind === 'image' ? (
+                    <ImageIcon size={12} className="flex-shrink-0 text-accent" aria-hidden="true" />
+                  ) : (
+                    <FileText size={12} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
+                  )}
+                  <span className="truncate" title={att.filename}>
+                    {att.filename}
+                  </span>
+                  {onRemoveAttachment && (
+                    <button
+                      type="button"
+                      aria-label={translate(language, 'cloudRemoveAttachment')}
+                      onClick={() => onRemoveAttachment(att.id)}
+                      className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm text-ink-muted hover:bg-hover hover:text-ink"
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  )}
                 </span>
-                {onRemoveAttachment && (
-                  <button
-                    type="button"
-                    aria-label={translate(language, 'cloudRemoveAttachment')}
-                    onClick={() => onRemoveAttachment(att.id)}
-                    className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm text-ink-muted hover:bg-hover hover:text-ink"
-                  >
-                    <X size={11} aria-hidden="true" />
-                  </button>
-                )}
-              </span>
-            ))}
+              )
+            })}
           </div>
         )}
 

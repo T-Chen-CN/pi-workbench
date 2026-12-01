@@ -98,16 +98,24 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [deleteMemories, setDeleteMemories] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const initializedKeyRef = useRef<string | null>(null)
+  const dirtyRef = useRef(false)
 
   useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null
+      dirtyRef.current = false
       return
     }
-    const nextKey = role ? role.id : '__new__'
-    // 仅在首次打开或切换目标角色 ID 时初始化表单，避免 WS roles_updated 刷新打断用户输入
+    const nextKey = role
+      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}`
+      : '__new__'
+    const prevRoleId = initializedKeyRef.current?.split(':')[0] ?? null
+    const nextRoleId = role ? role.id : '__new__'
+    // 同角色在用户已开始手改后不再被后台刷新覆盖；若未动过表单且拉回更新的详情/SOUL.md，则同步刷新表单
     if (initializedKeyRef.current === nextKey) return
+    if (prevRoleId === nextRoleId && dirtyRef.current) return
     initializedKeyRef.current = nextKey
+    dirtyRef.current = false
     setError('')
     setDeleteOpen(false)
     setDeleteMemories(false)
@@ -280,7 +288,16 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         size="lg"
         closeLabel={t('close')}
       >
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 px-5 py-4">
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          onInput={() => {
+            dirtyRef.current = true
+          }}
+          onChange={() => {
+            dirtyRef.current = true
+          }}
+          className="space-y-4 px-5 py-4"
+        >
           {!isEditing && templates.length > 0 && (
             <div className="space-y-1.5">
               <Caption className="text-ink-muted">{t('cloudRolesTemplatesLabel')}</Caption>
@@ -383,13 +400,31 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
             </Field>
 
             <Field label={t('cloudRolesFieldThinking')}>
-              <Select value={thinkingLevel} onChange={(e) => setThinkingLevel(e.target.value)}>
+              <Select
+                value={thinkingLevel}
+                onChange={(e) => {
+                  dirtyRef.current = true
+                  setThinkingLevel(e.target.value)
+                }}
+              >
                 <option value="">{t('cloudRolesFieldThinkingInherit')}</option>
-                {THINKING_OPTIONS.map((level) => (
-                  <option key={level} value={level}>
-                    {level}
-                  </option>
-                ))}
+                {THINKING_OPTIONS.map((level) => {
+                  const labelKeyMap: Record<string, TranslationKey> = {
+                    off: 'cloudSessionThinkingOff',
+                    minimal: 'cloudSessionThinkingMinimal',
+                    low: 'cloudSessionThinkingLow',
+                    medium: 'cloudSessionThinkingMedium',
+                    high: 'cloudSessionThinkingHigh',
+                    xhigh: 'cloudSessionThinkingXhigh',
+                    max: 'cloudSessionThinkingMax',
+                  }
+                  const key = labelKeyMap[level]
+                  return (
+                    <option key={level} value={level}>
+                      {key ? t(key) : level}
+                    </option>
+                  )
+                })}
               </Select>
             </Field>
           </div>

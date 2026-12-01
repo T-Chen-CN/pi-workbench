@@ -201,6 +201,8 @@ export interface CloudRoleMobileBarProps {
   onSelectRole: (roleId: string) => void
   onCreateRole: () => void
   onEditRole: (roleId: string) => void
+  /** 为 true 时在宽屏下也保持展示（例如桌面端折叠了左侧角色栏时） */
+  alwaysVisible?: boolean
   className?: string
 }
 
@@ -215,6 +217,7 @@ export const CloudRoleMobileBar: React.FC<CloudRoleMobileBarProps> = ({
   onSelectRole,
   onCreateRole,
   onEditRole,
+  alwaysVisible = false,
   className = '',
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
@@ -231,7 +234,9 @@ export const CloudRoleMobileBar: React.FC<CloudRoleMobileBarProps> = ({
   return (
     <>
       <div
-        className={`flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-3 py-1.5 md:hidden ${className}`}
+        className={`flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-3 py-1.5 ${
+          alwaysVisible ? '' : 'md:hidden'
+        } ${className}`}
       >
         <button
           type="button"

@@ -168,10 +168,14 @@ export function normalizeResumeCursor(raw: unknown): number | null {
   return Math.floor(value)
 }
 
-/** 连接 URL 的游标参数；没有游标时返回空串（不能拼 `?lastAckSeq=0`） */
-export function clientCursorQuery(lastSeq: number): string {
+/** 连接 URL 的游标参数；没有游标时返回空串（不能拼 `?lastAckSeq=0`）；传入 `bootId` 可防止服务端重启后序号重叠漏帧 */
+export function clientCursorQuery(lastSeq: number, bootId?: string | null): string {
   const cursor = normalizeResumeCursor(lastSeq)
-  return cursor === null ? '' : `?lastAckSeq=${cursor}`
+  if (cursor === null) return ''
+  const cleanBootId = typeof bootId === 'string' ? bootId.trim() : ''
+  return cleanBootId
+    ? `?lastAckSeq=${cursor}&bootId=${encodeURIComponent(cleanBootId)}`
+    : `?lastAckSeq=${cursor}`
 }
 
 /**
@@ -522,6 +526,7 @@ const cloudUnitViewSchema = z
 const cloudAuthorizationViewSchema = z
   .object({
     id: idStr,
+    roleId: roleIdStr.optional(),
     items: z
       .array(
         z.object({
@@ -1727,6 +1732,8 @@ export interface CloudUnitView {
 /** 对客户端只暴露授权范围与额度，不暴露内部实现 */
 export interface CloudAuthorizationView {
   id: string
+  /** 授予该派活方案的角色 ID（历史老数据缺省视为 'default'） */
+  roleId?: string
   items: Array<{ deviceId: string; workspacePath: string }>
   quota: number
   used: number

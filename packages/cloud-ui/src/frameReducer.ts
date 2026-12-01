@@ -458,7 +458,8 @@ export function normalizeCloudTask(raw: unknown, now = Date.now()): CloudTaskRow
       : undefined
   return {
     id,
-    title: String(spec.title ?? obj.title ?? '(未命名工单)'),
+    ...(typeof obj.roleId === 'string' && obj.roleId.trim() ? { roleId: obj.roleId.trim() } : {}),
+    title: String(spec.title ?? obj.title ?? id),
     deviceId: String(spec.deviceId ?? specRepo.deviceId ?? obj.deviceId ?? ''),
     workspacePath: String(specRepo.workspacePath ?? obj.workspacePath ?? ''),
     workUnitId: String(spec.workUnitId ?? obj.workUnitId ?? ''),
@@ -538,6 +539,7 @@ export function normalizeCloudAuthorization(raw: unknown): CloudAuthorizationRow
   if (!id) return null
   return {
     id,
+    ...(typeof obj.roleId === 'string' && obj.roleId.trim() ? { roleId: obj.roleId.trim() } : {}),
     items: Array.isArray(obj.items) ? (obj.items as CloudAuthorizationRow['items']) : [],
     quota: Number(obj.quota ?? 0),
     used: Number(obj.used ?? 0),
@@ -756,17 +758,24 @@ export function applyCloudFrame(
       (roles.length === 0 || roles.some((r) => r.id === prev.activeRoleId && !r.archived))
         ? prev.activeRoleId
         : snapActiveRole
+    const snapBootId =
+      typeof snap.bootId === 'string' && snap.bootId.trim() ? snap.bootId.trim() : null
     const nextRoleChats: Record<string, CloudRoleChatSlice> = {}
     for (const [rid, slice] of Object.entries(prev.roleChats)) {
       if (rid !== CLOUD_DEFAULT_ROLE_ID && (roles.length === 0 || roles.some((r) => r.id === rid))) {
         const meta = roles.find((r) => r.id === rid)
-        // 快照仅携带默认角色历史；非默认角色重连后必须标记未加载并清理残留 streaming/pendingTrace 态
-        const cleaned = finalizeLingeringMessages(slice.messages, now, {
-          traceStatus: meta?.status === 'error' ? 'error' : 'ok',
-        })
+        // 快照仅携带默认角色历史；非默认角色重连后标记未加载，但若服务端仍在流式回复则保留活跃流式气泡避免被误终结
+        const stillStreaming =
+          Boolean(meta?.canStopReply) &&
+          (meta?.status === 'thinking' || meta?.status === 'replying')
+        const nextMessages = stillStreaming
+          ? slice.messages
+          : finalizeLingeringMessages(slice.messages, now, {
+              traceStatus: meta?.status === 'error' ? 'error' : 'ok',
+            }).messages
         nextRoleChats[rid] = {
           ...slice,
-          messages: cleaned.messages,
+          messages: nextMessages,
           loadedHistory: false,
           agentStatus: meta?.status ?? slice.agentStatus,
           canStopReply: meta?.canStopReply ?? slice.canStopReply,
@@ -792,6 +801,7 @@ export function applyCloudFrame(
     const activeSlice = nextRoleChats[preferredActiveRole] ?? nextRoleChats[CLOUD_DEFAULT_ROLE_ID]
     const next: CloudSessionState = {
       ...prev,
+      bootId: snapBootId ?? prev.bootId ?? null,
       lastSeq: nextSeq,
       roles,
       activeRoleId: preferredActiveRole,

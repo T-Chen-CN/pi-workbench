@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Clock, Pause, Pencil, Play, Plus, RefreshCw, Trash2, Zap } from 'lucide-react'
+import { Clock, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2, Zap } from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import {
   Button,
@@ -13,6 +13,7 @@ import {
   Input,
   Modal,
   Select,
+  Spinner,
   StatusText,
   Textarea,
 } from '@pi-workbench/ui'
@@ -25,6 +26,7 @@ import type {
   CloudScheduleItem,
   CloudScheduleKind,
   CloudScheduleRunItem,
+  CloudScheduleRunStatus,
   CloudScheduleUpdateInput,
 } from './types'
 
@@ -43,7 +45,26 @@ export interface CloudScheduleManagerProps {
   ) => Promise<{ ok: boolean; error?: string }>
   onDelete: (id: string) => Promise<{ ok: boolean; error?: string }>
   onRunNow: (id: string) => Promise<{ ok: boolean; error?: string }>
+  onLoadRuns?: (scheduleId: string) => Promise<CloudScheduleRunItem[]>
   className?: string
+}
+
+function scheduleRunStatusLabel(
+  status: CloudScheduleRunStatus | null | undefined,
+  t: (key: TranslationKey, params?: TranslationParams) => string
+): string {
+  switch (status) {
+    case 'completed':
+      return t('cloudScheduleRunStatusCompleted')
+    case 'failed':
+      return t('cloudScheduleRunStatusFailed')
+    case 'skipped':
+      return t('cloudScheduleRunStatusSkipped')
+    case 'triggered':
+      return t('cloudScheduleRunStatusTriggered')
+    default:
+      return ''
+  }
 }
 
 function toDatetimeLocalValue(epochMs: number | null): string {
@@ -77,6 +98,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
   onUpdate,
   onDelete,
   onRunNow,
+  onLoadRuns,
   className = '',
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
@@ -85,6 +107,26 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
     if (!roleId) return null
     const found = roles.find((r) => r.id === roleId)
     return found ? found.name : roleId === 'default' ? null : roleId
+  }
+
+  const [expandedRunsId, setExpandedRunsId] = useState<string | null>(null)
+  const [runsBySchedule, setRunsBySchedule] = useState<Record<string, CloudScheduleRunItem[]>>({})
+  const [loadingRunsId, setLoadingRunsId] = useState<string | null>(null)
+
+  const toggleScheduleRuns = async (scheduleId: string) => {
+    if (expandedRunsId === scheduleId) {
+      setExpandedRunsId(null)
+      return
+    }
+    setExpandedRunsId(scheduleId)
+    if (!onLoadRuns) return
+    setLoadingRunsId(scheduleId)
+    try {
+      const items = await onLoadRuns(scheduleId)
+      setRunsBySchedule((prev) => ({ ...prev, [scheduleId]: items }))
+    } finally {
+      setLoadingRunsId((prev) => (prev === scheduleId ? null : prev))
+    }
   }
 
   const [editorOpen, setEditorOpen] = useState(false)
@@ -260,15 +302,77 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                       <span>
                         {t('cloudScheduleLastRun')}:{' '}
                         {item.lastRunAt
-                          ? `${formatCloudDateTime(item.lastRunAt)} (${item.lastStatus ?? ''})`
+                          ? `${formatCloudDateTime(item.lastRunAt)}${
+                              item.lastStatus
+                                ? ` (${scheduleRunStatusLabel(item.lastStatus, t)})`
+                                : ''
+                            }`
                           : t('cloudScheduleNeverRun')}
                       </span>
                     </div>
                     {item.lastError && (
                       <Caption className="mt-1 block text-danger">{item.lastError}</Caption>
                     )}
+                    {expandedRunsId === item.id && (
+                      <div className="mt-2 rounded-sm border border-rule-hairline bg-sunken px-2.5 py-2">
+                        {loadingRunsId === item.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <Spinner size={12} />
+                            <Caption className="text-ink-muted">{t('loading')}</Caption>
+                          </div>
+                        ) : (runsBySchedule[item.id] ?? []).length === 0 ? (
+                          <Caption className="text-ink-muted">{t('cloudScheduleRunsEmpty')}</Caption>
+                        ) : (
+                          <div className="flex flex-col divide-y divide-rule-divide">
+                            {(runsBySchedule[item.id] ?? []).slice(0, 10).map((run) => (
+                              <div
+                                key={run.id}
+                                className="flex items-center justify-between gap-2 py-1"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <StatusText
+                                    tone={
+                                      run.status === 'completed'
+                                        ? 'success'
+                                        : run.status === 'failed'
+                                          ? 'danger'
+                                          : 'muted'
+                                    }
+                                    dot
+                                  >
+                                    {scheduleRunStatusLabel(run.status, t)}
+                                  </StatusText>
+                                  {run.error && (
+                                    <Caption className="ml-2 text-danger">{run.error}</Caption>
+                                  )}
+                                  {!run.error && run.summary && (
+                                    <Caption className="ml-2 text-ink-muted">{run.summary}</Caption>
+                                  )}
+                                </div>
+                                <DataText className="flex-shrink-0 text-ink-muted">
+                                  {formatCloudDateTime(run.firedAt)}
+                                </DataText>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="flex flex-shrink-0 items-center gap-1">
+                    {onLoadRuns && (
+                      <IconButton
+                        size="sm"
+                        disabled={busy}
+                        icon={History}
+                        label={
+                          expandedRunsId === item.id
+                            ? t('cloudScheduleHideRuns')
+                            : t('cloudScheduleViewRuns')
+                        }
+                        onClick={() => void toggleScheduleRuns(item.id)}
+                      />
+                    )}
                     <IconButton
                       size="sm"
                       disabled={busy}
@@ -328,7 +432,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                     }
                     dot
                   >
-                    {run.status}
+                    {scheduleRunStatusLabel(run.status, t)}
                   </StatusText>
                   <DataText className="text-ink-muted">
                     {formatCloudDateTime(run.firedAt)}

@@ -15,12 +15,17 @@ import {
   CardHeader,
   DataText,
   EmptyState,
+  Select,
   StatusText,
   StreamdownView,
   type StatusTone,
 } from '@pi-workbench/ui'
 import { formatCloudTime } from './format'
-import type { CloudSubagentRunRow, CloudSubagentStatusName } from './types'
+import type {
+  CloudRoleSummaryRow,
+  CloudSubagentRunRow,
+  CloudSubagentStatusName,
+} from './types'
 
 function subtaskStatusTone(status: CloudSubagentStatusName): StatusTone {
   switch (status) {
@@ -137,11 +142,13 @@ export const CloudSubtaskStrip: React.FC<CloudSubtaskStripProps> = ({
 
 export interface CloudSubtaskManagerProps {
   runs: CloudSubagentRunRow[]
+  roles?: CloudRoleSummaryRow[]
   loading?: boolean
   language?: Language
   onRefresh: () => Promise<void> | void
   onCancel: (runId: string) => Promise<void> | void
   onLoadFullReport?: (runId: string) => Promise<CloudSubagentRunRow | null>
+  onOpenKnowledgeDoc?: (docId: string) => void
   className?: string
 }
 
@@ -150,17 +157,32 @@ export interface CloudSubtaskManagerProps {
  */
 export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
   runs,
+  roles = [],
   loading = false,
   language = 'zh',
   onRefresh,
   onCancel,
   onLoadFullReport,
+  onOpenKnowledgeDoc,
   className = '',
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [loadedReports, setLoadedReports] = useState<Record<string, string>>({})
   const [stoppingId, setStoppingId] = useState<string | null>(null)
+  const [roleFilter, setRoleFilter] = useState<string>('all')
+
+  const resolveRoleName = (roleId?: string | null): string | null => {
+    if (!roleId) return null
+    return roles.find((r) => r.id === roleId)?.name ?? roleId
+  }
+
+  const visibleRuns =
+    roleFilter === 'all'
+      ? runs
+      : runs.filter(
+          (run) => (run.callerRoleId || 'default') === roleFilter || run.targetRoleId === roleFilter
+        )
 
   const toggleExpand = async (run: CloudSubagentRunRow) => {
     if (expandedId === run.id) {
@@ -189,22 +211,40 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
     <div className={`flex flex-col gap-3 ${className}`}>
       <Card>
         <CardHeader
-          title={`${t('cloudSubtasksSection')}${runs.length > 0 ? ` (${runs.length})` : ''}`}
+          title={`${t('cloudSubtasksSection')}${visibleRuns.length > 0 ? ` (${visibleRuns.length})` : ''}`}
           action={
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={RefreshCw}
-              loading={loading}
-              onClick={() => void onRefresh()}
-            >
-              {t('mcpRefresh')}
-            </Button>
+            <div className="flex items-center gap-2">
+              {roles.length > 1 && (
+                <div className="w-36">
+                  <Select
+                    aria-label={t('cloudRolesScheduleRoleLabel')}
+                    value={roleFilter}
+                    onChange={(event) => setRoleFilter(event.target.value)}
+                  >
+                    <option value="all">{t('cloudSubtasksFilterAllRoles')}</option>
+                    {roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={RefreshCw}
+                loading={loading}
+                onClick={() => void onRefresh()}
+              >
+                {t('mcpRefresh')}
+              </Button>
+            </div>
           }
         />
         <Caption className="mb-3 block text-ink-muted">{t('cloudSubtasksDesc')}</Caption>
 
-        {runs.length === 0 ? (
+        {visibleRuns.length === 0 ? (
           <EmptyState
             icon={Cpu}
             title={t('cloudSubtasksEmpty')}
@@ -212,15 +252,24 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
           />
         ) : (
           <div className="flex flex-col divide-y divide-rule-divide border-t border-rule-divide">
-            {runs.map((run) => {
+            {visibleRuns.map((run) => {
               const isExpanded = expandedId === run.id
               const fullReport = run.report || loadedReports[run.id] || run.summary || ''
+              const callerName =
+                roles.length > 1 && run.callerRoleId
+                  ? resolveRoleName(run.callerRoleId)
+                  : null
               return (
                 <div key={run.id} className="py-2.5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="type-label text-ink">{run.title}</span>
+                        {callerName && (
+                          <Caption className="rounded-sm border border-rule-hairline bg-surface px-1.5 py-0.5 text-ink-muted">
+                            {t('cloudSubtasksCallerLabel', { name: callerName })}
+                          </Caption>
+                        )}
                         {run.targetRoleName && (
                           <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
                             {t('cloudRolesSubagentVia', { name: run.targetRoleName })}
@@ -232,12 +281,22 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                         {run.currentTool && run.status === 'running' && (
                           <DataText className="text-accent">{run.currentTool}</DataText>
                         )}
-                        {run.knowledgeDocId && (
-                          <span className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 type-caption text-accent">
-                            <BookOpen size={11} aria-hidden="true" />
-                            {t('cloudSubtasksArchivedKb')}
-                          </span>
-                        )}
+                        {run.knowledgeDocId &&
+                          (onOpenKnowledgeDoc ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenKnowledgeDoc(run.knowledgeDocId!)}
+                              className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 type-caption text-accent hover:bg-hover"
+                            >
+                              <BookOpen size={11} aria-hidden="true" />
+                              {t('cloudSubtasksArchivedKb')}
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 type-caption text-accent">
+                              <BookOpen size={11} aria-hidden="true" />
+                              {t('cloudSubtasksArchivedKb')}
+                            </span>
+                          ))}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-3 type-caption text-ink-muted">
                         <DataText>{run.id}</DataText>
@@ -320,7 +379,7 @@ export const CloudSubtaskManager: React.FC<CloudSubtaskManagerProps> = ({
                       )}
                       {fullReport && (
                         <div className="max-h-96 overflow-y-auto rounded-sm border border-rule-hairline bg-sunken px-3 py-2.5">
-                          <StreamdownView content={fullReport} />
+                          <StreamdownView content={fullReport} language={language} />
                         </div>
                       )}
                     </div>

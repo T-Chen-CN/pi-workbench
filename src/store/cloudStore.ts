@@ -41,6 +41,8 @@ interface CloudState extends CloudSessionState {
   linking: boolean
   error: string | null
   initialized: boolean
+  /** 外部事件（如原生通知点击）请求云端页打开的弹窗 */
+  pendingModal: 'subtasks' | null
 
   init: () => Promise<void>
   refreshStatus: () => Promise<void>
@@ -54,17 +56,17 @@ interface CloudState extends CloudSessionState {
   editResendLast: (text: string) => Promise<boolean>
   stopReply: () => Promise<void>
   stopTask: (taskId: string) => Promise<void>
-  /** P0-1：响应云端工具审批请求 */
+  /** P0-1：响应云端工具审批请求（WS 断线时自动回落 REST IPC） */
   respondApproval: (
     requestId: string,
     action: CloudToolApprovalAction,
     reason?: string
   ) => Promise<boolean>
-  /** P0-2：中止运行中的后台 Sub-Agent 任务 */
+  /** P0-2：中止运行中的后台 Sub-Agent 任务（WS 断线时自动回落 REST IPC） */
   cancelSubtask: (runId: string) => Promise<boolean>
   /** 结束工作单元（F-19a 的人工入口，脏树 / 用户放弃时用）；false = 没送到，调用方要提示 */
   closeUnit: (unitId: string) => Promise<boolean>
-  answerQuestion: (taskId: string, text: string) => Promise<void>
+  answerQuestion: (taskId: string, text: string) => Promise<boolean>
   /** 向运行中/等待回答的工单直接发送追加指令或回复（C-03d） */
   sendTaskMessage: (taskId: string, text: string) => Promise<boolean>
   /** 上报已读游标并多端清零未读数（F-52 / C-03c + Multi-Role 分角色已读） */
@@ -78,6 +80,9 @@ interface CloudState extends CloudSessionState {
     items: Array<{ deviceId: string; workspacePath: string }>
     quota: number
   }) => Promise<boolean>
+  requestOpenModal: (modal: 'subtasks') => void
+  clearPendingModal: () => void
+  clearError: () => void
   applyFrame: (frame: unknown) => void
   prependHistory: (older: CloudChatRow[], roleId?: string) => void
   applyDeviceState: (state: CloudDeviceState) => void
@@ -140,6 +145,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   linking: false,
   error: null,
   initialized: false,
+  pendingModal: null,
 
   init: async () => {
     if (!listenersAttached && typeof window !== 'undefined' && window.electronAPI) {
@@ -259,7 +265,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!result.success) {
-      set({ error: result.error ?? '消息未送达' })
+      set({ error: result.error ?? 'Failed to deliver message' })
       return false
     }
     set((state) => {
@@ -339,14 +345,22 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   },
 
   respondApproval: async (requestId, action, reason) => {
+    const trimmedReason = reason?.trim() || undefined
     const result = await api.cloudClientSend({
       type: 'approval_response',
       requestId,
       action,
-      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      ...(trimmedReason ? { reason: trimmedReason } : {}),
     })
-    if (!result.success) {
-      set({ error: result.error ?? '审批响应未送达' })
+    if (result.success) return true
+    // WS 通道短暂断连时自动回落 REST IPC，避免用户错失审批窗口
+    const fallback = await api.cloudApprovalsRespond({
+      requestId,
+      action,
+      ...(trimmedReason ? { reason: trimmedReason } : {}),
+    })
+    if (!fallback.success) {
+      set({ error: fallback.error ?? result.error ?? 'Failed to deliver approval decision' })
       return false
     }
     return true
@@ -354,8 +368,10 @@ export const useCloudStore = create<CloudState>((set, get) => ({
 
   cancelSubtask: async (runId) => {
     const result = await api.cloudClientSend({ type: 'cancel_subtask', runId })
-    if (!result.success) {
-      set({ error: result.error ?? '中止后台任务指令未送达' })
+    if (result.success) return true
+    const fallback = await api.cloudSubtasksCancel(runId)
+    if (!fallback.success) {
+      set({ error: fallback.error ?? result.error ?? 'Failed to cancel background subtask' })
       return false
     }
     return true
@@ -363,16 +379,14 @@ export const useCloudStore = create<CloudState>((set, get) => ({
 
   closeUnit: async (unitId) => {
     const result = await api.cloudClientSend({ type: 'close_unit', unitId })
-    if (!result.success) set({ error: result.error ?? '结束工作单元未送达' })
+    if (!result.success) set({ error: result.error ?? 'Failed to close work unit' })
     return result.success
   },
 
   answerQuestion: async (taskId, text) => {
     const ok = await get().sendTaskMessage(taskId, text)
-    if (!ok) {
-      // 回退：发送普通用户消息
-      await get().say(`关于工单 ${taskId}：${text}`)
-    }
+    if (ok) return true
+    return get().say(`Re: ${taskId}: ${text}`)
   },
 
   sendTaskMessage: async (taskId, text) => {
@@ -385,7 +399,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       at: Date.now(),
     })
     if (!result.success) {
-      set({ error: result.error ?? '补充指令未送达' })
+      set({ error: result.error ?? 'Failed to send task instruction' })
       return false
     }
     return true
@@ -442,10 +456,22 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       roleId,
     })
     if (!result.success) {
-      set({ error: result.error ?? '确认未送达' })
+      set({ error: result.error ?? 'Failed to confirm plan' })
       return false
     }
     return true
+  },
+
+  requestOpenModal: (modal) => {
+    set({ pendingModal: modal })
+  },
+
+  clearPendingModal: () => {
+    set({ pendingModal: null })
+  },
+
+  clearError: () => {
+    set({ error: null })
   },
 
   applyFrame: (raw) => {

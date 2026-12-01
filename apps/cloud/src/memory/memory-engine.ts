@@ -196,16 +196,19 @@ export async function buildMemoryContextBlock(
     }
   }
 
+  const allowMemoryAccess = !role || role.capabilities.memoryReadWrite !== false
   const memoryScope =
     memoryPolicy === 'role_only'
       ? 'role'
       : memoryPolicy === 'global_only'
         ? 'global'
         : 'global_plus_role'
-  const visibleMemories = store.listMemories({
-    scope: role ? memoryScope : 'global',
-    roleId: role?.id,
-  })
+  const visibleMemories = allowMemoryAccess
+    ? store.listMemories({
+        scope: role ? memoryScope : 'global',
+        roleId: role?.id,
+      })
+    : []
   const relevant = selectRelevantMemories(visibleMemories, queryText)
   const manualItems = relevant.filter((item) => item.source === 'manual')
   const autoItems = relevant.filter((item) => item.source !== 'manual')
@@ -328,6 +331,7 @@ export function createCloudMemoryExtension(
           const roleCtx = options.resolveRoleContext ? await options.resolveRoleContext() : {}
           if (ev.signal?.aborted) return
           const role = roleCtx.role
+          if (role && role.capabilities.memoryReadWrite === false) return
           const memoryPolicy = role?.memoryPolicy ?? 'global_plus_role'
           const extractRoleId =
             memoryPolicy === 'global_only'
@@ -428,10 +432,10 @@ function parseJsonObject<T>(raw: string): T | null {
 }
 
 const EXTRACT_SYSTEM_PROMPT = [
-  'You extract durable long-term memories from a cloud coding orchestrator conversation right before context compaction.',
-  'Only extract lasting facts, user preferences, project conventions/states, confirmed decisions, or open follow-up todos.',
+  'You extract durable long-term memories from a personal AI assistant (Pi Cloud) conversation right before context compaction.',
+  'Only extract lasting facts, user preferences, project/life conventions or states, confirmed decisions, or open follow-up todos.',
   'Never store transient tool output, secrets, API keys, or vague chitchat.',
-  'Return strict JSON only: {"items":[{"kind":"fact|preference|project|decision|todo","content":"concise single sentence","tags":["repo-or-topic"]}]}',
+  'Return strict JSON only: {"items":[{"kind":"fact|preference|project|decision|todo","content":"concise single sentence","tags":["topic-or-repo"]}]}',
   'Return {"items":[]} if nothing durable needs to be saved.',
 ].join('\n')
 
@@ -478,7 +482,7 @@ export async function extractMemoriesBeforeCompact(
 }
 
 const DREAM_SYSTEM_PROMPT = [
-  'You consolidate long-term memory entries for a single-user cloud coding orchestrator during idle dream maintenance.',
+  'You consolidate long-term memory entries for a single-user multi-role personal AI assistant (Pi Cloud) during idle dream maintenance.',
   'Rules:',
   '1. Deduplicate overlapping auto/dream memories and merge related ones into crisp, accurate statements.',
   '2. Never modify or list any manual or pinned memory id in removeIds (manual and pinned entries are read-only overrides).',

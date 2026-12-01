@@ -316,8 +316,10 @@ const ToolsPreviewList: React.FC<{
 
 const TestResultBanner: React.FC<{
   result: McpTestResult
+  policyMap?: Map<string, CloudToolApprovalPolicy>
+  onChangePolicy?: (toolName: string, next: CloudToolApprovalPolicy | 'default') => void
   t: (key: TranslationKey, params?: TranslationParams) => string
-}> = ({ result, t }) => (
+}> = ({ result, policyMap, onChangePolicy, t }) => (
   <div className="mt-2 rounded-sm border border-rule-hairline bg-panel px-2.5 py-2">
     <div className="flex items-center gap-1.5">
       {result.ok ? (
@@ -338,6 +340,9 @@ const TestResultBanner: React.FC<{
         tools={result.tools}
         readOnlyLabel={t('mcpToolReadOnly')}
         heading={t('mcpToolsDiscovered', { count: result.tools.length })}
+        policyMap={policyMap}
+        onChangePolicy={onChangePolicy}
+        t={t}
       />
     )}
   </div>
@@ -807,7 +812,18 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
                       t={t}
                     />
                   )}
-                  {testRes && <TestResultBanner result={testRes} t={t} />}
+                  {testRes && (
+                    <TestResultBanner
+                      result={testRes}
+                      policyMap={onSetToolPolicy || onDeleteToolPolicy ? policyMap : undefined}
+                      onChangePolicy={
+                        onSetToolPolicy || onDeleteToolPolicy
+                          ? (name, next) => void handleChangeToolPolicy(name, next)
+                          : undefined
+                      }
+                      t={t}
+                    />
+                  )}
                 </div>
               )
             })}

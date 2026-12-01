@@ -332,12 +332,12 @@ ChatPanel.handleSubmit
 | `clipboard:writeText` | invoke | 写系统剪贴板（`pw-app://` 下 `navigator.clipboard` 不可用） |
 | `webSearch:get` / `save` | invoke | 联网搜索供应商与 Key（`safeStorage` 加密） |
 | `mcp:list` / `saveGlobal` / `deleteGlobal` / `approveProject` / `test` / `statuses` | invoke | 桌面全局与项目级 MCP 服务器管理、信任审批、连接测试与运行状态 |
-| `cloud:linkStatus` / `pair` / `unlink` / `reconnect` / `refreshWorkspaces` / `listWorkspaces` | invoke | 云端配对与终端执行器状态 |
-| `cloud:getConfig` / `saveConfig` | invoke | 云端模型配置（主进程代理，Key 不进渲染层） |
+| `cloud:linkStatus` / `testConnection` / `pair` / `unlink` / `reconnect` / `refreshWorkspaces` / `listWorkspaces` | invoke | 云端配对前连通性测试、配对与终端执行器状态 |
+| `cloud:getConfig` / `saveConfig` / `fetchModels` / `authorizations:revoke` | invoke | 云端模型配置（主进程代理，同供应商切模型免重填 Key）与撤销派活授权 |
 | `cloud:mcp:list` / `save` / `delete` / `test` | invoke | 云端 MCP 服务器管理与测试（主进程代理，凭据不进渲染层） |
 | `cloud:webSearch:get` / `save` | invoke | 云端联网搜索配置读写（主进程代理，Key 不进渲染层） |
 | `cloud:schedules:list` / `create` / `update` / `delete` / `runNow` / `runs` | invoke | 云端定时任务与提醒管理与运行日志查询 |
-| `cloud:attachments:upload` | invoke | 上传云端对话附件（图片 / 文档，返回附件元信息） |
+| `cloud:attachments:upload` / `delete` / `open` / `thumbnail` | invoke | 云端对话附件上传、取消清理、主进程鉴权下载至缓存打开与图片缩略图 DataURL 代理 |
 | `cloud:knowledge:list` / `read` / `update` / `addNote` / `upload` / `delete` / `search` | invoke | 云端个人知识库条目管理、全文阅读与笔记编辑、文件入库与 FTS5 检索 |
 | `cloud:approvals:list` / `respond` / `setPolicy` / `deletePolicy` | invoke | 云端外部写操作审批队列查询、多端确认与逐工具权限覆盖管理 |
 | `cloud:subtasks:list` / `get` / `cancel` | invoke | 后台 Sub-Agent 任务列表、完整报告读取与运行中中止 |

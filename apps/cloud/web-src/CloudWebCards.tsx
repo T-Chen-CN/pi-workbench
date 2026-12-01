@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { translate, type Language } from '@pi-workbench/i18n'
 import {
   Button,
+  Caption,
   Card,
   CardHeader,
   CloudAuthorizationCard,
@@ -13,6 +14,8 @@ import {
   CloudNoticeCard,
   CloudTaskCard,
   CloudUnitCard,
+  Field,
+  Input,
   TaskResultSection,
   getCloudTaskStatusLabel,
   type CloudRoleSummaryRow,
@@ -250,30 +253,33 @@ export const ConfigCard: React.FC<{
 
   const handleSave = async () => {
     if (saving) return
-    const body = {
-      providerId: effectiveDraft.providerId.trim(),
-      model: (effectiveDraft.model || selectedModel?.id || '').trim(),
-      apiKey: effectiveDraft.apiKey.trim(),
-    }
-    if (!body.providerId || !body.model) {
+    const providerId = effectiveDraft.providerId.trim()
+    const model = (effectiveDraft.model || selectedModel?.id || '').trim()
+    const apiKey = effectiveDraft.apiKey.trim()
+    if (!providerId || !model) {
       updateFeedback(translate(language, 'cloudWebConfigProviderModelRequired'), 'error')
       return
     }
-    if (!body.apiKey && !config?.apiKeyMasked) {
+    const canReuseSavedKey = Boolean(config?.apiKeyMasked) && config?.providerId === providerId
+    if (!apiKey && !config?.apiKeyMasked) {
       updateFeedback(translate(language, 'cloudWebConfigFirstKeyRequired'), 'error')
       return
     }
-    if (!body.apiKey) {
+    if (!apiKey && !canReuseSavedKey) {
       updateFeedback(translate(language, 'cloudWebConfigReenterKeyRequired'), 'error')
       return
     }
     setSaving(true)
     try {
-      const result = await request<{ warning?: string; error?: string }>(
-        'PUT',
-        '/v1/cloud-config',
-        body
-      )
+      const result = await request<{
+        warning?: string
+        reusedCredential?: boolean
+        error?: string
+      }>('PUT', '/v1/cloud-config', {
+        providerId,
+        model,
+        ...(apiKey ? { apiKey } : {}),
+      })
       if (!result.ok) {
         updateFeedback(
           result.payload?.error || translate(language, 'cloudWebConfigSaveFailed'),
@@ -281,10 +287,13 @@ export const ConfigCard: React.FC<{
         )
         return
       }
+      const baseSuccess = result.payload?.reusedCredential
+        ? translate(language, 'cloudConfigReusedKey')
+        : translate(language, 'cloudSaved')
       updateFeedback(
         result.payload?.warning
           ? translate(language, 'cloudWebConfigSavedWarning', { warning: result.payload.warning })
-          : translate(language, 'cloudSaved'),
+          : baseSuccess,
         'info'
       )
       // 落盘成功后清空 draft：Key 不再留在页面状态里
@@ -302,6 +311,7 @@ export const ConfigCard: React.FC<{
         className="mt-3"
         idPrefix="cloud-config"
         providerId={effectiveDraft.providerId}
+        savedProviderId={config?.configured ? (config.providerId ?? null) : null}
         model={effectiveDraft.model || selectedModel?.id || ''}
         apiKey={effectiveDraft.apiKey}
         apiKeyMasked={config?.apiKeyMasked}
@@ -358,6 +368,128 @@ export const ConfigCard: React.FC<{
           </div>
         }
       />
+    </Card>
+  )
+}
+
+export const AccountPasswordCard: React.FC<{
+  language?: Language
+  request: WebRequestFn
+}> = ({ language = 'zh', request }) => {
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<{ text: string; tone: FeedbackTone } | null>(null)
+
+  const handleSubmit = async () => {
+    if (busy) return
+    if (!currentPassword) {
+      setFeedback({ text: translate(language, 'cloudWebLoginInvalid'), tone: 'error' })
+      return
+    }
+    if (newPassword.length < 8) {
+      setFeedback({ text: translate(language, 'cloudWebPasswordTooShort'), tone: 'error' })
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setFeedback({ text: translate(language, 'cloudAccountPasswordMismatch'), tone: 'error' })
+      return
+    }
+    setBusy(true)
+    setFeedback(null)
+    try {
+      const res = await request<{ ok?: boolean; error?: string }>(
+        'POST',
+        '/v1/account/password',
+        { currentPassword, newPassword }
+      )
+      if (!res.ok) {
+        setFeedback({
+          text: res.payload?.error || translate(language, 'cloudWebConfigSaveFailed'),
+          tone: 'error',
+        })
+        return
+      }
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      setFeedback({ text: translate(language, 'cloudAccountPasswordSaved'), tone: 'info' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader title={translate(language, 'cloudAccountPasswordTitle')} />
+      <Caption className="mt-1.5 block text-ink-muted">
+        {translate(language, 'cloudAccountPasswordDesc')}
+      </Caption>
+      <div className="mt-3 flex flex-col gap-3">
+        <Field
+          label={translate(language, 'cloudAccountCurrentPassword')}
+          htmlFor="cloud-account-current-password"
+        >
+          <Input
+            id="cloud-account-current-password"
+            type="password"
+            autoComplete="current-password"
+            value={currentPassword}
+            onChange={(event) => setCurrentPassword(event.target.value)}
+          />
+        </Field>
+        <Field
+          label={translate(language, 'cloudAccountNewPassword')}
+          htmlFor="cloud-account-new-password"
+        >
+          <Input
+            id="cloud-account-new-password"
+            type="password"
+            autoComplete="new-password"
+            placeholder={translate(language, 'cloudWebPasswordPlaceholder')}
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+          />
+        </Field>
+        <Field
+          label={translate(language, 'cloudAccountConfirmPassword')}
+          htmlFor="cloud-account-confirm-password"
+        >
+          <Input
+            id="cloud-account-confirm-password"
+            type="password"
+            autoComplete="new-password"
+            placeholder={translate(language, 'cloudWebConfirmPasswordPlaceholder')}
+            value={confirmPassword}
+            onChange={(event) => setConfirmPassword(event.target.value)}
+            onKeyDown={(event) => {
+              if (
+                event.key === 'Enter' &&
+                !event.nativeEvent.isComposing &&
+                event.keyCode !== 229
+              ) {
+                void handleSubmit()
+              }
+            }}
+          />
+        </Field>
+        {feedback && (
+          <Caption className={feedback.tone === 'error' ? 'text-danger' : 'text-accent'}>
+            {feedback.text}
+          </Caption>
+        )}
+        <div>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy || !currentPassword || !newPassword || !confirmPassword}
+            onClick={() => void handleSubmit()}
+          >
+            {translate(language, 'cloudAccountPasswordAction')}
+          </Button>
+        </div>
+      </div>
     </Card>
   )
 }
@@ -425,12 +557,13 @@ export const MemoryTab: React.FC<{
           translate(language, 'cloudWebMemorySaveFailedHttp', { status: res.status }),
       }
     }}
-    onUpdateMemory={async ({ id, kind, content, tags, pinned }) => {
+    onUpdateMemory={async ({ id, kind, content, tags, pinned, roleId }) => {
       const body: Record<string, unknown> = {}
       if (kind !== undefined) body.kind = kind
       if (content !== undefined) body.content = content
       if (tags !== undefined) body.tags = tags
       if (pinned !== undefined) body.pinned = pinned
+      if (roleId !== undefined) body.roleId = roleId
       const res = await request<{ memory?: CloudMemoryItem; error?: string }>(
         'PATCH',
         `/v1/memories/${encodeURIComponent(id)}`,
@@ -464,11 +597,15 @@ export const MemoryTab: React.FC<{
           translate(language, 'cloudWebMemoryDeleteFailedHttp', { status: res.status }),
       }
     }}
-    onSaveDoc={async ({ name, content }) => {
+    onSaveDoc={async ({ name, content, roleId }) => {
+      const targetRoleId = roleId ?? activeRoleId
       const res = await request<{ doc?: CloudDocItem; error?: string }>(
         'PUT',
         `/v1/cloud-docs/${encodeURIComponent(name)}`,
-        { content }
+        {
+          content,
+          ...(name === 'SOUL.md' && targetRoleId ? { roleId: targetRoleId } : {}),
+        }
       )
       if (res.ok && res.payload?.doc) {
         const saved = res.payload.doc
@@ -487,11 +624,17 @@ export const MemoryTab: React.FC<{
           translate(language, 'cloudWebMemorySaveFailedHttp', { status: res.status }),
       }
     }}
-    onRunDream={async () => {
+    onRunDream={async (roleId) => {
+      const body =
+        roleId === null
+          ? { roleId: null }
+          : typeof roleId === 'string' && roleId.trim()
+            ? { roleId: roleId.trim() }
+            : {}
       const res = await request<{ dream?: { summary?: string }; error?: string }>(
         'POST',
         '/v1/dreams/run',
-        {}
+        body
       )
       if (res.ok) {
         await onRefresh()

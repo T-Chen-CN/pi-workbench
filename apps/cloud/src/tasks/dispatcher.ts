@@ -326,7 +326,12 @@ export class TaskDispatcher {
       const consumed = await store.updateAuthorization(request.authorizationId, (current) => {
         const check = checkDispatch(
           current,
-          { deviceId: request.deviceId, workspacePath: canonicalWorkspacePath, sameUnit },
+          {
+            deviceId: request.deviceId,
+            workspacePath: canonicalWorkspacePath,
+            sameUnit,
+            roleId: request.roleId,
+          },
           now
         )
         if (!check.ok) {

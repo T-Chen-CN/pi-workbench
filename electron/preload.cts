@@ -128,6 +128,7 @@ const electronAPI: ElectronAPIContract = {
   // 云端通道显式契约绑定（与 IPC_INVOKE_CHANNELS / IPC_EVENT_CHANNELS 强对齐，
   // 同时满足静态预加载连线检查）
   cloudLinkStatus: () => invoke('cloud:linkStatus'),
+  cloudTestConnection: (baseUrl: string) => invoke('cloud:testConnection', baseUrl),
   cloudPair: (input: CloudPairInput) => invoke('cloud:pair', input),
   cloudUnlink: () => invoke('cloud:unlink'),
   cloudReconnect: () => invoke('cloud:reconnect'),
@@ -140,7 +141,8 @@ const electronAPI: ElectronAPIContract = {
   cloudGetConfig: () => invoke('cloud:getConfig'),
   cloudSaveConfig: (config: CloudConfigInput) => invoke('cloud:saveConfig', config),
   cloudFetchModels: (input: { providerId: string }) => invoke('cloud:fetchModels', input),
-  cloudGetMemoryData: () => invoke('cloud:getMemoryData'),
+  cloudAuthorizationsRevoke: (id: string) => invoke('cloud:authorizations:revoke', id),
+  cloudGetMemoryData: (roleId?: string) => invoke('cloud:getMemoryData', roleId),
   cloudAddMemory: (input: {
     kind?: string
     content: string
@@ -157,7 +159,7 @@ const electronAPI: ElectronAPIContract = {
     roleId?: string | null
   }) => invoke('cloud:updateMemory', input),
   cloudDeleteMemory: (id: string) => invoke('cloud:deleteMemory', id),
-  cloudSaveDoc: (input: { name: 'AGENTS.md' | 'SOUL.md'; content: string }) =>
+  cloudSaveDoc: (input: { name: 'AGENTS.md' | 'SOUL.md'; content: string; roleId?: string }) =>
     invoke('cloud:saveDoc', input),
   cloudRunDream: (roleId?: string | null) => invoke('cloud:runDream', roleId),
   cloudMcpList: () => invoke('cloud:mcp:list'),
@@ -176,6 +178,10 @@ const electronAPI: ElectronAPIContract = {
   cloudSchedulesRuns: (scheduleId?: string) => invoke('cloud:schedules:runs', scheduleId),
   cloudAttachmentsUpload: (input: CloudAttachmentUploadInputContract) =>
     invoke('cloud:attachments:upload', input),
+  cloudAttachmentsDelete: (id: string) => invoke('cloud:attachments:delete', id),
+  cloudAttachmentsOpen: (input: { id: string; filename?: string }) =>
+    invoke('cloud:attachments:open', input),
+  cloudAttachmentsThumbnail: (id: string) => invoke('cloud:attachments:thumbnail', id),
   cloudKnowledgeList: () => invoke('cloud:knowledge:list'),
   cloudKnowledgeRead: (id: string) => invoke('cloud:knowledge:read', id),
   cloudKnowledgeUpdate: (input: CloudKnowledgeUpdateInputContract) =>

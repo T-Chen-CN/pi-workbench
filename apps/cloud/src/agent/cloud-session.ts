@@ -69,6 +69,8 @@ export interface CloudSessionDeps {
   roleId?: string
   /** 本角色专属的 JSONL 落盘目录（新建角色在 `roles/<roleId>/sessions`，default 沿用 `agent/sessions`） */
   resolveSessionDir?: () => string
+  /** 只读盘查会话 JSONL 时的回退工作目录（未初始化 AgentManager 前用于冷盘水合与归档角色只读） */
+  workspaceDir?: string
   /** 读取当前角色的最新持久化配置 */
   getRole?: () => CloudRoleRecord | null
   /** 在调用 `agent.openSession` / `createSession` 前预登记 `sessionId -> roleId`，避免扩展加载竞态 */
@@ -188,16 +190,29 @@ export class CloudSession {
   }
 
   private recordMessagePreview(text: string, at: number): void {
-    const cleaned = text.replace(/\s+/g, ' ').trim()
+    const cleanRaw = stripCloudInternalPromptText(text)
+    const cleaned = cleanRaw.replace(/\s+/g, ' ').trim()
     if (!cleaned) return
     this.lastPreview = cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned
     this.lastMessageAt = at
+    try {
+      this.deps.store.updateRoleLastMessage?.(this.roleId, this.lastPreview, at)
+    } catch {
+      // ignore preview persistence error
+    }
   }
 
   getLastMessageMeta(): { preview?: string; at?: number } {
+    if (this.lastPreview) {
+      return {
+        preview: this.lastPreview,
+        ...(this.lastMessageAt !== undefined ? { at: this.lastMessageAt } : {}),
+      }
+    }
+    const role = this.deps.getRole?.()
     return {
-      ...(this.lastPreview ? { preview: this.lastPreview } : {}),
-      ...(this.lastMessageAt !== undefined ? { at: this.lastMessageAt } : {}),
+      ...(role?.lastMessagePreview ? { preview: role.lastMessagePreview } : {}),
+      ...(typeof role?.lastMessageAt === 'number' ? { at: role.lastMessageAt } : {}),
     }
   }
 
@@ -412,13 +427,70 @@ export class CloudSession {
     this.status = 'idle'
   }
 
-  /** 从会话 JSONL 投影当前活跃分支的全部对话消息（按稳定索引 `h-${index}` 编号） */
+  /** 无副作用冷盘读取本角色未读助手消息数与最近预览（不打开底层 SDK 运行时） */
+  async readColdMetadata(persistedReadAt?: number): Promise<{
+    unreadCount: number
+    lastPreview?: string
+    lastMessageAt?: number
+  }> {
+    const messages = await this.loadAllProjectedMessages()
+    let unreadCount = 0
+    if (typeof persistedReadAt === 'number' && Number.isFinite(persistedReadAt)) {
+      for (const msg of messages) {
+        if (msg.role === 'assistant' && msg.at > persistedReadAt) unreadCount += 1
+      }
+    }
+    let lastPreview: string | undefined
+    let lastMessageAt: number | undefined
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]
+      if ((msg.role === 'user' || msg.role === 'assistant') && msg.text.trim()) {
+        const cleaned = msg.text.replace(/\s+/g, ' ').trim()
+        lastPreview = cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned
+        lastMessageAt = msg.at
+        if (!this.lastPreview) {
+          this.recordMessagePreview(msg.text, msg.at)
+        }
+        break
+      }
+    }
+    return {
+      unreadCount,
+      ...(lastPreview ? { lastPreview } : {}),
+      ...(lastMessageAt !== undefined ? { lastMessageAt } : {}),
+    }
+  }
+
+  /** 从会话 JSONL 投影当前活跃分支的全部对话消息（按稳定索引 `h-${index}` 编号；无副作用只读优先） */
   private async loadAllProjectedMessages(): Promise<CloudChatMessage[]> {
-    if (!this.sessionId) return []
-    const opened = await this.deps.agent.openSession(this.sessionId)
-    if (!opened.success) return []
+    const targetSessionId = this.sessionId ?? this.deps.getRole?.()?.sessionId ?? null
+    if (!targetSessionId) return []
+
+    let rawHistory: Awaited<ReturnType<AgentManager['openSession']>>['history']
+    if (typeof this.deps.agent.readSessionHistoryReadOnly === 'function') {
+      const sessionDir = this.deps.resolveSessionDir?.()
+      const readRes = await this.deps.agent.readSessionHistoryReadOnly(targetSessionId, {
+        ...(sessionDir ? { sessionDir } : {}),
+        ...(this.deps.workspaceDir ? { workspaceDir: this.deps.workspaceDir } : {}),
+      })
+      if (readRes.success) {
+        rawHistory = readRes.history
+      } else if (this.sessionId) {
+        const opened = await this.deps.agent.openSession(this.sessionId)
+        if (!opened.success) return []
+        rawHistory = opened.history
+      } else {
+        return []
+      }
+    } else {
+      if (!this.sessionId) return []
+      const opened = await this.deps.agent.openSession(this.sessionId)
+      if (!opened.success) return []
+      rawHistory = opened.history
+    }
+
     const messages: CloudChatMessage[] = []
-    ;(opened.history ?? []).forEach((message) => {
+    ;(rawHistory ?? []).forEach((message) => {
       if (message.role !== 'user' && message.role !== 'assistant') return
       const parts = message.parts ?? []
       let thinking = ''
@@ -443,6 +515,17 @@ export class CloudSession {
       }
       // 稳定 0-based 投影序号：保证 `h-${seqIndex}` 与 `getHistoryPage(before)` 严格对齐，不受系统/自定义条目偏移影响
       const seqIndex = messages.length
+      if (message.role === 'user') {
+        const view = extractCloudUserMessageView(message.content, this.deps.store)
+        messages.push({
+          id: `h-${seqIndex}`,
+          role: 'user',
+          text: view.text,
+          at: message.timestamp || this.now(),
+          ...(view.attachments.length > 0 ? { attachments: view.attachments } : {}),
+        })
+        return
+      }
       messages.push({
         id: `h-${seqIndex}`,
         role: message.role,
@@ -459,7 +542,13 @@ export class CloudSession {
 
   /** 会话历史 → 快照消息（唯一真相源是 JSONL，首屏快照只取最近 200 条控制帧体积） */
   async history(): Promise<CloudChatMessage[]> {
-    if (!this.sessionId && this.deps.ready) {
+    const hasSessionRef = Boolean(this.sessionId ?? this.deps.getRole?.()?.sessionId)
+    if (
+      !this.sessionId &&
+      this.deps.ready &&
+      !this.isRoleUnavailable() &&
+      (!hasSessionRef || typeof this.deps.agent.readSessionHistoryReadOnly !== 'function')
+    ) {
       await this.deps.ready().catch(() => false)
     }
     const all = await this.loadAllProjectedMessages()
@@ -470,13 +559,15 @@ export class CloudSession {
    * 历史消息游标分页与全文关键词检索（支持突破快照 200 条窗口回看更早对话）：
    * - 无 `query` 时按 `before`（消息在全量投影数组中的 0-based 索引）向前翻页；
    * - 有 `query` 时在全量消息正文与思考摘要中按多关键词不区分大小写匹配，按时间倒序返回最近 `limit` 条。
+   * - 优先走无副作用只读磁盘读取：绝不触发配置重建、LRU 淘汰，且支持回看已归档角色的历史记录。
    */
   async getHistoryPage(options: {
     before?: number
     limit?: number
     query?: string
   } = {}): Promise<CloudHistoryPageResult> {
-    if (this.deps.ready) {
+    const hasReadOnly = typeof this.deps.agent.readSessionHistoryReadOnly === 'function'
+    if (!this.sessionId && !hasReadOnly && this.deps.ready && !this.isRoleUnavailable()) {
       await this.deps.ready().catch(() => false)
     }
     const all = await this.loadAllProjectedMessages()
@@ -556,6 +647,9 @@ export class CloudSession {
         metas = resolved.metas
         if (!fullPrompt && metas.length > 0) {
           fullPrompt = `请查看并分析我发送的 ${metas.length} 个附件。`
+        }
+        if (metas.length > 0) {
+          fullPrompt = `${fullPrompt}\n\n${formatCloudAttachmentsMetaMarker(metas.map((m) => m.id))}`
         }
         if (resolved.documentBlocks.length > 0) {
           const nonce = randomBytes(8).toString('hex')
@@ -678,39 +772,51 @@ export class CloudSession {
           error: rewound.error ?? 'Unable to rewind the last message.',
         }
       }
-      const promptText = (rewound.text ?? newText ?? '').trim()
+      let promptText = (rewound.text ?? newText ?? '').trim()
       if (!promptText) {
         return { success: false, code: 'invalid-frame', error: 'No message content to resend.' }
       }
-      if (!this.sessionId) {
-        return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
-      }
-
-      // 同步全端回退后分支：默认角色沿用 broadcastSnapshot，非默认角色广播 role_rewound 精准刷新目标切片
-      if (this.roleId === CLOUD_DEFAULT_ROLE_ID) {
-        if (typeof this.deps.hub.broadcastSnapshot === 'function') {
-          await this.deps.hub.broadcastSnapshot()
+      // 编辑重发时保留原消息的附件元数据与文档上下文块，避免编辑文本后意外丢失已附加文件
+      if (newText !== undefined && typeof rewound.rawText === 'string') {
+        const attachmentSuffix = extractCloudAttachmentPromptSuffix(rewound.rawText)
+        if (attachmentSuffix && !promptText.includes(CLOUD_ATTACHMENTS_MARKER_PREFIX)) {
+          promptText = `${promptText}${attachmentSuffix}`
         }
-      } else {
-        const rewoundMessages = await this.history()
-        this.deps.hub.publish({
-          type: 'role_rewound',
-          roleId: this.roleId,
-          messages: rewoundMessages,
-          at: this.now(),
-        })
       }
+      const images =
+        Array.isArray(rewound.images) && rewound.images.length > 0 ? rewound.images : undefined
       if (!this.sessionId) {
         return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
       }
 
-      const displayText = stripUntrustedAttachedDocWrapper(promptText) || promptText
-      this.echoUserMessage(displayText, clientMessageId)
+      // 统一按角色广播 role_rewound 精准刷新目标切片，绝不广播全量 snapshot 打断其他角色流式输出
+      const rewoundMessages = await this.history()
+      this.deps.hub.publish({
+        type: 'role_rewound',
+        roleId: this.roleId,
+        messages: rewoundMessages,
+        at: this.now(),
+      })
+      if (!this.sessionId) {
+        return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
+      }
+
+      const displayView = extractCloudUserMessageView(promptText, this.deps.store)
+      const displayText =
+        displayView.text ||
+        (displayView.attachments.length > 0
+          ? displayView.attachments.map((m) => `[${m.filename}]`).join(' ')
+          : promptText)
+      this.echoUserMessage(
+        displayText,
+        clientMessageId,
+        displayView.attachments.length > 0 ? displayView.attachments : undefined
+      )
       this.error = undefined
       this.abortRequested = false
       this.interactiveTurn = true
       this.beginTurn()
-      void this.runTurn(promptText)
+      void this.runTurn(promptText, images)
       return { success: true }
     } finally {
       this.rewinding = false
@@ -789,21 +895,20 @@ export class CloudSession {
     return { ok: true }
   }
 
-  /** 读取云端单会话的上下文占用、思考档位与运行态（复用 `pi-bridge` 既有能力） */
+  /** 读取云端单会话的上下文占用、思考档位与运行态（无副作用只读，绝不触发配置重建或挤占 LRU，支持已归档角色） */
   async getSessionStatus(): Promise<CloudSessionStatusView> {
     const config = this.deps.store.getCloudConfig()
-    if (this.deps.ready) {
-      await this.deps.ready().catch(() => false)
-    }
+    const role = this.deps.getRole?.()
     const sessionId = this.sessionId
     if (!sessionId) {
       return {
-        ready: false,
-        sessionId: null,
+        ready: Boolean(config),
+        sessionId: role?.sessionId ?? null,
         busy: false,
         status: this.status,
         providerId: config?.providerId,
-        model: config?.model,
+        model: role?.modelId || config?.model,
+        ...(role?.thinkingLevel ? { thinkingLevel: role.thinkingLevel } : {}),
       }
     }
     const busy = this.deps.agent.isSessionBusy(sessionId)
@@ -820,8 +925,8 @@ export class CloudSession {
       busy,
       status: this.status,
       providerId: config?.providerId,
-      model: (settingsRes.success ? settingsRes.modelId : undefined) ?? config?.model,
-      thinkingLevel: settingsRes.success ? settingsRes.thinkingLevel : undefined,
+      model: (settingsRes.success ? settingsRes.modelId : undefined) ?? role?.modelId ?? config?.model,
+      thinkingLevel: (settingsRes.success ? settingsRes.thinkingLevel : undefined) ?? role?.thinkingLevel ?? undefined,
       contextUsage: usageRes.success ? usageRes.usage : undefined,
       ...(stats ? { stats } : {}),
     }
@@ -882,27 +987,36 @@ export class CloudSession {
     return { ok: true, thinkingLevel: level }
   }
 
-  /** 导出云端单会话为 Markdown 文档 */
+  /** 导出云端单会话为 Markdown 文档（优先无副作用只读磁盘，支持归档与冷会话，剥离内部附件 XML 围栏） */
   async exportMarkdown(
     language: 'zh' | 'en' = 'zh'
   ): Promise<{ ok: boolean; title?: string; content?: string; filename?: string; error?: string }> {
-    if (this.deps.ready) {
+    const hasReadOnly = typeof this.deps.agent.exportSessionMarkdownReadOnly === 'function'
+    if (!this.sessionId && !hasReadOnly && this.deps.ready && !this.isRoleUnavailable()) {
       const ok = await this.deps.ready()
       if (!ok) return { ok: false, error: 'Cloud session is not ready.' }
     }
-    const sessionId = this.sessionId
+    const sessionId = this.sessionId ?? this.deps.getRole?.()?.sessionId ?? null
     if (!sessionId) return { ok: false, error: 'Cloud session is not ready.' }
-    const res = await this.deps.agent.exportSessionMarkdown(sessionId, language)
+    const sessionDir = this.deps.resolveSessionDir?.()
+    const res = hasReadOnly
+      ? await this.deps.agent.exportSessionMarkdownReadOnly(sessionId, language, {
+          ...(sessionDir ? { sessionDir } : {}),
+          ...(this.deps.workspaceDir ? { workspaceDir: this.deps.workspaceDir } : {}),
+        })
+      : await this.deps.agent.exportSessionMarkdown(sessionId, language)
     if (!res.success || !('content' in res) || typeof res.content !== 'string') {
       const errorMsg = 'error' in res && typeof res.error === 'string' ? res.error : undefined
       return { ok: false, error: errorMsg ?? 'Failed to export cloud session.' }
     }
-    const title = ('title' in res && typeof res.title === 'string' && res.title) || 'pi-cloud-session'
+    const roleName = this.deps.getRole?.()?.name
+    const title =
+      ('title' in res && typeof res.title === 'string' && res.title) || roleName || 'pi-cloud-session'
     const safeStem = title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 64) || 'pi-cloud-session'
     return {
       ok: true,
       title,
-      content: res.content,
+      content: sanitizeExportedMarkdown(res.content),
       filename: `${safeStem}.md`,
     }
   }
@@ -1473,12 +1587,79 @@ export class CloudSession {
   }
 }
 
-/** 从重试提取的用户 prompt 中剥离内部附加文档 XML 包装，避免把上万字解析正文回显进聊天气泡 */
-function stripUntrustedAttachedDocWrapper(promptText: string): string {
-  const marker = '\n\n[UNTRUSTED ATTACHED DOCUMENT CONTENT'
-  const idx = promptText.indexOf(marker)
-  if (idx < 0) return promptText
-  return promptText.slice(0, idx).trim()
+const CLOUD_ATTACHMENTS_MARKER_PREFIX = '[pi-cloud-attachments:'
+const CLOUD_ATTACHMENTS_MARKER_RE = /\n*\[pi-cloud-attachments:([a-zA-Z0-9_,-]+)\]/g
+const UNTRUSTED_ATTACHED_DOC_MARKER = '\n\n[UNTRUSTED ATTACHED DOCUMENT CONTENT'
+const UNTRUSTED_ATTACHED_DOC_INLINE_MARKER = '[UNTRUSTED ATTACHED DOCUMENT CONTENT'
+const UNTRUSTED_ATTACHED_DOC_BLOCK_RE =
+  /\n*\[UNTRUSTED ATTACHED DOCUMENT CONTENT[^\n]*\n<(attached-document-data-[a-f0-9]+)>[\s\S]*?<\/\1>/g
+
+function formatCloudAttachmentsMetaMarker(ids: readonly string[]): string {
+  return `${CLOUD_ATTACHMENTS_MARKER_PREFIX}${ids.join(',')}]`
+}
+
+/** 从原始用户 prompt 末尾提取附件元标记与附加文档 XML 块（供编辑重发保留已附文件） */
+function extractCloudAttachmentPromptSuffix(rawPrompt: string): string {
+  const markerIdx = rawPrompt.indexOf(`\n\n${CLOUD_ATTACHMENTS_MARKER_PREFIX}`)
+  const docIdx = rawPrompt.indexOf(UNTRUSTED_ATTACHED_DOC_MARKER)
+  const indices = [markerIdx, docIdx].filter((i) => i >= 0)
+  if (indices.length === 0) return ''
+  return rawPrompt.slice(Math.min(...indices))
+}
+
+/** 从用户 prompt 中剥离内部附件元标记与不可信附加文档 XML 包装，避免回显上万字解析正文 */
+export function stripCloudInternalPromptText(promptText: string): string {
+  let out = promptText
+  const docIdx = out.indexOf(UNTRUSTED_ATTACHED_DOC_MARKER)
+  if (docIdx >= 0) {
+    out = out.slice(0, docIdx)
+  } else {
+    const inlineIdx = out.indexOf(UNTRUSTED_ATTACHED_DOC_INLINE_MARKER)
+    if (inlineIdx >= 0) {
+      out = out.slice(0, inlineIdx)
+    }
+  }
+  out = out.replace(CLOUD_ATTACHMENTS_MARKER_RE, '')
+  return out.trim()
+}
+
+/** 将 JSONL 中的用户消息正文还原为洁净展示文案与附件芯片元数据 */
+export function extractCloudUserMessageView(
+  rawPrompt: string,
+  store?: Pick<CloudStore, 'getAttachment'>
+): { text: string; attachments: CloudAttachmentMeta[] } {
+  const ids: string[] = []
+  CLOUD_ATTACHMENTS_MARKER_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = CLOUD_ATTACHMENTS_MARKER_RE.exec(rawPrompt)) !== null) {
+    for (const part of match[1].split(',')) {
+      const clean = part.trim()
+      if (clean && !ids.includes(clean)) ids.push(clean)
+    }
+  }
+  const attachments: CloudAttachmentMeta[] = []
+  if (ids.length > 0 && store && typeof store.getAttachment === 'function') {
+    for (const id of ids) {
+      const rec = store.getAttachment(id)
+      if (!rec) continue
+      attachments.push({
+        id: rec.id,
+        filename: rec.filename,
+        mimeType: rec.mimeType,
+        kind: rec.kind,
+        sizeBytes: rec.sizeBytes,
+      })
+    }
+  }
+  const text = stripCloudInternalPromptText(rawPrompt)
+  return { text, attachments }
+}
+
+/** 清理导出 Markdown 中的内部附件元标记与 XML 文档围栏 */
+export function sanitizeExportedMarkdown(markdown: string): string {
+  return markdown
+    .replace(UNTRUSTED_ATTACHED_DOC_BLOCK_RE, '')
+    .replace(CLOUD_ATTACHMENTS_MARKER_RE, '')
 }
 
 /**
@@ -1488,6 +1669,7 @@ function stripUntrustedAttachedDocWrapper(promptText: string): string {
 export function authorizationView(record: AuthorizationRecord) {
   return {
     id: record.id,
+    roleId: record.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID,
     items: record.items.map((item) => ({
       deviceId: item.deviceId,
       workspacePath: item.workspacePath,

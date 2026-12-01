@@ -160,9 +160,11 @@ describe('Phase 2 Milestone 4 — Zod IPC & Cloud Protocol Schemas', () => {
         parseIpcInput(cloudPairSchema, { baseUrl: 'https://cloud.example.com', code: '123456' }).ok
       ).toBe(true)
       expect(
-        parseIpcInput(cloudSaveConfigSchema, { providerId: 'openai', modelId: 'gpt-5', extra: 1 })
-          .ok
+        parseIpcInput(cloudSaveConfigSchema, { providerId: 'openai', model: 'gpt-5' }).ok
       ).toBe(true)
+      expect(
+        parseIpcInput(cloudSaveConfigSchema, { providerId: 'openai', modelId: 'gpt-5' }).ok
+      ).toBe(false)
     })
   })
 })

@@ -664,10 +664,23 @@ function updateCloudTrayFromFrame(raw: unknown): void {
       const id = String(task.id ?? '')
       const status = String(task.status ?? '')
       if (id && status) {
+        const prevStatus = cloudTrayTaskStatuses.get(id)
         cloudTrayTaskStatuses.set(id, status)
         if (cloudTrayTaskStatuses.size > 200) {
           const firstKey = cloudTrayTaskStatuses.keys().next().value
           if (firstKey) cloudTrayTaskStatuses.delete(firstKey)
+        }
+        if (
+          prevStatus !== status &&
+          (status === 'waiting_human' ||
+            status === 'done' ||
+            status === 'failed' ||
+            status === 'cancelled' ||
+            status === 'interrupted' ||
+            status === 'expired' ||
+            status === 'rejected')
+        ) {
+          cloudTrayUnreadCount += 1
         }
         syncCloudTrayBadge()
       }
@@ -677,6 +690,18 @@ function updateCloudTrayFromFrame(raw: unknown): void {
           ? Math.max(0, Math.floor(event.unreadCount))
           : 0
       syncCloudTrayBadge()
+    } else if (event.type === 'approval_request') {
+      cloudTrayUnreadCount += 1
+      syncCloudTrayBadge()
+    } else if (event.type === 'subagent_run' && event.run && typeof event.run === 'object') {
+      const run = event.run as Record<string, unknown>
+      const status = String(run.status ?? '')
+      const id = String(run.id ?? '')
+      const prevStatus = id ? cloudNotificationTrackers.subagentStatuses.get(id) : undefined
+      if (id && prevStatus !== status && (status === 'completed' || status === 'failed')) {
+        cloudTrayUnreadCount += 1
+        syncCloudTrayBadge()
+      }
     } else if (event.type === 'message_end') {
       const messageId = String(event.messageId ?? '')
       const text = String(event.text ?? '').trim()
@@ -691,6 +716,7 @@ function updateCloudTrayFromFrame(raw: unknown): void {
 const cloudNotificationTrackers: CloudNotificationTrackers = {
   taskStatuses: new Map<string, string>(),
   subagentStatuses: new Map<string, string>(),
+  roleNames: new Map<string, string>(),
 }
 
 const cloudIpcContext: CloudIpcContext = {
@@ -702,6 +728,7 @@ const cloudIpcContext: CloudIpcContext = {
       cloudTrayUnreadCount = 0
       cloudNotificationTrackers.taskStatuses.clear()
       cloudNotificationTrackers.subagentStatuses.clear()
+      cloudNotificationTrackers.roleNames?.clear()
       cloudNotificationTrackers.lastStructuredCompleteAt = undefined
       syncCloudTrayBadge()
     }

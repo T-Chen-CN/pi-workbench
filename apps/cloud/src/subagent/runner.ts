@@ -338,6 +338,28 @@ export class CloudSubagentRunner {
     return true
   }
 
+  /** 中止与指定角色相关的全部运行中后台子任务（角色归档或删除时联动清理） */
+  cancelByRole(roleId: string, reason?: string): number {
+    const clean = roleId.trim()
+    if (!clean) return 0
+    let count = 0
+    for (const entry of [...this.active.values()]) {
+      const caller = entry.record.callerRoleId || CLOUD_DEFAULT_ROLE_ID
+      const target = entry.record.targetRoleId || null
+      if (caller === clean || target === clean) {
+        entry.cancelledByUser = true
+        entry.controller.abort()
+        count += 1
+      }
+    }
+    if (count > 0) {
+      this.deps.logger.info(
+        `[cloud] cancelled ${count} background subtask(s) for role "${clean}"${reason ? ` (${reason})` : ''}`
+      )
+    }
+    return count
+  }
+
   dispose(): void {
     this.disposed = true
     for (const entry of this.active.values()) {
@@ -417,9 +439,13 @@ export class CloudSubagentRunner {
         const report = (result.response ?? '').trim() || '(Background subtask produced an empty response.)'
         const summary = buildSubagentSummary(report)
         let knowledgeDocId: string | null = null
+        const canWriteKnowledge =
+          callerRole?.capabilities.knowledgeWrite !== false &&
+          targetRole?.capabilities.knowledgeWrite !== false
 
         if (
           this.deps.knowledge &&
+          canWriteKnowledge &&
           (record.saveToKnowledge || report.length >= AUTO_ARCHIVE_REPORT_CHARS)
         ) {
           try {
@@ -454,11 +480,15 @@ export class CloudSubagentRunner {
         record.error = result.error || 'Background subtask failed.'
         // 优雅降级：若超时或轮次耗尽前已收集到阶段性成果，保留为部分报告并按需归档，避免主会话重头再搜
         const partial = (result.partialReport ?? '').trim()
+        const canWriteKnowledge =
+          callerRole?.capabilities.knowledgeWrite !== false &&
+          targetRole?.capabilities.knowledgeWrite !== false
         if (partial) {
           record.report = partial
           record.summary = buildSubagentSummary(partial)
           if (
             this.deps.knowledge &&
+            canWriteKnowledge &&
             (record.saveToKnowledge || partial.length >= AUTO_ARCHIVE_REPORT_CHARS)
           ) {
             try {

@@ -99,6 +99,8 @@ export interface CloudAwaySummaryRow {
 
 export interface CloudTaskRow {
   id: string
+  /** 派发该工单的角色 ID（历史老数据缺省按 'default' 理解） */
+  roleId?: string
   title: string
   deviceId: string
   workspacePath: string
@@ -132,6 +134,8 @@ export interface CloudDeviceRow {
 
 export interface CloudAuthorizationRow {
   id: string
+  /** 授予该派活方案的角色 ID */
+  roleId?: string
   items: Array<{ deviceId: string; workspacePath: string }>
   quota: number
   used: number
@@ -544,6 +548,7 @@ export interface CloudSessionState {
   subagentRuns: CloudSubagentRunRow[]
   notices: CloudNotice[]
   awaySummary: CloudAwaySummaryRow | null
+  bootId?: string | null
   lastSeq: number
   lastReadSeq: number
   unreadCount: number
@@ -565,6 +570,7 @@ export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
   subagentRuns: [],
   notices: [],
   awaySummary: null,
+  bootId: null,
   lastSeq: 0,
   lastReadSeq: 0,
   unreadCount: 0,

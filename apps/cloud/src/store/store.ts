@@ -178,7 +178,7 @@ export interface CloudSubagentRunRecord {
   finishedAt: number | null
 }
 
-/** 多角色定义持久化记录（Schema v9；同步落盘 `${dataDir}/roles/<id>/role.json` + `SOUL.md`） */
+/** 多角色定义持久化记录（Schema v9 + v11 最近消息预览；同步落盘 `${dataDir}/roles/<id>/role.json` + `SOUL.md`） */
 export interface CloudRoleRecord {
   id: string
   slug: string
@@ -195,6 +195,8 @@ export interface CloudRoleRecord {
   isDefault: boolean
   archived: boolean
   sortOrder: number
+  lastMessagePreview?: string | null
+  lastMessageAt?: number | null
   createdAt: number
   updatedAt: number
 }
@@ -371,7 +373,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 10
+export const CLOUD_DB_SCHEMA_VERSION = 11
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -447,6 +449,8 @@ interface RoleDbRow {
   is_default: number
   archived: number
   sort_order: number
+  last_message_preview?: string | null
+  last_message_at?: number | null
   created_at: number
   updated_at: number
 }
@@ -485,6 +489,12 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
     isDefault: Boolean(row.is_default),
     archived: Boolean(row.archived),
     sortOrder: Number(row.sort_order ?? 0),
+    ...(typeof row.last_message_preview === 'string' && row.last_message_preview
+      ? { lastMessagePreview: row.last_message_preview }
+      : {}),
+    ...(typeof row.last_message_at === 'number' && Number.isFinite(row.last_message_at)
+      ? { lastMessageAt: row.last_message_at }
+      : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -974,6 +984,7 @@ interface PreparedStatements {
   countActiveRoles: SqliteStatementSync
   upsertRole: SqliteStatementSync
   updateRoleSessionId: SqliteStatementSync
+  updateRoleLastMessage: SqliteStatementSync
   deleteRole: SqliteStatementSync
 
   listRoleReadStates: SqliteStatementSync
@@ -1092,7 +1103,7 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'SELECT data_json FROM authorizations WHERE revoked_at IS NULL AND expires_at > ? ORDER BY confirmed_at DESC'
     ),
     upsertAuthorization: db.prepare(
-      'INSERT INTO authorizations (id, data_json, confirmed_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, confirmed_at = excluded.confirmed_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at'
+      'INSERT INTO authorizations (id, data_json, confirmed_at, expires_at, revoked_at, role_id) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, confirmed_at = excluded.confirmed_at, expires_at = excluded.expires_at, revoked_at = excluded.revoked_at, role_id = excluded.role_id'
     ),
     revokeAuthorization: db.prepare(
       'UPDATE authorizations SET data_json = ?, revoked_at = ? WHERE id = ?'
@@ -1287,22 +1298,25 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deletePushSubscriptionByEndpoint: db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?'),
 
     listRolesActive: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
     ),
     listRolesAll: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
     ),
     getRole: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE id = ?'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE id = ?'
     ),
     findRoleBySlug: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
     ),
     countActiveRoles: db.prepare('SELECT COUNT(*) AS cnt FROM roles WHERE archived = 0'),
     upsertRole: db.prepare(
       'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
     ),
     updateRoleSessionId: db.prepare('UPDATE roles SET session_id = ?, updated_at = ? WHERE id = ?'),
+    updateRoleLastMessage: db.prepare(
+      'UPDATE roles SET last_message_preview = ?, last_message_at = ? WHERE id = ?'
+    ),
     deleteRole: db.prepare('DELETE FROM roles WHERE id = ? AND is_default = 0'),
 
     listRoleReadStates: db.prepare(
@@ -1386,6 +1400,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 10) {
         CloudStore.applyMigrationV10(db)
+      }
+
+      if (readSchemaVersion(db) < 11) {
+        CloudStore.applyMigrationV11(db)
       }
 
       return new CloudStore(db)
@@ -1983,6 +2001,41 @@ export class CloudStore {
       }
       db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);')
       db.exec('PRAGMA user_version = 10;')
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v10 → v11：authorizations 增加 role_id 实现跨角色隔离；roles 增加 last_message_preview/last_message_at 持久化侧栏预览 */
+  private static applyMigrationV11(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const hasCol = (table: string, col: string): boolean => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+        return cols.some((c) => c.name === col)
+      }
+      if (!hasCol('authorizations', 'role_id')) {
+        db.exec("ALTER TABLE authorizations ADD COLUMN role_id TEXT NOT NULL DEFAULT 'default'")
+        db.exec(
+          "UPDATE authorizations SET role_id = COALESCE(NULLIF(TRIM(json_extract(data_json, '$.roleId')), ''), 'default')"
+        )
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_authorizations_role ON authorizations(role_id, revoked_at, expires_at);')
+
+      if (!hasCol('roles', 'last_message_preview')) {
+        db.exec('ALTER TABLE roles ADD COLUMN last_message_preview TEXT')
+      }
+      if (!hasCol('roles', 'last_message_at')) {
+        db.exec('ALTER TABLE roles ADD COLUMN last_message_at INTEGER')
+      }
+
+      db.exec('PRAGMA user_version = 11;')
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -2889,7 +2942,8 @@ export class CloudStore {
         JSON.stringify(next),
         next.confirmedAt,
         next.expiresAt,
-        next.revokedAt ?? null
+        next.revokedAt ?? null,
+        next.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
       )
       return next
     })
@@ -2902,7 +2956,8 @@ export class CloudStore {
         JSON.stringify(record),
         record.confirmedAt,
         record.expiresAt,
-        record.revokedAt ?? null
+        record.revokedAt ?? null,
+        record.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
       )
       this.stmts.pruneExpiredAuthorizations.run(Date.now(), MAX_EXPIRED_AUTHORIZATIONS_RETENTION)
     })
@@ -2915,6 +2970,25 @@ export class CloudStore {
       const next: AuthorizationRecord = { ...existing, revokedAt: existing.revokedAt ?? now }
       this.stmts.revokeAuthorization.run(JSON.stringify(next), next.revokedAt ?? now, id)
       this.stmts.pruneExpiredAuthorizations.run(now, MAX_EXPIRED_AUTHORIZATIONS_RETENTION)
+    })
+  }
+
+  async revokeAuthorizationsByRole(roleId: string, now = Date.now()): Promise<number> {
+    const clean = roleId.trim()
+    if (!clean) return 0
+    return this.runTransaction(() => {
+      const active = this.activeAuthorizations(now)
+      let revoked = 0
+      for (const existing of active) {
+        if ((existing.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== clean) continue
+        const next: AuthorizationRecord = { ...existing, revokedAt: existing.revokedAt ?? now }
+        this.stmts.revokeAuthorization.run(JSON.stringify(next), next.revokedAt ?? now, existing.id)
+        revoked += 1
+      }
+      if (revoked > 0) {
+        this.stmts.pruneExpiredAuthorizations.run(now, MAX_EXPIRED_AUTHORIZATIONS_RETENTION)
+      }
+      return revoked
     })
   }
 
@@ -3703,6 +3777,15 @@ export class CloudStore {
     if (this.closed) return
     this.runTransaction(() => {
       this.stmts.updateRoleSessionId.run(sessionId, updatedAt, id)
+    })
+  }
+
+  updateRoleLastMessage(id: string, preview: string, at: number): void {
+    if (this.closed) return
+    const cleanPreview = preview.trim().slice(0, 140)
+    if (!cleanPreview) return
+    this.runTransaction(() => {
+      this.stmts.updateRoleLastMessage.run(cleanPreview, at, id)
     })
   }
 

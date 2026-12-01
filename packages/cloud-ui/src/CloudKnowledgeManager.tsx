@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen,
   Download,
@@ -23,6 +23,7 @@ import {
   IconButton,
   Input,
   Modal,
+  Select,
   Spinner,
   StreamdownView,
   Textarea,
@@ -38,6 +39,9 @@ export interface CloudKnowledgeManagerProps {
   docs: CloudKnowledgeDocItem[]
   loading?: boolean
   language?: Language
+  /** 外部请求直接打开某篇文档阅读（例如从后台子任务报告徽章跳转） */
+  initialReadDocId?: string | null
+  onInitialReadHandled?: () => void
   onRefresh: () => Promise<void> | void
   onUploadFile: (file: File) => Promise<{ ok: boolean; error?: string }>
   onAddNote: (input: {
@@ -53,7 +57,7 @@ export interface CloudKnowledgeManagerProps {
     input: { title?: string; tags?: string[]; content?: string }
   ) => Promise<{ ok: boolean; doc?: CloudKnowledgeDocItem; error?: string }>
   onDelete: (docId: string) => Promise<{ ok: boolean; error?: string }>
-  onSearch: (query: string) => Promise<CloudKnowledgeSearchHitItem[]>
+  onSearch: (query: string, tag?: string) => Promise<CloudKnowledgeSearchHitItem[]>
   className?: string
 }
 
@@ -86,6 +90,8 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
   docs,
   loading = false,
   language = 'zh',
+  initialReadDocId = null,
+  onInitialReadHandled,
   onRefresh,
   onUploadFile,
   onAddNote,
@@ -124,11 +130,27 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
   const [editError, setEditError] = useState('')
 
   const [searchQuery, setSearchQuery] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
   const [searching, setSearching] = useState(false)
   const [searchHits, setSearchHits] = useState<CloudKnowledgeSearchHitItem[] | null>(null)
 
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [pendingDelete, setPendingDelete] = useState<CloudKnowledgeDocItem | null>(null)
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>()
+    for (const doc of docs) {
+      for (const tag of doc.tags) {
+        if (tag.trim()) set.add(tag.trim())
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [docs])
+
+  const visibleDocs = useMemo(
+    () => (tagFilter ? docs.filter((doc) => doc.tags.includes(tagFilter)) : docs),
+    [docs, tagFilter]
+  )
 
   const handleFileChange = async (files: File[]) => {
     if (files.length === 0) return
@@ -274,9 +296,10 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
     }
   }
 
-  const runSearch = async () => {
+  const runSearch = async (overrideTag?: string) => {
     const seq = ++searchSeqRef.current
     const q = searchQuery.trim()
+    const effectiveTag = overrideTag !== undefined ? overrideTag : tagFilter
     if (!q) {
       setSearchHits(null)
       setSearching(false)
@@ -284,7 +307,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
     }
     setSearching(true)
     try {
-      const hits = await onSearch(q)
+      const hits = await onSearch(q, effectiveTag || undefined)
       if (searchSeqRef.current !== seq) return
       setSearchHits(hits)
     } finally {
@@ -293,6 +316,15 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       }
     }
   }
+
+  useEffect(() => {
+    if (!initialReadDocId || !onReadDoc) return
+    const found = docs.find((d) => d.id === initialReadDocId)
+    if (!found) return
+    void openReader(found)
+    onInitialReadHandled?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialReadDocId, docs])
 
   return (
     <div className={`flex flex-col gap-3 ${className}`}>
@@ -354,10 +386,10 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           </Caption>
         )}
 
-        <div className="mb-3 flex items-center gap-2">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
           <Input
             aria-label={t('cloudKnowledgeSearchPlaceholder')}
-            className="flex-1"
+            className="min-w-[180px] flex-1"
             value={searchQuery}
             placeholder={t('cloudKnowledgeSearchPlaceholder')}
             onChange={(event) => {
@@ -372,6 +404,28 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
               }
             }}
           />
+          {allTags.length > 0 && (
+            <div className="w-36 flex-shrink-0">
+              <Select
+                aria-label={t('cloudKnowledgeTagFilterAria')}
+                value={tagFilter}
+                onChange={(event) => {
+                  const nextTag = event.target.value
+                  setTagFilter(nextTag)
+                  if (searchQuery.trim()) {
+                    void runSearch(nextTag)
+                  }
+                }}
+              >
+                <option value="">{t('cloudKnowledgeTagFilterAll')}</option>
+                {allTags.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -422,7 +476,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           </div>
         )}
 
-        {docs.length === 0 ? (
+        {visibleDocs.length === 0 ? (
           <EmptyState
             icon={BookOpen}
             title={t('cloudKnowledgeEmpty')}
@@ -430,7 +484,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           />
         ) : (
           <div className="flex flex-col divide-y divide-rule-divide border-t border-rule-divide">
-            {docs.map((doc) => (
+            {visibleDocs.map((doc) => (
               <div key={doc.id} className="flex items-start justify-between gap-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">

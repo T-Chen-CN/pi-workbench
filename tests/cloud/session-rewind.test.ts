@@ -85,7 +85,17 @@ describe('Cloud Session Retry & Edit-Resend (M2b)', () => {
     expect(retryRes.success).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(rewindToLastUser).toHaveBeenCalledWith('sess-1', undefined)
-    expect(broadcastSnapshot).toHaveBeenCalledTimes(1)
+    // 回退统一广播 role_rewound 精准刷新目标角色切片，不再调用全量 broadcastSnapshot 打断其他角色
+    expect(broadcastSnapshot).not.toHaveBeenCalled()
+    expect(
+      published.filter(
+        (evt) =>
+          typeof evt === 'object' &&
+          evt !== null &&
+          (evt as { type?: string; roleId?: string }).type === 'role_rewound' &&
+          (evt as { roleId?: string }).roleId === 'default'
+      )
+    ).toHaveLength(1)
     expect(chatCalls[0]).toEqual({ sessionId: 'sess-1', text: 'Original user prompt' })
 
     // Idle -> editResend
@@ -93,7 +103,16 @@ describe('Cloud Session Retry & Edit-Resend (M2b)', () => {
     expect(editRes.success).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(rewindToLastUser).toHaveBeenCalledWith('sess-1', 'Updated prompt')
-    expect(broadcastSnapshot).toHaveBeenCalledTimes(2)
+    expect(broadcastSnapshot).not.toHaveBeenCalled()
+    expect(
+      published.filter(
+        (evt) =>
+          typeof evt === 'object' &&
+          evt !== null &&
+          (evt as { type?: string; roleId?: string }).type === 'role_rewound' &&
+          (evt as { roleId?: string }).roleId === 'default'
+      )
+    ).toHaveLength(2)
     expect(chatCalls[1]).toEqual({ sessionId: 'sess-1', text: 'Updated prompt' })
   })
 

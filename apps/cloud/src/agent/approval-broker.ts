@@ -218,6 +218,21 @@ export class CloudApprovalBroker {
     return true
   }
 
+  /** 中止指定角色的全部待决审批（角色归档或删除时 fail-closed 拒绝） */
+  cancelByRole(roleId: string, reason = 'Role was archived or deleted.'): number {
+    const clean = roleId.trim()
+    if (!clean) return 0
+    let count = 0
+    for (const entry of [...this.pending.values()]) {
+      const owner = entry.approval.roleId?.trim() || 'default'
+      if (owner === clean) {
+        entry.resolve({ action: 'deny', reason })
+        count += 1
+      }
+    }
+    return count
+  }
+
   /** 中止全部待决审批（服务停机或运行时重载） */
   dispose(reason = 'Cloud agent runtime was reloaded or shut down.'): void {
     for (const entry of [...this.pending.values()]) {

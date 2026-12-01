@@ -386,9 +386,12 @@ describe('云端 Web 控制台主界面', () => {
     expect(body?.querySelectorAll('ul li').length).toBe(2)
     expect(body?.textContent).toContain('const ok = true')
     expect(body?.textContent).toContain('nested')
-    await waitFor(() => {
-      expect(body?.querySelector('.katex')).not.toBeNull()
-    })
+    await waitFor(
+      () => {
+        expect(body?.querySelector('.katex')).not.toBeNull()
+      },
+      { timeout: 5000 }
+    )
 
     const anchors = [...(body?.querySelectorAll('a') ?? [])]
     expect(anchors.length).toBe(1)

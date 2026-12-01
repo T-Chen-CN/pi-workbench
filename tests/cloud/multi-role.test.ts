@@ -190,11 +190,11 @@ describe('Multi-Role Schema v9 migration & per-role disk assets', () => {
     await fs.mkdir(legacyMemDir, { recursive: true })
     await fs.writeFile(path.join(legacyMemDir, 'SOUL.md'), '# Legacy Soul\nAlways stay calm.', 'utf-8')
 
-    // Reopen via CloudStore (triggers real v8 -> v9 -> v10 migration)
+    // Reopen via CloudStore (triggers real v8 -> v9 -> v10 -> v11 migration)
     const store = await CloudStore.open(dir)
     const memoryStore = await CloudMemoryStore.open(dir, store)
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(10)
-    expect(store.getSchemaVersion()).toBe(10)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBe(11)
+    expect(store.getSchemaVersion()).toBe(11)
 
     // Built-in default role auto-seeded; legacy data preserved
     const defaultRole = store.getRole(CLOUD_DEFAULT_ROLE_ID)

@@ -40,7 +40,7 @@ import {
 } from './approval-policy.js'
 import { withTimeout, withTimeoutResult } from './async-utils.js'
 import { ensureBashOnPath } from './environment.js'
-import { validateChatImages } from './images.js'
+import { validateChatImages, type ChatImageInput } from './images.js'
 import { createMcpExtension } from './mcp-extension.js'
 import { McpClientHost } from './mcp-host.js'
 import type { McpServerConfig, McpServerStatus, McpToolInfo } from './mcp-types.js'
@@ -969,7 +969,14 @@ export class AgentManager {
   rewindToLastUser(
     sessionId: string,
     newText?: string
-  ): Promise<{ success: boolean; text?: string; context?: MessageContext; error?: string }> {
+  ): Promise<{
+    success: boolean
+    text?: string
+    rawText?: string
+    context?: MessageContext
+    images?: ChatImageInput[]
+    error?: string
+  }> {
     return this.withController(sessionId, (c) => c.rewindToLastUser(newText))
   }
 
@@ -1066,6 +1073,42 @@ export class AgentManager {
         language
       )
     )
+  }
+
+  /**
+   * 无副作用只读拉取会话历史：内存已有活跃控制器则直读，否则直读磁盘 JSONL，
+   * 绝不创建新控制器、不触发配置重建、不挤占多角色 LRU 缓存。
+   */
+  async readSessionHistoryReadOnly(
+    sessionId: string,
+    options?: { sessionDir?: string; workspaceDir?: string }
+  ): Promise<{ success: boolean; history?: AgentMessage[]; title?: string; error?: string }> {
+    const controller = this.controllers.get(sessionId)
+    if (controller) {
+      return {
+        success: true,
+        history: controller.getMessages(),
+        title: controller.getSummary().title || controller.id,
+      }
+    }
+    return this.repository.readSessionHistoryFromDisk(sessionId, options)
+  }
+
+  /** 无副作用只读导出 Markdown：已加载直读内存，未加载/归档直读磁盘 JSONL */
+  async exportSessionMarkdownReadOnly(
+    sessionId: string,
+    language: ExportLanguage = 'zh',
+    options?: { sessionDir?: string; workspaceDir?: string }
+  ): Promise<{ success: boolean; title?: string; content?: string; error?: string }> {
+    const controller = this.controllers.get(sessionId)
+    if (controller) {
+      return this.repository.exportMarkdown(
+        controller.runtime.sessionManager,
+        controller.getSummary().title || controller.id,
+        language
+      )
+    }
+    return this.repository.exportSessionMarkdownFromDisk(sessionId, language, options)
   }
 
   exportSessionHtml(sessionId: string, language: ExportLanguage = 'zh') {

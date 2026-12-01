@@ -317,8 +317,8 @@ describe('Phase 1: Security, Data-Loss Prevention & Infinite-Loop Stop-Gap', () 
     const kb = new CloudKnowledgeService(store)
 
     try {
-      expect(CLOUD_DB_SCHEMA_VERSION).toBe(10)
-      expect(store.getSchemaVersion()).toBe(10)
+      expect(CLOUD_DB_SCHEMA_VERSION).toBe(11)
+      expect(store.getSchemaVersion()).toBe(11)
 
       // Build a large markdown note producing > 35 chunks
       const sections: string[] = []
@@ -517,6 +517,14 @@ describe('Phase 1: Security, Data-Loss Prevention & Infinite-Loop Stop-Gap', () 
     try {
       await waitFrame((f) => f.type === 'snapshot')
 
+      // 2. Restarted server buckets the persisted default-role task into `default` (not global),
+      // so marking `architect` read leaves `default`'s unread intact (no cross-role wipe & no storm),
+      // and marking `default` read clears it cleanly to 0.
+      const defaultBefore = snapBefore.roles?.find((r) => r.id === 'default')
+      const archBefore = snapBefore.roles?.find((r) => r.id === 'architect')
+      expect(defaultBefore?.unreadCount).toBe(1)
+      expect(archBefore?.unreadCount).toBe(0)
+
       const readStatePromise = waitFrame(
         (f) => f.type === 'event' && (f.event as { type?: string })?.type === 'read_state'
       )
@@ -533,7 +541,29 @@ describe('Phase 1: Security, Data-Loss Prevention & Infinite-Loop Stop-Gap', () 
       const evt = readFrame.event as { roleId?: string; unreadCount?: number; roleUnreadCount?: number }
       expect(evt.roleId).toBe('architect')
       expect(evt.roleUnreadCount).toBe(0)
-      expect(evt.unreadCount).toBe(0)
+      expect(evt.unreadCount).toBe(1)
+
+      const defaultReadPromise = waitFrame(
+        (f) => f.type === 'event' && (f.event as { type?: string })?.type === 'read_state'
+      )
+      ws.send(
+        JSON.stringify({
+          v: CLOUD_PROTOCOL_VERSION,
+          type: 'mark_read',
+          seq: snapBefore.lastSeq,
+          roleId: 'default',
+          at: Date.now(),
+        })
+      )
+      const defaultReadFrame = await defaultReadPromise
+      const defaultEvt = defaultReadFrame.event as {
+        roleId?: string
+        unreadCount?: number
+        roleUnreadCount?: number
+      }
+      expect(defaultEvt.roleId).toBe('default')
+      expect(defaultEvt.roleUnreadCount).toBe(0)
+      expect(defaultEvt.unreadCount).toBe(0)
     } finally {
       ws.close()
     }

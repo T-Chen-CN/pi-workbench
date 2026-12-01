@@ -6,6 +6,8 @@ import { CLOUD_PROVIDER_PRESETS, type CloudCatalogModel } from './types'
 
 export interface CloudConfigFormProps {
   providerId: string
+  /** 当前服务端已保存的供应商 ID（同供应商切模型时提示留空沿用已保存 Key） */
+  savedProviderId?: string | null
   model: string
   apiKey: string
   apiKeyMasked?: string
@@ -34,6 +36,7 @@ export interface CloudConfigFormProps {
  */
 export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
   providerId,
+  savedProviderId,
   model,
   apiKey,
   apiKeyMasked,
@@ -87,8 +90,11 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
     return parts.join(' · ')
   }, [selectedEntry, language])
 
+  const canKeepSavedKey = Boolean(apiKeyMasked) && (!savedProviderId || savedProviderId === providerId)
   const maskedHintText = apiKeyMasked
-    ? translate(language, 'cloudApiKeyHint', { mask: apiKeyMasked })
+    ? translate(language, canKeepSavedKey ? 'cloudApiKeyHintKeep' : 'cloudApiKeyHint', {
+        mask: apiKeyMasked,
+      })
     : undefined
 
   const modelLabel = showModelCountInLabel

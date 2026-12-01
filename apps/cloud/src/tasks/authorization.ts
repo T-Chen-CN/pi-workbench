@@ -14,6 +14,8 @@ export interface AuthorizationScopeItem {
 
 export interface AuthorizationRecord {
   id: string
+  /** 授予该派活方案的角色 ID（历史旧记录缺省按 'default' 处理） */
+  roleId?: string
   items: AuthorizationScopeItem[]
   /** 工单额度（O-06：初始 5 张，按工单计不按工作单元计） */
   quota: number
@@ -31,12 +33,19 @@ export type DispatchCheck =
 
 export function checkDispatch(
   authorization: AuthorizationRecord | undefined | null,
-  request: { deviceId: string; workspacePath: string; sameUnit?: boolean },
+  request: { deviceId: string; workspacePath: string; sameUnit?: boolean; roleId?: string },
   now = Date.now()
 ): DispatchCheck {
   if (!authorization) return { ok: false, code: 'unknown-authorization' }
   if (authorization.revokedAt) return { ok: false, code: 'revoked' }
   if (authorization.expiresAt <= now) return { ok: false, code: 'expired' }
+
+  if (request.roleId) {
+    const authRoleId = authorization.roleId?.trim() || 'default'
+    if (authRoleId !== request.roleId) {
+      return { ok: false, code: 'out-of-scope' }
+    }
+  }
 
   const inScope = authorization.items.some(
     (item) =>

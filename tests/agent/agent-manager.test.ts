@@ -2618,6 +2618,7 @@ describe('retry and edit-resend', () => {
     await expect(manager.rewindToLastUser('session-1')).resolves.toEqual({
       success: true,
       text: 'second question',
+      rawText: 'second question',
     })
     expect(session.navigateTree).toHaveBeenCalledWith('u2', { summarize: false })
   })
@@ -2630,6 +2631,7 @@ describe('retry and edit-resend', () => {
     await expect(manager.rewindToLastUser('session-1', 'edited question')).resolves.toEqual({
       success: true,
       text: 'edited question',
+      rawText: 'second question',
     })
   })
 

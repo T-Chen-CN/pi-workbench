@@ -747,7 +747,7 @@ describe('Phase 2: HTTP routes (C-11, P1 #4, P1 #8, P2 #1)', () => {
     })
     expect(mem.roleId).toBe(chiefData.role.id)
 
-    // Archive role -> GET /v1/session/history returns 409
+    // Archive role -> read-only GET /v1/session/history succeeds (200), while write op compact returns 409
     const archiveRes = await fetch(`${baseUrl}/v1/roles/${chiefData.role.id}`, {
       method: 'PUT',
       headers: { cookie, 'content-type': 'application/json' },
@@ -757,7 +757,13 @@ describe('Phase 2: HTTP routes (C-11, P1 #4, P1 #8, P2 #1)', () => {
     const histRes = await fetch(`${baseUrl}/v1/session/history?roleId=${chiefData.role.id}`, {
       headers: { cookie },
     })
-    expect(histRes.status).toBe(409)
+    expect(histRes.status).toBe(200)
+    const compactRes = await fetch(`${baseUrl}/v1/session/compact`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', origin: baseUrl },
+      body: JSON.stringify({ roleId: chiefData.role.id }),
+    })
+    expect(compactRes.status).toBe(409)
 
     const delRes = await fetch(`${baseUrl}/v1/roles/${chiefData.role.id}`, {
       method: 'DELETE',

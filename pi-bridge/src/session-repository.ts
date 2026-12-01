@@ -501,4 +501,90 @@ export class SessionRepository {
     if (!file) return { success: false, error: 'This session has not been saved yet.' }
     return { success: true, title, path: file }
   }
+
+  /**
+   * 无副作用只读打开磁盘会话 JSONL（不初始化 AgentSession / LLM / MCP，也不触发 LRU 淘汰）。
+   * 适用于归档角色回看、未加载角色的历史分页/导出以及服务重启后的冷盘元数据水合。
+   */
+  private async openDiskSessionManagerReadOnly(
+    sessionId: string,
+    options?: { sessionDir?: string; workspaceDir?: string }
+  ): Promise<{ manager: SessionManager; title: string } | null> {
+    if (!isSafeSessionId(sessionId)) return null
+    const config = this.deps.getConfig()
+    const targetDir = options?.sessionDir?.trim()
+      ? path.resolve(options.sessionDir)
+      : this.resolveSessionDir(sessionId)
+    const fallbackRoot = options?.workspaceDir?.trim()
+      ? path.resolve(options.workspaceDir)
+      : config?.resolveSessionRoot?.(sessionId) ?? config?.workspaceDir
+
+    let file: string | null = null
+    if (config) {
+      file = await this.findSessionFile(sessionId, fallbackRoot, targetDir)
+    } else if (targetDir && existsSync(targetDir)) {
+      try {
+        if (fallbackRoot && typeof SessionManager.findById === 'function') {
+          file = SessionManager.findById(fallbackRoot, sessionId, targetDir) ?? null
+        }
+        if (!file && typeof SessionManager.listAll === 'function') {
+          const infos = await SessionManager.listAll(targetDir)
+          file = infos.find((info) => info.id === sessionId)?.path ?? null
+        }
+      } catch (error) {
+        this.deps.getLogger().warn('[Agent Manager] Failed to locate read-only session file:', error)
+        return null
+      }
+    }
+    if (!file || !existsSync(file)) return null
+
+    try {
+      const header = await readSessionHeaderInfo(file)
+      const root = (header.exists && header.cwd) || fallbackRoot || targetDir
+      const manager = SessionManager.open(file, targetDir, root)
+      const settled = this.deps.getSettledTitle?.(sessionId)
+      const nameFromEntries =
+        typeof (manager as { getSessionName?: () => string | undefined }).getSessionName === 'function'
+          ? (manager as { getSessionName: () => string | undefined }).getSessionName()
+          : undefined
+      const title = (settled || nameFromEntries || sessionId).trim().slice(0, 80)
+      return { manager, title }
+    } catch (error) {
+      this.deps.getLogger().warn('[Agent Manager] Failed to open read-only session JSONL:', error)
+      return null
+    }
+  }
+
+  /** 无副作用只读投影磁盘会话的全部消息（ADR-003 统一投影口径） */
+  async readSessionHistoryFromDisk(
+    sessionId: string,
+    options?: { sessionDir?: string; workspaceDir?: string }
+  ): Promise<{ success: boolean; history?: AgentMessage[]; title?: string; error?: string }> {
+    const opened = await this.openDiskSessionManagerReadOnly(sessionId, options)
+    if (!opened) return { success: false, error: 'Session not found on disk.' }
+    const extrasResult = await this.loadExtrasWithStatus(sessionId).catch(() => ({
+      extras: emptyExtras(),
+      corrupted: false,
+    }))
+    const fallbackWorkspace =
+      options?.workspaceDir ?? this.deps.getConfig()?.workspaceDir ?? opened.manager.getCwd()
+    const history = deriveMessages(activeTimeline(opened.manager), {
+      thinkingDurations: extrasResult.extras.thinkingDurations,
+      toolFilePath: (toolName: string, args: any) =>
+        resolveToolFilePath(toolName, args, opened.manager.getCwd(), fallbackWorkspace),
+      isLiveStreaming: false,
+    })
+    return { success: true, history, title: opened.title }
+  }
+
+  /** 无副作用只读导出磁盘会话为 Markdown */
+  async exportSessionMarkdownFromDisk(
+    sessionId: string,
+    language: ExportLanguage = 'zh',
+    options?: { sessionDir?: string; workspaceDir?: string }
+  ): Promise<{ success: boolean; title?: string; content?: string; error?: string }> {
+    const opened = await this.openDiskSessionManagerReadOnly(sessionId, options)
+    if (!opened) return { success: false, error: 'Session not found on disk.' }
+    return this.exportMarkdown(opened.manager, opened.title, language)
+  }
 }

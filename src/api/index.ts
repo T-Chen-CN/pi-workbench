@@ -516,6 +516,14 @@ const mockAPI = {
     success: false,
     error: 'Cloud pairing is only available in the Electron app',
   }),
+  cloudTestConnection: async () => ({
+    success: false,
+    error: 'Cloud connection test is only available in the Electron app',
+  }),
+  cloudAuthorizationsRevoke: async () => ({
+    success: false,
+    error: 'Cloud authorizations are only available in the Electron app',
+  }),
   cloudRefreshWorkspaces: async () => ({
     success: false,
     error: 'Cloud pairing is only available in the Electron app',
@@ -637,6 +645,18 @@ const mockAPI = {
     error: 'Cloud schedules are only available in the Electron app',
   }),
   cloudAttachmentsUpload: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
+  cloudAttachmentsDelete: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
+  cloudAttachmentsOpen: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
+  cloudAttachmentsThumbnail: async () => ({
     success: false,
     error: 'Cloud attachments are only available in the Electron app',
   }),
@@ -1171,11 +1191,13 @@ export const api = {
   cloudClientState: createContractApiCall(getBridge, 'cloudClientState', {
     onError: () => ({ success: false, state: { status: 'closed' } }),
   }),
+  cloudTestConnection: createContractApiCall(getBridge, 'cloudTestConnection'),
   cloudGetConfig: createContractApiCall(getBridge, 'cloudGetConfig'),
   cloudSaveConfig: createContractApiCall(getBridge, 'cloudSaveConfig'),
   cloudFetchModels: createContractApiCall(getBridge, 'cloudFetchModels', {
     onError: (error) => ({ success: false, models: [], error }),
   }),
+  cloudAuthorizationsRevoke: createContractApiCall(getBridge, 'cloudAuthorizationsRevoke'),
   cloudGetMemoryData: createContractApiCall(getBridge, 'cloudGetMemoryData'),
   cloudAddMemory: createContractApiCall(getBridge, 'cloudAddMemory'),
   cloudUpdateMemory: createContractApiCall(getBridge, 'cloudUpdateMemory'),
@@ -1183,7 +1205,7 @@ export const api = {
   cloudSaveDoc: createContractApiCall(getBridge, 'cloudSaveDoc'),
   cloudRunDream: createContractApiCall(getBridge, 'cloudRunDream'),
   cloudMcpList: createContractApiCall(getBridge, 'cloudMcpList', {
-    fallback: () => ({ success: true, servers: [] }),
+    fallback: () => ({ success: false, servers: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, servers: [], error }),
   }),
   cloudMcpSave: createContractApiCall(getBridge, 'cloudMcpSave'),
@@ -1192,7 +1214,12 @@ export const api = {
   cloudWebSearchGet: createContractApiCall(getBridge, 'cloudWebSearchGet'),
   cloudWebSearchSave: createContractApiCall(getBridge, 'cloudWebSearchSave'),
   cloudSchedulesList: createContractApiCall(getBridge, 'cloudSchedulesList', {
-    fallback: () => ({ success: true, schedules: [], runs: [] }),
+    fallback: () => ({
+      success: false,
+      schedules: [],
+      runs: [],
+      error: 'Electron bridge unavailable',
+    }),
     onError: (error) => ({ success: false, schedules: [], error }),
   }),
   cloudSchedulesCreate: createContractApiCall(getBridge, 'cloudSchedulesCreate'),
@@ -1200,12 +1227,15 @@ export const api = {
   cloudSchedulesDelete: createContractApiCall(getBridge, 'cloudSchedulesDelete'),
   cloudSchedulesRunNow: createContractApiCall(getBridge, 'cloudSchedulesRunNow'),
   cloudSchedulesRuns: createContractApiCall(getBridge, 'cloudSchedulesRuns', {
-    fallback: () => ({ success: true, runs: [] }),
+    fallback: () => ({ success: false, runs: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, runs: [], error }),
   }),
   cloudAttachmentsUpload: createContractApiCall(getBridge, 'cloudAttachmentsUpload'),
+  cloudAttachmentsDelete: createContractApiCall(getBridge, 'cloudAttachmentsDelete'),
+  cloudAttachmentsOpen: createContractApiCall(getBridge, 'cloudAttachmentsOpen'),
+  cloudAttachmentsThumbnail: createContractApiCall(getBridge, 'cloudAttachmentsThumbnail'),
   cloudKnowledgeList: createContractApiCall(getBridge, 'cloudKnowledgeList', {
-    fallback: () => ({ success: true, docs: [] }),
+    fallback: () => ({ success: false, docs: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, docs: [], error }),
   }),
   cloudKnowledgeRead: createContractApiCall(getBridge, 'cloudKnowledgeRead'),
@@ -1214,18 +1244,23 @@ export const api = {
   cloudKnowledgeUpload: createContractApiCall(getBridge, 'cloudKnowledgeUpload'),
   cloudKnowledgeDelete: createContractApiCall(getBridge, 'cloudKnowledgeDelete'),
   cloudKnowledgeSearch: createContractApiCall(getBridge, 'cloudKnowledgeSearch', {
-    fallback: () => ({ success: true, hits: [] }),
+    fallback: () => ({ success: false, hits: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, hits: [], error }),
   }),
   cloudApprovalsList: createContractApiCall(getBridge, 'cloudApprovalsList', {
-    fallback: () => ({ success: true, pending: [], policies: [] }),
+    fallback: () => ({
+      success: false,
+      pending: [],
+      policies: [],
+      error: 'Electron bridge unavailable',
+    }),
     onError: (error) => ({ success: false, pending: [], policies: [], error }),
   }),
   cloudApprovalsRespond: createContractApiCall(getBridge, 'cloudApprovalsRespond'),
   cloudApprovalsSetPolicy: createContractApiCall(getBridge, 'cloudApprovalsSetPolicy'),
   cloudApprovalsDeletePolicy: createContractApiCall(getBridge, 'cloudApprovalsDeletePolicy'),
   cloudSubtasksList: createContractApiCall(getBridge, 'cloudSubtasksList', {
-    fallback: () => ({ success: true, runs: [] }),
+    fallback: () => ({ success: false, runs: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, runs: [], error }),
   }),
   cloudSubtasksGet: createContractApiCall(getBridge, 'cloudSubtasksGet'),
@@ -1240,7 +1275,12 @@ export const api = {
   cloudNotificationsDeleteSub: createContractApiCall(getBridge, 'cloudNotificationsDeleteSub'),
   cloudNotificationsTest: createContractApiCall(getBridge, 'cloudNotificationsTest'),
   cloudRolesList: createContractApiCall(getBridge, 'cloudRolesList', {
-    fallback: () => ({ success: true, roles: [], templates: [] }),
+    fallback: () => ({
+      success: false,
+      roles: [],
+      templates: [],
+      error: 'Electron bridge unavailable',
+    }),
     onError: (error) => ({ success: false, roles: [], templates: [], error }),
   }),
   cloudRolesCreate: createContractApiCall(getBridge, 'cloudRolesCreate'),

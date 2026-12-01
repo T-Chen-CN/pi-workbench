@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力（P0 审批与多轮 Sub-Agent + Phase 1 自有客户端主动通知/PWA Web Push/桌面原生云端通知 + Phase 2 知识库阅读编辑/会话控制/孤儿清理/并行防抖聚合 + Multi-Role 多角色独立对话/独立文件资产/分层共享记忆/后台专家委派）：Node 24 `node:sqlite` (WAL) v9 关系化索引 + 角色目录与独立 `roles/<id>/` 文件资产 + 记忆/梦境/加密 MCP/定时调度/附件与 FTS5 知识库/工具审批策略/后台 Sub-Agent/推送订阅入库 + `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role 隔离加固与双端对齐：Node 24 `node:sqlite` (WAL) v11 关系化索引 + 角色目录与独立 `roles/<id>/` 文件资产（角色级授权/工单/记忆/归档清理/冷预览持久化）+ 记忆/梦境/加密 MCP/定时调度/附件回放与 FTS5 知识库/工具审批策略/后台 Sub-Agent/推送订阅入库 + `@pi-workbench/cloud-ui` 双端共享管理**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Agent P0–P1 全面加固与双端齐平（2026-12-01）**：SQLite 升级至 Schema v11（`authorizations.role_id` + `roles.last_message_preview`/`last_message_at`）——① 多角色全栈隔离与归档清理：派活授权/工单工具按角色强校验、取消静默回落 `default`、`memoryReadWrite`/`knowledgeWrite`/`subagents` 能力闸门强制生效、`search_knowledge` 加随机 nonce 围栏、角色归档同步清理审批/子任务/授权/日程、未读分桶严格按角色隔离且持久化冷预览；② 附件/回放/运维闭环：历史回放剥离 XML 围栏并恢复附件芯片、重发/编辑保留图片与附件、新增无副作用磁盘只读历史/导出（支持归档角色）、WS 重连携带 `bootId` 防服务重启错位、同供应商切模型免重填 Key、Web 设置新增 `POST /v1/account/password` 修改管理员密码与 `SOUL.md` 按活跃角色编辑；③ 桌面端与 Web UI 齐平：新增 5 条云端 IPC（连通性测试/撤销授权/附件删除/鉴权打开/缩略图代理）、按角色隔离草稿与附件、系统通知含角色前缀与子任务直达、MCP 测后保留策略下拉、非聊天页待审批提醒条与窄屏适配。
 
 - **Cloud Personal Agent · Multi-Role 多角色与后台专家协同（2026-12-01）**：零新增 npm 依赖，SQLite 升级至 Schema v9（`roles` / `role_read_state` + `memories`/`schedules`/`tasks`/`subagent_runs` 角色归属列，现网数据 100% 无损升级）与 WS v1 `multi-role` 能力——① 独立角色对话与独立落盘资产：内置 `default` 主管家（原地承接 `agent/sessions/` 与 `memory/SOUL.md`）+ 最多 50 个活跃自定义角色（4 个一键启动模板），每角色拥有独立目录 `roles/<id>/{role.json,SOUL.md,sessions/}`、独立会话历史、独立模型/思考档位覆写、独立能力白名单（含 MCP `all`/`selected`/`none`）、独立未读角标与 `/?role=<id>` 推送深链，服务端 `CloudSessionPool` 懒加载并按 LRU 6 淘汰空闲控制器保护 VPS 内存；② 后台专家委派：支持 `list_roles` 与 `spawn_subtask({ role })` 点名任意启用 `allowAsSubagent` 的专家角色，继承其人设/模型/知识库标签并强制取「角色能力 ∩ 严格只读边界」交集（Depth=1）；③ 分层共享记忆（`global_plus_role` / `role_only` / `global_only` 与按作用域隔离的梦境整理），以及桌面端（`cloud:roles:*` IPC + `CloudView`）与 Web/PWA 共享的 `CloudRoleSidebar` / `CloudRoleMobileBar` / `CloudRoleEditorModal`。
 

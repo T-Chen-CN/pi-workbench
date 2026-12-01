@@ -80,8 +80,32 @@ export interface SessionNotification {
 export interface CloudNotificationTrackers {
   taskStatuses: Map<string, string>
   subagentStatuses: Map<string, string>
+  /** 角色 ID → 展示名称（仅缓存非默认角色用于原生通知标题 `[角色名]` 前缀） */
+  roleNames?: Map<string, string>
   /** 最近一次由工单/子任务触发完成类通知的时间戳，避免紧随其后的主会话摘要重复弹通知 */
   lastStructuredCompleteAt?: number
+}
+
+function syncRoleNameCache(trackers: CloudNotificationTrackers, rawRoles: unknown): void {
+  if (!Array.isArray(rawRoles)) return
+  if (!trackers.roleNames) trackers.roleNames = new Map<string, string>()
+  trackers.roleNames.clear()
+  for (const item of rawRoles) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const isDefault = Boolean(rec.isDefault) || id === 'default'
+    if (id && name && !isDefault) {
+      trackers.roleNames.set(id, name)
+    }
+  }
+}
+
+function roleTitlePrefix(trackers: CloudNotificationTrackers, roleId?: string): string {
+  if (!roleId || roleId === 'default') return ''
+  const name = trackers.roleNames?.get(roleId)
+  return name ? `[${name}] ` : ''
 }
 
 /**
@@ -101,6 +125,7 @@ export function extractCloudFrameNotification(
     const snap = record.snapshot as Record<string, unknown>
     trackers.taskStatuses.clear()
     trackers.subagentStatuses.clear()
+    syncRoleNameCache(trackers, snap.roles)
     if (Array.isArray(snap.tasks)) {
       for (const item of snap.tasks) {
         if (item && typeof item === 'object') {
@@ -127,6 +152,11 @@ export function extractCloudFrameNotification(
   }
   const event = record.event as Record<string, unknown>
 
+  if (event.type === 'roles_updated') {
+    syncRoleNameCache(trackers, event.roles)
+    return null
+  }
+
   if (event.type === 'approval_request' && event.approval && typeof event.approval === 'object') {
     const req = event.approval as Record<string, unknown>
     const serverName = typeof req.serverName === 'string' ? req.serverName.trim() : ''
@@ -135,6 +165,7 @@ export function extractCloudFrameNotification(
       (typeof req.toolName === 'string' ? req.toolName.trim() : '')
     const summary = typeof req.summary === 'string' ? req.summary.trim() : ''
     const roleId = typeof req.roleId === 'string' && req.roleId.trim() ? req.roleId.trim() : undefined
+    const rolePrefix = roleTitlePrefix(trackers, roleId)
     const prefix = serverName ? `${serverName} · ${tool}` : tool
     const body = summary ? `${prefix}：${summary}` : prefix || (zh ? '需要你的确认' : 'Action requires confirmation')
     return {
@@ -143,7 +174,7 @@ export function extractCloudFrameNotification(
       ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
-      title: zh ? 'Pi Cloud · 需要确认操作' : 'Pi Cloud · Approval required',
+      title: zh ? `Pi Cloud · ${rolePrefix}需要确认操作` : `Pi Cloud · ${rolePrefix}Approval required`,
       body: notificationSummary(body),
     }
   }
@@ -164,6 +195,9 @@ export function extractCloudFrameNotification(
       (typeof run.callerRoleId === 'string' && run.callerRoleId.trim()) ||
       (typeof run.targetRoleId === 'string' && run.targetRoleId.trim()) ||
       undefined
+    const targetName = typeof run.targetRoleName === 'string' && run.targetRoleName.trim()
+      ? `[${run.targetRoleName.trim()}] `
+      : roleTitlePrefix(trackers, roleId)
     const titleText = String(run.title ?? id)
     const detail =
       status === 'completed'
@@ -175,15 +209,15 @@ export function extractCloudFrameNotification(
       target: 'cloud',
       ...(roleId ? { roleId } : {}),
       workspaceDir: null,
-      sessionId: 'cloud',
+      sessionId: 'cloud:subtasks',
       title:
         status === 'completed'
           ? zh
-            ? 'Pi Cloud · 后台调研已完成'
-            : 'Pi Cloud · Background research finished'
+            ? `Pi Cloud · ${targetName}后台调研已完成`
+            : `Pi Cloud · ${targetName}Background research finished`
           : zh
-            ? 'Pi Cloud · 后台调研未完成'
-            : 'Pi Cloud · Background research failed',
+            ? `Pi Cloud · ${targetName}后台调研未完成`
+            : `Pi Cloud · ${targetName}Background research failed`,
       body: notificationSummary(`${titleText} · ${detail}`),
     }
   }
@@ -203,6 +237,7 @@ export function extractCloudFrameNotification(
     if (status !== 'waiting_human' && status !== 'done' && status !== 'failed') return null
     const roleId =
       typeof task.roleId === 'string' && task.roleId.trim() ? task.roleId.trim() : undefined
+    const rolePrefix = roleTitlePrefix(trackers, roleId)
     const spec = task.spec && typeof task.spec === 'object' ? (task.spec as Record<string, unknown>) : {}
     const taskTitle = String(spec.title ?? id)
     if (status === 'done') trackers.lastStructuredCompleteAt = now
@@ -215,15 +250,15 @@ export function extractCloudFrameNotification(
       title:
         status === 'waiting_human'
           ? zh
-            ? 'Pi Cloud · 工单等待你的决定'
-            : 'Pi Cloud · Task awaiting decision'
+            ? `Pi Cloud · ${rolePrefix}工单等待你的决定`
+            : `Pi Cloud · ${rolePrefix}Task awaiting decision`
           : status === 'done'
             ? zh
-              ? 'Pi Cloud · 工单已完成'
-              : 'Pi Cloud · Task completed'
+              ? `Pi Cloud · ${rolePrefix}工单已完成`
+              : `Pi Cloud · ${rolePrefix}Task completed`
             : zh
-              ? 'Pi Cloud · 工单执行失败'
-              : 'Pi Cloud · Task failed',
+              ? `Pi Cloud · ${rolePrefix}工单执行失败`
+              : `Pi Cloud · ${rolePrefix}Task failed`,
       body: notificationSummary(`${id} · ${taskTitle}`),
     }
   }
@@ -238,13 +273,14 @@ export function extractCloudFrameNotification(
     }
     const roleId =
       typeof event.roleId === 'string' && event.roleId.trim() ? event.roleId.trim() : undefined
+    const rolePrefix = roleTitlePrefix(trackers, roleId)
     return {
       kind: 'complete',
       target: 'cloud',
       ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
-      title: zh ? 'Pi Cloud · 收到新回复' : 'Pi Cloud · New reply',
+      title: zh ? `Pi Cloud · ${rolePrefix}收到新回复` : `Pi Cloud · ${rolePrefix}New reply`,
       body: notificationSummary(text),
     }
   }

@@ -30,6 +30,8 @@ export interface CloudSessionControlsProps {
   loading?: boolean
   busy?: boolean
   language?: Language
+  /** 当前角色展示名（历史搜索结果助手标签，缺省回退 'CLOUD'） */
+  assistantLabel?: string
   onRefresh: () => Promise<void> | void
   onCompact: () => Promise<{ ok: boolean; error?: string }>
   onChangeThinking: (level: string) => Promise<{ ok: boolean; error?: string }>
@@ -53,13 +55,14 @@ function formatCostUsd(cost: number | undefined): string {
 
 /**
  * 云端单会话快捷控制栏（桌面端 CloudView 与云端 Web 共用）：
- * 展示上下文占用百分比、累计 Token/费用统计、切换思考档位、空闲时手动压缩上下文、历史全文搜索与一键导出 Markdown。
+ * 展示上下文占用百分比、当前生效模型、累计 Token/费用统计、切换思考档位、空闲时手动压缩上下文、历史全文搜索与一键导出 Markdown。
  */
 export const CloudSessionControls: React.FC<CloudSessionControlsProps> = ({
   status,
   loading = false,
   busy = false,
   language = 'zh',
+  assistantLabel,
   onRefresh,
   onCompact,
   onChangeThinking,
@@ -171,6 +174,15 @@ export const CloudSessionControls: React.FC<CloudSessionControlsProps> = ({
             </>
           ) : (
             <DataText className="text-ink-muted">{t('cloudSessionContextUnknown')}</DataText>
+          )}
+
+          {status?.model && (
+            <DataText
+              className="border-l border-rule-divide pl-2 text-ink-muted"
+              title={`${t('cloudSessionModelLabel')}: ${status.model}`}
+            >
+              {status.model}
+            </DataText>
           )}
 
           {ready && stats && stats.tokens > 0 && (
@@ -320,7 +332,7 @@ export const CloudSessionControls: React.FC<CloudSessionControlsProps> = ({
                       >
                         <div className="flex items-center gap-2 type-caption text-ink-muted">
                           <span className="type-eyebrow">
-                            {msg.role === 'user' ? 'YOU' : 'CLOUD'}
+                            {msg.role === 'user' ? 'YOU' : assistantLabel || 'CLOUD'}
                           </span>
                           <DataText>{formatCloudTime(msg.at, true)}</DataText>
                         </div>

@@ -23,6 +23,7 @@ export const DEFAULT_MAX_HOT_SESSIONS = 6
 export interface CloudSessionPoolDeps {
   dataDir: string
   agentDir: string
+  workspaceDir?: string
   agent: AgentManager
   store: CloudStore
   getHub: () => Hub
@@ -131,6 +132,7 @@ export class CloudSessionPool {
         ? { subagentEventThrottleMs: this.deps.subagentEventThrottleMs }
         : {}),
       resolveSessionDir: () => resolveRoleSessionDir(this.deps.dataDir, this.deps.agentDir, id),
+      ...(this.deps.workspaceDir ? { workspaceDir: this.deps.workspaceDir } : {}),
       getRole: () => this.deps.store.getRole(id),
       onBeforeBindSession: (sessionId) => {
         this.sessionIdToRoleId.set(sessionId, id)
@@ -370,6 +372,33 @@ export class CloudSessionPool {
     })
   }
 
+  /** 服务启动时对非活跃但有磁盘记录的角色执行冷盘水合：计算重启前未读助手消息数并回填最近预览 */
+  async hydrateColdRoleMetadata(
+    persistedReadAtByRole: ReadonlyMap<string, number>
+  ): Promise<Map<string, number>> {
+    const unreadByRole = new Map<string, number>()
+    const activeRoles = this.deps.store.listRoles({ includeArchived: false })
+    for (const role of activeRoles) {
+      if (!role.sessionId) continue
+      const baseline = persistedReadAtByRole.get(role.id)
+      const needsPreview = !role.lastMessagePreview
+      if (baseline === undefined && !needsPreview) continue
+      const session = this.getOrCreate(role.id)
+      try {
+        const meta = await session.readColdMetadata(baseline)
+        if (baseline !== undefined && meta.unreadCount > 0) {
+          unreadByRole.set(role.id, meta.unreadCount)
+        }
+      } catch (error) {
+        this.deps.logger.warn(
+          `[cloud] failed to hydrate cold metadata for role "${role.id}":`,
+          error
+        )
+      }
+    }
+    return unreadByRole
+  }
+
   /** 汇总所有角色的 WS 通讯录摘要（含实时状态、未读数与最近消息预览） */
   listRoleSummaries(
     unreadForRole: (roleId: string) => number,
@@ -380,6 +409,9 @@ export class CloudSessionPool {
       const session = this.sessions.get(role.id)
       const runtime = session?.runtimeState()
       const lastMeta = session?.getLastMessageMeta()
+      const preview = lastMeta?.preview ?? role.lastMessagePreview ?? undefined
+      const lastAt =
+        lastMeta?.at ?? (typeof role.lastMessageAt === 'number' ? role.lastMessageAt : undefined)
       return {
         id: role.id,
         slug: role.slug,
@@ -397,8 +429,8 @@ export class CloudSessionPool {
         status: runtime?.status ?? 'idle',
         canStopReply: runtime?.canStopReply ?? false,
         unreadCount: Math.max(0, unreadForRole(role.id)),
-        ...(lastMeta?.preview ? { lastMessagePreview: lastMeta.preview } : {}),
-        ...(lastMeta?.at !== undefined ? { lastMessageAt: lastMeta.at } : {}),
+        ...(preview ? { lastMessagePreview: preview } : {}),
+        ...(lastAt !== undefined ? { lastMessageAt: lastAt } : {}),
         createdAt: role.createdAt,
         updatedAt: role.updatedAt,
       }

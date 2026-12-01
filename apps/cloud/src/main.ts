@@ -205,6 +205,7 @@ export async function createCloudServer(
   const sessionPool = new CloudSessionPool({
     dataDir: config.dataDir,
     agentDir: config.agentDir,
+    workspaceDir: config.workspaceDir,
     agent,
     store,
     getHub: () => hubRef as Hub,
@@ -248,9 +249,8 @@ export async function createCloudServer(
     void store.setLastClientLeftAt(null).catch(() => undefined)
   }
 
-  // ------------------------------ 已读 / 未读游标（F-52 / C-03c + Multi-Role 分角色未读） ------------------------------
+  // ------------------------------ 已读 / 未读游标（F-52 / C-03c + Multi-Role 严格分角色未读） ------------------------------
 
-  const unreadEventSeqs: number[] = []
   const unreadSeqsByRole = new Map<string, number[]>()
   const lastReadSeqByRole = new Map<string, number>()
   const seenTaskUnreadKeys = new Set<string>()
@@ -267,9 +267,33 @@ export async function createCloudServer(
   if (!persistedReadAtByRole.has(CLOUD_DEFAULT_ROLE_ID) && initialReadState.lastReadAt !== null) {
     persistedReadAtByRole.set(CLOUD_DEFAULT_ROLE_ID, initialReadState.lastReadAt)
   }
-  /** 重启后全局工单/事件未读基线（与角色聊天未读解耦），任意合法角色 markRead 后清零防风暴 */
-  let persistedGlobalUnreadAtBaseline = initialReadState.lastReadAt
   let lastReadSeqRuntime = 0
+  let coldMetadataHydrated = false
+  let coldMetadataHydrating: Promise<void> | null = null
+
+  async function ensureColdMetadataHydrated(): Promise<void> {
+    if (coldMetadataHydrated) return
+    if (coldMetadataHydrating) {
+      await coldMetadataHydrating
+      return
+    }
+    coldMetadataHydrating = (async () => {
+      try {
+        const unreadMap = await sessionPool.hydrateColdRoleMetadata(persistedReadAtByRole)
+        for (const [rid, count] of unreadMap.entries()) {
+          if (persistedReadAtByRole.has(rid)) {
+            persistedRoleUnreadCache.set(rid, count)
+          }
+        }
+      } catch (error) {
+        logger.warn('[cloud] cold role metadata hydration failed:', error)
+      } finally {
+        coldMetadataHydrated = true
+        coldMetadataHydrating = null
+      }
+    })()
+    await coldMetadataHydrating
+  }
 
   function pushRoleUnreadSeq(roleId: string, seq: number): void {
     const id = roleId || CLOUD_DEFAULT_ROLE_ID
@@ -288,16 +312,26 @@ export async function createCloudServer(
     const live = (unreadSeqsByRole.get(id) ?? []).filter((seq) => seq > lastRead).length
     const persistedBaseline = persistedReadAtByRole.get(id)
     if (persistedBaseline !== undefined) {
+      let persistedChat = persistedRoleUnreadCache.get(id) ?? 0
       if (roleMessages) {
-        let persisted = 0
+        persistedChat = 0
         for (const message of roleMessages) {
-          if (message.role === 'assistant' && message.at > persistedBaseline) persisted += 1
+          if (message.role === 'assistant' && message.at > persistedBaseline) persistedChat += 1
         }
-        persistedRoleUnreadCache.set(id, persisted)
-        return Math.max(live, persisted)
+        persistedRoleUnreadCache.set(id, persistedChat)
       }
-      const cached = persistedRoleUnreadCache.get(id) ?? 0
-      if (cached > 0) return Math.max(live, cached)
+      let persistedTasks = 0
+      for (const task of store.listTasks()) {
+        if ((task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== id) continue
+        const doneAt = task.finishedAt ?? task.updatedAt
+        if (
+          (task.status === 'waiting_human' || isTerminalTaskStatus(task.status)) &&
+          doneAt > persistedBaseline
+        ) {
+          persistedTasks += 1
+        }
+      }
+      return Math.max(live, persistedChat + persistedTasks)
     }
     return live
   }
@@ -314,14 +348,14 @@ export async function createCloudServer(
       if (seenTaskUnreadKeys.has(key)) return
       seenTaskUnreadKeys.add(key)
       if (seenTaskUnreadKeys.size > 500) seenTaskUnreadKeys.clear()
-      unreadEventSeqs.push(seq)
+      const taskRoleId = event.task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
+      pushRoleUnreadSeq(taskRoleId, seq)
       if (status === 'waiting_human' || status === 'done' || status === 'failed') {
         const pushKey = `${event.task.id}:${status}`
         if (!pushedTaskKeys.has(pushKey)) {
           pushedTaskKeys.add(pushKey)
           if (pushedTaskKeys.size > 500) pushedTaskKeys.clear()
           const taskTitle = event.task.spec.title || event.task.id
-          const taskRoleId = event.task.roleId || CLOUD_DEFAULT_ROLE_ID
           const title =
             status === 'waiting_human'
               ? 'Pi Cloud · 工单等待你的决定'
@@ -341,9 +375,9 @@ export async function createCloudServer(
         }
       }
     } else if (event.type === 'approval_request') {
-      unreadEventSeqs.push(seq)
       const approval = event.approval
-      const approvalRoleId = approval.roleId || CLOUD_DEFAULT_ROLE_ID
+      const approvalRoleId = approval.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
+      pushRoleUnreadSeq(approvalRoleId, seq)
       const approvalRole = store.getRole(approvalRoleId)
       const rolePrefix =
         approvalRole && !approvalRole.isDefault ? `[${approvalRole.name}] ` : ''
@@ -365,15 +399,12 @@ export async function createCloudServer(
       event.type === 'subagent_run' &&
       (event.run.status === 'completed' || event.run.status === 'failed')
     ) {
-      unreadEventSeqs.push(seq)
-    } else {
-      return
+      const subagentRoleId = event.run.callerRoleId?.trim() || CLOUD_DEFAULT_ROLE_ID
+      pushRoleUnreadSeq(subagentRoleId, seq)
     }
-    if (unreadEventSeqs.length > 500) unreadEventSeqs.splice(0, unreadEventSeqs.length - 500)
   }
 
   function computeUnreadCount(messages?: CloudSnapshot['messages']): number {
-    const globalLiveUnread = unreadEventSeqs.filter((seq) => seq > lastReadSeqRuntime).length
     let rolesUnread = 0
     const activeRoles = store.listRoles({ includeArchived: false })
     for (const role of activeRoles) {
@@ -382,20 +413,7 @@ export async function createCloudServer(
         role.id === CLOUD_DEFAULT_ROLE_ID ? messages : undefined
       )
     }
-    let persistedTasks = 0
-    if (persistedGlobalUnreadAtBaseline !== null) {
-      // 进程重启后 lastSeq 归零：若用户上次已读时间早于已落盘的终态/等待决定工单，补计它们
-      for (const task of store.listTasks()) {
-        const doneAt = task.finishedAt ?? task.updatedAt
-        if (
-          (task.status === 'waiting_human' || isTerminalTaskStatus(task.status)) &&
-          doneAt > persistedGlobalUnreadAtBaseline
-        ) {
-          persistedTasks += 1
-        }
-      }
-    }
-    return rolesUnread + Math.max(globalLiveUnread, persistedTasks)
+    return rolesUnread
   }
 
   async function markRead(
@@ -427,15 +445,10 @@ export async function createCloudServer(
       if (list) {
         while (list.length > 0 && list[0] <= nextRoleSeq) list.shift()
       }
-      // 仅清理当前角色的持久化聊天未读基线，保留其他角色的未读消息不被误清
+      // 仅清理当前角色的持久化聊天与任务未读基线，绝不误清其他角色未读
       persistedReadAtByRole.delete(cleanRoleId)
       persistedRoleUnreadCache.delete(cleanRoleId)
-      // 同时清理全局事件与重启前持久化任务基线，避免非默认角色下因未清基线引发无限 mark_read 风暴
-      persistedGlobalUnreadAtBaseline = null
       lastReadSeqRuntime = Math.max(lastReadSeqRuntime, nextRoleSeq)
-      while (unreadEventSeqs.length > 0 && unreadEventSeqs[0] <= lastReadSeqRuntime) {
-        unreadEventSeqs.shift()
-      }
       await store.setReadState(lastReadSeqRuntime, now)
       store.setRoleReadState(cleanRoleId, nextRoleSeq, now)
       const roleUnreadCount = computeRoleUnreadCount(cleanRoleId)
@@ -452,12 +465,8 @@ export async function createCloudServer(
     }
 
     lastReadSeqRuntime = Math.max(lastReadSeqRuntime, targetSeq)
-    persistedGlobalUnreadAtBaseline = null
     persistedReadAtByRole.clear()
     persistedRoleUnreadCache.clear()
-    while (unreadEventSeqs.length > 0 && unreadEventSeqs[0] <= lastReadSeqRuntime) {
-      unreadEventSeqs.shift()
-    }
     for (const role of store.listRoles({ includeArchived: false })) {
       const nextRoleSeq = Math.max(lastReadSeqByRole.get(role.id) ?? 0, lastReadSeqRuntime)
       lastReadSeqByRole.set(role.id, nextRoleSeq)
@@ -534,11 +543,14 @@ export async function createCloudServer(
     wake: async (payload) => {
       const targetRoleId = payload.roleId || CLOUD_DEFAULT_ROLE_ID
       const opened = await sessionPool.ensureOpen(targetRoleId)
-      if (opened.ok) {
-        await opened.session.wake(payload)
-      } else {
-        await session.wake(payload)
+      if (!opened.ok) {
+        // 严禁把归档/已删角色的工单事件静默回落到 default 主管家，防止上下文泄露与越权
+        logger.warn(
+          `[cloud] skipped task wake for unavailable role "${targetRoleId}" (${payload.taskId}): ${opened.error}`
+        )
+        return
       }
+      await opened.session.wake(payload)
     },
     ...(config.worktreeReclaimDelayMs !== undefined
       ? { reclaimDelayMs: config.worktreeReclaimDelayMs }
@@ -642,11 +654,13 @@ export async function createCloudServer(
           .catch(() => undefined)
       }
       const opened = await sessionPool.ensureOpen(callerRoleId)
-      if (opened.ok) {
-        await opened.session.triggerSubagentEvent(run)
-      } else {
-        await session.triggerSubagentEvent(run)
+      if (!opened.ok) {
+        logger.warn(
+          `[cloud] skipped subagent report wake for unavailable role "${callerRoleId}" (${run.id}): ${opened.error}`
+        )
+        return
       }
+      await opened.session.triggerSubagentEvent(run)
     },
     onAllIdle: () => {
       if (
@@ -681,6 +695,12 @@ export async function createCloudServer(
       const effectiveRoleId = effectiveRole.id
 
       if (schedule.executionMode === 'subagent') {
+        if (!effectiveRole.capabilities.subagents) {
+          return {
+            ok: false,
+            error: `Role "${effectiveRole.name}" does not have subagent capability enabled; schedule skipped.`,
+          }
+        }
         const spawned = await subagents.spawn({
           title: schedule.title,
           prompt: schedule.prompt,
@@ -689,7 +709,7 @@ export async function createCloudServer(
             ? { targetRoleRef: effectiveRoleId, allowDirectScheduleTarget: true }
             : {}),
           scheduleId: schedule.id,
-          saveToKnowledge: true,
+          saveToKnowledge: effectiveRole.capabilities.knowledgeWrite !== false,
         })
         if (!spawned.ok) {
           return { ok: false, error: spawned.error }
@@ -734,9 +754,20 @@ export async function createCloudServer(
   })
   scheduler.start()
 
+  const cleanupRoleRuntimeResources = async (roleId: string, reason: string): Promise<void> => {
+    scheduler.pauseByRole(roleId)
+    approvalBroker.cancelByRole(roleId, reason)
+    subagents.cancelByRole(roleId, reason)
+    const revokedAuths = await store.revokeAuthorizationsByRole(roleId)
+    if (revokedAuths > 0) {
+      broadcastAuthorizationsUpdated()
+    }
+  }
+
   async function buildSnapshot(): Promise<CloudSnapshot> {
     // 历史在落盘的会话里，但要经 AgentManager 投影就得先初始化。
     // GET /v1/snapshot 保持无破坏性：仅在尚未初始化时懒启动，绝不触发已运行实例的销毁/重建（配置轮换只在轮次边界生效）。
+    await ensureColdMetadataHydrated()
     const ready = await ensureAgent({ applyPendingConfig: false }).catch(() => false)
     // 覆盖 HTTP GET /v1/snapshot 直接拉取（尚未建 WS 时同样能拿到离线期汇总）
     if (store.getLastClientLeftAt() !== null) {
@@ -785,11 +816,22 @@ export async function createCloudServer(
     listRoleSummaries: (includeArchived) =>
       sessionPool.listRoleSummaries((roleId) => computeRoleUnreadCount(roleId), { includeArchived }),
     onRolesChanged: broadcastRolesUpdated,
-    onRoleDeleted: (roleId) => {
+    onRoleArchived: async (roleId) => {
+      await cleanupRoleRuntimeResources(roleId, 'Role was archived.')
+    },
+    onRoleDeleted: async (roleId) => {
+      await cleanupRoleRuntimeResources(roleId, 'Role was deleted.')
       unreadSeqsByRole.delete(roleId)
       lastReadSeqByRole.delete(roleId)
       persistedReadAtByRole.delete(roleId)
       persistedRoleUnreadCache.delete(roleId)
+    },
+    onConfigChanged: () => {
+      if (!closing && agentReady && !sessionPool.hasAnyBusy() && !subagents.hasActiveRuns()) {
+        void applyConfig().catch((error) => {
+          logger.warn('[cloud] scheduled config reload after save failed:', error)
+        })
+      }
     },
     loginLimiter,
     pairLimiter,
@@ -1086,6 +1128,16 @@ export async function createCloudServer(
           })
           return
         }
+        if (task.status === 'queued') {
+          hub.publish({
+            type: 'notice',
+            level: 'warn',
+            text: `工单 ${task.id} 尚在排队未开始执行，请稍后再发送补充指令`,
+            at: Date.now(),
+            key: `task-msg-queued-${task.id}`,
+          })
+          return
+        }
         if (!hub.isDeviceOnline(task.spec.deviceId)) {
           hub.publish({
             type: 'notice',
@@ -1096,16 +1148,27 @@ export async function createCloudServer(
           })
           return
         }
+        let delivered = false
         if (task.status === 'waiting_human') {
-          await dispatcher.answerTask(task.id, text, task.question?.id)
+          delivered = await dispatcher.answerTask(task.id, text, task.question?.id)
         } else {
-          hub.sendToDevice(
+          delivered = hub.sendToDevice(
             task.spec.deviceId,
             { v: 1, type: 'task_message', seq: 0, taskId: task.id, text, at: Date.now() },
             task.id
           )
         }
-        await markRead()
+        if (!delivered) {
+          hub.publish({
+            type: 'notice',
+            level: 'warn',
+            text: `补充指令未能送达 ${task.id}，请确认设备在线与工单状态后重试`,
+            at: Date.now(),
+            key: `task-msg-fail-${task.id}`,
+          })
+          return
+        }
+        await markRead(undefined, task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID)
         hub.publish({
           type: 'notice',
           level: 'info',
@@ -1203,8 +1266,31 @@ export async function createCloudServer(
     roleId: string = CLOUD_DEFAULT_ROLE_ID
   ): Promise<void> {
     const now = Date.now()
+    const cleanRoleId = sessionPool.normalizeRoleId(roleId)
+    const role = store.getRole(cleanRoleId)
+    if (!role || role.archived) {
+      hub.publish({
+        type: 'notice',
+        level: 'warn',
+        text: '目标角色不存在或已归档，无法授予派活授权',
+        at: now,
+        key: `confirm-role-unavailable-${cleanRoleId}`,
+      })
+      return
+    }
+    if (!role.capabilities.desktopDispatch) {
+      hub.publish({
+        type: 'notice',
+        level: 'warn',
+        text: `角色「${role.name}」未开启终端派活能力，无法授予派活授权`,
+        at: now,
+        key: `confirm-no-dispatch-${cleanRoleId}`,
+      })
+      return
+    }
     const record: AuthorizationRecord = {
       id: `auth-${randomBytes(4).toString('hex')}`,
+      roleId: role.id,
       items: items.filter((item) => item.deviceId && item.workspacePath),
       quota: Math.max(1, Math.min(50, Number(quota) || DEFAULT_QUOTA)),
       used: 0,
@@ -1223,6 +1309,17 @@ export async function createCloudServer(
       })
       return
     }
+    const opened = await sessionPool.ensureOpen(role.id)
+    if (!opened.ok) {
+      hub.publish({
+        type: 'notice',
+        level: 'warn',
+        text: `无法打开角色「${role.name}」会话：${opened.error}`,
+        at: now,
+        key: `confirm-open-fail-${role.id}`,
+      })
+      return
+    }
     await store.saveAuthorization(record)
     broadcastAuthorizationsUpdated()
     hub.publish({
@@ -1232,13 +1329,11 @@ export async function createCloudServer(
       at: now,
       key: `confirm-${record.id}`,
     })
-    // 确认动作落进会话记录（F-18）：以用户消息的形式，模型才能看到授权与额度
+    // 确认动作落进所属角色会话记录（F-18）：绝不回落到 default
     const targets = record.items
       .map((item) => `${item.deviceId} → ${item.workspacePath}`)
       .join('\n')
-    const opened = await sessionPool.ensureOpen(roleId)
-    const targetSession = opened.ok ? opened.session : session
-    await targetSession.say(
+    await opened.session.say(
       [
         '【已确认方案 / 授权派活】',
         planText.trim(),
@@ -1470,7 +1565,9 @@ export async function createCloudServer(
         await ensureAgent().catch(() => false)
       }
       const validRoleIds = new Set(
-        store.listRoles({ includeArchived: true }).map((role) => role.id)
+        store
+          .listRoles({ includeArchived: targetRoleId !== undefined })
+          .map((role) => role.id)
       )
       const record = await runDreamConsolidation(
         memoryStore,
@@ -1571,7 +1668,10 @@ export async function createCloudServer(
               }
             },
           }),
-          createCloudScheduleToolsExtension(scheduler, { defaultRoleId: roleId }),
+          createCloudScheduleToolsExtension(scheduler, {
+            defaultRoleId: roleId,
+            allowSubagentExecution: () => store.getRole(roleId)?.capabilities.subagents !== false,
+          }),
           createCloudKnowledgeToolsExtension(knowledge, {
             allowWrite: true,
             getPreferredTags: () => store.getRole(roleId)?.knowledgeTags ?? [],
@@ -1809,6 +1909,7 @@ export async function createCloudServer(
         .pruneUnused()
         .catch((error) => logger.warn('[cloud] periodic attachment prune failed:', error))
     }
+    const lastDreamAnchor = Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt)
     if (
       agentReady &&
       !dreamRunning &&
@@ -1817,8 +1918,13 @@ export async function createCloudServer(
       !hasActiveTasks() &&
       now >= dreamBackoffUntil &&
       now - lastActivityAt >= CLOUD_DREAM_IDLE_MS &&
-      lastActivityAt > Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt) &&
-      memoryStore.listMemories().some((item) => item.source !== 'manual')
+      lastActivityAt > lastDreamAnchor &&
+      memoryStore
+        .listMemories()
+        .some(
+          (item) =>
+            item.source === 'auto' && !item.pinned && item.updatedAt > lastDreamAnchor
+        )
     ) {
       void triggerDream('idle')
     }
@@ -1848,6 +1954,7 @@ export async function createCloudServer(
         server.once('error', reject)
         server.listen(config.port, config.host, () => {
           hub.startHeartbeat()
+          void ensureColdMetadataHydrated()
           void ensureAgent().catch((error) => {
             logger.warn('[cloud] initial ensureAgent failed:', error)
           })

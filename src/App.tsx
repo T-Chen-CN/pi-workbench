@@ -757,6 +757,9 @@ export default function App() {
         if (roleId) {
           useCloudStore.getState().selectRole(roleId)
         }
+        if (sessionId === 'cloud:subtasks') {
+          useCloudStore.getState().requestOpenModal('subtasks')
+        }
         return
       }
       void (async () => {

@@ -384,7 +384,8 @@ export interface CloudConfigResult {
 export interface CloudConfigInput {
   providerId: string
   model: string
-  apiKey: string
+  /** 同供应商切换模型时可留空，云端自动沿用已保存密文 */
+  apiKey?: string
 }
 
 /** 云端联网搜索脱敏配置与保存契约（明文 Key 永不回传渲染层） */
@@ -2026,6 +2027,7 @@ export const IPC_INVOKE_CHANNELS = {
 
   // 云端连接与云端记忆
   cloudLinkStatus: 'cloud:linkStatus',
+  cloudTestConnection: 'cloud:testConnection',
   cloudPair: 'cloud:pair',
   cloudUnlink: 'cloud:unlink',
   cloudReconnect: 'cloud:reconnect',
@@ -2038,6 +2040,7 @@ export const IPC_INVOKE_CHANNELS = {
   cloudGetConfig: 'cloud:getConfig',
   cloudSaveConfig: 'cloud:saveConfig',
   cloudFetchModels: 'cloud:fetchModels',
+  cloudAuthorizationsRevoke: 'cloud:authorizations:revoke',
   cloudGetMemoryData: 'cloud:getMemoryData',
   cloudAddMemory: 'cloud:addMemory',
   cloudUpdateMemory: 'cloud:updateMemory',
@@ -2057,6 +2060,9 @@ export const IPC_INVOKE_CHANNELS = {
   cloudSchedulesRunNow: 'cloud:schedules:runNow',
   cloudSchedulesRuns: 'cloud:schedules:runs',
   cloudAttachmentsUpload: 'cloud:attachments:upload',
+  cloudAttachmentsDelete: 'cloud:attachments:delete',
+  cloudAttachmentsOpen: 'cloud:attachments:open',
+  cloudAttachmentsThumbnail: 'cloud:attachments:thumbnail',
   cloudKnowledgeList: 'cloud:knowledge:list',
   cloudKnowledgeRead: 'cloud:knowledge:read',
   cloudKnowledgeUpdate: 'cloud:knowledge:update',
@@ -2525,6 +2531,16 @@ export interface IpcInvokeContract {
 
   // 云端连接与云端记忆
   'cloud:linkStatus': { args: []; result: CloudLinkStatusResult }
+  'cloud:testConnection': {
+    args: [baseUrl: string]
+    result: {
+      success: boolean
+      version?: string
+      ready?: boolean
+      latencyMs?: number
+      error?: string
+    }
+  }
   'cloud:pair': { args: [input: CloudPairInput]; result: CloudPairResult }
   'cloud:unlink': { args: []; result: { success: boolean; error?: string } }
   'cloud:reconnect': { args: []; result: { success: boolean; state?: CloudDeviceState; error?: string } }
@@ -2542,7 +2558,13 @@ export interface IpcInvokeContract {
     args: [config: CloudConfigInput]
     result: {
       success: boolean
-      result?: { ok?: boolean; apiKeyMasked?: string; takesEffect?: string; warning?: string }
+      result?: {
+        ok?: boolean
+        apiKeyMasked?: string
+        reusedCredential?: boolean
+        takesEffect?: string
+        warning?: string
+      }
       error?: string
     }
   }
@@ -2550,8 +2572,12 @@ export interface IpcInvokeContract {
     args: [input: { providerId: string }]
     result: { success: boolean; models: string[]; catalog?: CloudCatalogModel[]; error?: string }
   }
+  'cloud:authorizations:revoke': {
+    args: [id: string]
+    result: { success: boolean; error?: string }
+  }
   'cloud:getMemoryData': {
-    args: []
+    args: [roleId?: string]
     result: {
       success: boolean
       memories?: CloudMemoryItemContract[]
@@ -2587,7 +2613,7 @@ export interface IpcInvokeContract {
   }
   'cloud:deleteMemory': { args: [id: string]; result: { success: boolean; error?: string } }
   'cloud:saveDoc': {
-    args: [input: { name: 'AGENTS.md' | 'SOUL.md'; content: string }]
+    args: [input: { name: 'AGENTS.md' | 'SOUL.md'; content: string; roleId?: string }]
     result: { success: boolean; doc?: CloudDocItemContract; error?: string }
   }
   'cloud:runDream': {
@@ -2629,6 +2655,18 @@ export interface IpcInvokeContract {
   'cloud:attachments:upload': {
     args: [input: CloudAttachmentUploadInputContract]
     result: { success: boolean; attachment?: CloudAttachmentItemContract; error?: string }
+  }
+  'cloud:attachments:delete': {
+    args: [id: string]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:attachments:open': {
+    args: [input: { id: string; filename?: string }]
+    result: { success: boolean; path?: string; error?: string }
+  }
+  'cloud:attachments:thumbnail': {
+    args: [id: string]
+    result: { success: boolean; dataUrl?: string; error?: string }
   }
   'cloud:knowledge:list': {
     args: []
@@ -3146,6 +3184,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       z.string().min(1).max(256),
       z.enum(['merge', 'squash', 'rebase']).optional(),
     ]),
+    'cloud:testConnection': z.tuple([z.string().trim().min(1).max(2048)]),
     'cloud:pair': z.tuple([
       z.object({
         baseUrl: z.string().min(1).max(2048),
@@ -3153,13 +3192,41 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         deviceName: z.string().max(128).optional(),
       }),
     ]),
+    'cloud:clientSend': z.tuple([
+      z
+        .object({
+          type: z.enum([
+            'say',
+            'stop_reply',
+            'retry',
+            'edit_resend',
+            'confirm_plan',
+            'stop_task',
+            'task_message',
+            'close_unit',
+            'mark_read',
+            'approval_response',
+            'cancel_subtask',
+          ]),
+        })
+        .passthrough(),
+    ]),
     'cloud:saveConfig': z.tuple([
       z.object({
-        providerId: z.string().min(1).max(64).optional(),
-        modelId: z.string().min(1).max(256).optional(),
-        model: z.string().min(1).max(256).optional(),
+        providerId: z.string().min(1).max(64),
+        model: z.string().min(1).max(256),
         apiKey: z.string().max(4096).optional(),
-        thinkingLevel: z.string().max(32).optional(),
+      }),
+    ]),
+    'cloud:authorizations:revoke': z.tuple([z.string().trim().min(1).max(64)]),
+    'cloud:getMemoryData': z.tuple([z.string().min(1).max(64).optional()]),
+    'cloud:addMemory': z.tuple([
+      z.object({
+        kind: z.string().min(1).max(32).optional(),
+        content: z.string().trim().min(1).max(4000),
+        tags: z.array(z.string().max(32)).max(20).optional(),
+        pinned: z.boolean().optional(),
+        roleId: z.string().min(1).max(64).nullable().optional(),
       }),
     ]),
     'cloud:updateMemory': z.tuple([
@@ -3170,6 +3237,14 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         tags: z.array(z.string().max(32)).max(20).optional(),
         pinned: z.boolean().optional(),
         roleId: z.string().min(1).max(64).nullable().optional(),
+      }),
+    ]),
+    'cloud:deleteMemory': z.tuple([z.string().trim().min(1).max(64)]),
+    'cloud:saveDoc': z.tuple([
+      z.object({
+        name: z.enum(['AGENTS.md', 'SOUL.md']),
+        content: z.string().max(64 * 1024),
+        roleId: z.string().min(1).max(64).optional(),
       }),
     ]),
     'cloud:runDream': z.tuple([z.string().min(1).max(64).nullable().optional()]),
@@ -3234,6 +3309,14 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         contentBase64: z.string().min(1).max(22 * 1024 * 1024),
       }),
     ]),
+    'cloud:attachments:delete': z.tuple([z.string().trim().min(1).max(64)]),
+    'cloud:attachments:open': z.tuple([
+      z.object({
+        id: z.string().trim().min(1).max(64),
+        filename: z.string().max(256).optional(),
+      }),
+    ]),
+    'cloud:attachments:thumbnail': z.tuple([z.string().trim().min(1).max(64)]),
     'cloud:knowledge:addNote': z.tuple([
       z.object({
         title: z.string().min(1).max(120),
@@ -3276,6 +3359,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:approvals:deletePolicy': z.tuple([z.string().min(1).max(256)]),
     'cloud:subtasks:get': z.tuple([z.string().min(1).max(64)]),
     'cloud:subtasks:cancel': z.tuple([z.string().min(1).max(64)]),
+    'cloud:session:status': z.tuple([z.string().min(1).max(64).optional()]),
     'cloud:session:history': z.tuple([
       z
         .object({
@@ -3286,8 +3370,13 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         })
         .optional(),
     ]),
+    'cloud:session:compact': z.tuple([z.string().min(1).max(64).optional()]),
     'cloud:session:setThinking': z.tuple([
       z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+      z.string().min(1).max(64).optional(),
+    ]),
+    'cloud:session:export': z.tuple([
+      z.enum(['zh', 'en']).optional(),
       z.string().min(1).max(64).optional(),
     ]),
     'cloud:notifications:save': z.tuple([

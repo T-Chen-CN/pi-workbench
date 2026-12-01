@@ -6,6 +6,9 @@
  * `content-type: application/json`，防止反向代理重定向泄密或 HTML 200 误判成功。
  */
 
+import * as fs from 'node:fs/promises'
+import * as path from 'node:path'
+import { shell } from 'electron'
 import type { McpServerStatus, McpToolInfo } from 'pi-bridge'
 import { handleTypedIpc } from './register.js'
 import type {
@@ -31,8 +34,6 @@ import type {
   CloudToolApprovalPolicyItemContract,
 } from './contract.js'
 import {
-  cloudPairSchema,
-  cloudSaveConfigSchema,
   mcpServerIdInputSchema,
   parseIpcInput,
 } from './schemas.js'
@@ -256,13 +257,50 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
+  /** 配对前连通性探测（F-05）：校验地址协议后拉取 `/v1/health` 返回版本与延迟 */
+  handleTypedIpc('cloud:testConnection', async (_event, rawBaseUrl) => {
+    const baseUrl = normalizeBaseUrl(String(rawBaseUrl ?? ''))
+    if (!baseUrl) {
+      return { success: false, error: 'Cloud address must start with http:// or https://' }
+    }
+    const startedAt = Date.now()
+    try {
+      const response = await fetch(`${baseUrl}/v1/health`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8_000),
+      })
+      const latencyMs = Math.max(1, Date.now() - startedAt)
+      if (!response.ok) {
+        return { success: false, error: `HTTP ${response.status}` }
+      }
+      if (!isJsonContentType(response)) {
+        return { success: false, error: 'Target URL did not return Pi Cloud JSON health response' }
+      }
+      const parsed = (await response.json().catch(() => null)) as Record<string, unknown> | null
+      if (!parsed || parsed.ok !== true) {
+        return { success: false, error: 'Target URL is not a valid Pi Cloud server' }
+      }
+      return {
+        success: true,
+        version: typeof parsed.version === 'string' ? parsed.version : 'unknown',
+        ready: Boolean(parsed.ready),
+        latencyMs,
+      }
+    } catch (error) {
+      return {
+        success: false,
+        error:
+          error instanceof Error ? `Cannot reach ${baseUrl}: ${error.message}` : 'Cannot reach cloud',
+      }
+    }
+  })
+
   /** 配对：云端返回 deviceId + token，本机加密落盘后立刻连接 */
   handleTypedIpc('cloud:pair', async (_event, input) => {
-    const parsed = parseIpcInput(cloudPairSchema, input)
-    if (!parsed.ok) return { success: false, error: parsed.error }
-    const baseUrl = normalizeBaseUrl(parsed.data.baseUrl)
-    const code = parsed.data.code.trim()
-    const deviceName = parsed.data.deviceName?.trim() || 'Pi Workbench'
+    const baseUrl = normalizeBaseUrl(input.baseUrl)
+    const code = input.code.trim()
+    const deviceName = input.deviceName?.trim() || 'Pi Workbench'
     if (!baseUrl) return { success: false, error: 'Cloud address is required' }
     if (!/^\d{6}$/.test(code)) return { success: false, error: 'The pairing code is 6 digits' }
 
@@ -417,19 +455,26 @@ export function registerCloudIpc(context: CloudIpcContext): void {
   })
 
   handleTypedIpc('cloud:saveConfig', async (_event, config) => {
-    const parsed = parseIpcInput(cloudSaveConfigSchema, config ?? {})
-    if (!parsed.ok) return { success: false, error: parsed.error }
-    const res = await cloudRequest('PUT', '/v1/cloud-config', parsed.data, 15_000)
+    const res = await cloudRequest('PUT', '/v1/cloud-config', config ?? {}, 15_000)
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
       result: res.data as {
         ok?: boolean
         apiKeyMasked?: string
+        reusedCredential?: boolean
         takesEffect?: string
         warning?: string
       },
     }
+  })
+
+  handleTypedIpc('cloud:authorizations:revoke', async (_event, id) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const res = await cloudRequest('DELETE', `/v1/authorizations/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
   })
 
   /** 云端页：代拉供应商模型清单（走云端 /v1/cloud-config/catalog） */
@@ -490,10 +535,14 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   // ------------------------------ 云端记忆、留存文档与梦境代理（F-39 / F-41 / C-03a） ------------------------------
 
-  handleTypedIpc('cloud:getMemoryData', async () => {
+  handleTypedIpc('cloud:getMemoryData', async (_event, roleId) => {
+    const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : ''
+    const docsPath = cleanRoleId
+      ? `/v1/cloud-docs?roleId=${encodeURIComponent(cleanRoleId)}`
+      : '/v1/cloud-docs'
     const [memRes, docRes, dreamRes] = await Promise.all([
       cloudRequest('GET', '/v1/memories'),
-      cloudRequest('GET', '/v1/cloud-docs'),
+      cloudRequest('GET', docsPath),
       cloudRequest('GET', '/v1/dreams'),
     ])
     if (!memRes.ok) return { success: false, error: memRes.error }
@@ -544,8 +593,11 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     if (name !== 'AGENTS.md' && name !== 'SOUL.md') {
       return { success: false, error: 'Unsupported document name' }
     }
+    const cleanRoleId =
+      typeof input?.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : undefined
     const res = await cloudRequest('PUT', `/v1/cloud-docs/${encodeURIComponent(name)}`, {
       content: typeof input?.content === 'string' ? input.content : '',
+      ...(cleanRoleId ? { roleId: cleanRoleId } : {}),
     })
     if (!res.ok) return { success: false, error: res.error }
     return { success: true, doc: res.data.doc as CloudDocItemContract | undefined }
@@ -746,6 +798,54 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   // ------------------------------ 多模态附件与个人知识库代理（Personal Agent M3） ------------------------------
 
+  const attachmentThumbCache = new Map<string, string>()
+  const MAX_ATTACHMENT_OPEN_BYTES = 16 * 1024 * 1024
+  const MAX_ATTACHMENT_THUMB_BYTES = 5 * 1024 * 1024
+
+  const fetchCloudAttachmentBinary = async (
+    id: string,
+    maxBytes: number
+  ): Promise<{ ok: true; bytes: Buffer; contentType: string } | { ok: false; error: string }> => {
+    const link = readCloudLink()
+    if (!link) return { ok: false, error: 'This device is not paired' }
+    const baseUrl = normalizeBaseUrl(link.baseUrl)
+    if (!baseUrl) return { ok: false, error: 'Invalid cloud base URL' }
+    const token = readCloudClientToken(link)
+    if (!token) {
+      return {
+        ok: false,
+        error: 'Cloud control credential missing or outdated; unpair and pair again.',
+      }
+    }
+    try {
+      const response = await fetch(`${baseUrl}/v1/attachments/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) {
+        return { ok: false, error: `HTTP ${response.status}` }
+      }
+      const contentLength = Number(response.headers?.get?.('content-length') ?? 0)
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        return { ok: false, error: 'Attachment exceeds maximum allowed download size' }
+      }
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (bytes.length === 0) return { ok: false, error: 'Attachment file is empty' }
+      if (bytes.length > maxBytes) {
+        return { ok: false, error: 'Attachment exceeds maximum allowed download size' }
+      }
+      const contentType = String(response.headers?.get?.('content-type') ?? '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase()
+      return { ok: true, bytes, contentType }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   handleTypedIpc('cloud:attachments:upload', async (_event, input) => {
     const res = await cloudRequest('POST', '/v1/attachments', input ?? {}, 30_000)
     if (!res.ok) return { success: false, error: res.error }
@@ -753,6 +853,56 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       success: true,
       attachment: res.data.attachment as CloudAttachmentItemContract | undefined,
     }
+  })
+
+  handleTypedIpc('cloud:attachments:delete', async (_event, id) => {
+    const clean = String(id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    attachmentThumbCache.delete(clean)
+    const res = await cloudRequest('DELETE', `/v1/attachments/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  /** 带 clientToken 代理下载附件至 `{appDir}/cache/cloud-attachments/` 并用系统默认应用打开（避免系统浏览器 401） */
+  handleTypedIpc('cloud:attachments:open', async (_event, input) => {
+    const cleanId = String(input?.id ?? '').trim()
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
+      return { success: false, error: 'Invalid attachment id' }
+    }
+    const fetched = await fetchCloudAttachmentBinary(cleanId, MAX_ATTACHMENT_OPEN_BYTES)
+    if (!fetched.ok) return { success: false, error: fetched.error }
+    const rawName = path.basename(String(input?.filename ?? cleanId).trim() || cleanId)
+    const safeName = rawName.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_').slice(0, 120) || cleanId
+    const cacheDir = path.join(getAppDir(), 'cache', 'cloud-attachments')
+    await fs.mkdir(cacheDir, { recursive: true })
+    const filePath = path.join(cacheDir, `${cleanId}-${safeName}`)
+    await fs.writeFile(filePath, fetched.bytes)
+    const openError = await shell.openPath(filePath)
+    if (openError) return { success: false, error: openError }
+    return { success: true, path: filePath }
+  })
+
+  /** 仅限图片附件的轻量缩略图代理（带 clientToken，返回受控 DataURL 供桌面聊天气泡/输入框预览） */
+  handleTypedIpc('cloud:attachments:thumbnail', async (_event, id) => {
+    const cleanId = String(id ?? '').trim()
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
+      return { success: false, error: 'Invalid attachment id' }
+    }
+    const cached = attachmentThumbCache.get(cleanId)
+    if (cached) return { success: true, dataUrl: cached }
+    const fetched = await fetchCloudAttachmentBinary(cleanId, MAX_ATTACHMENT_THUMB_BYTES)
+    if (!fetched.ok) return { success: false, error: fetched.error }
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(fetched.contentType)) {
+      return { success: false, error: 'Attachment is not a previewable image' }
+    }
+    const dataUrl = `data:${fetched.contentType};base64,${fetched.bytes.toString('base64')}`
+    attachmentThumbCache.set(cleanId, dataUrl)
+    if (attachmentThumbCache.size > 40) {
+      const oldestKey = attachmentThumbCache.keys().next().value
+      if (oldestKey) attachmentThumbCache.delete(oldestKey)
+    }
+    return { success: true, dataUrl }
   })
 
   handleTypedIpc('cloud:knowledge:list', async () => {

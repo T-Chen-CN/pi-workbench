@@ -30,7 +30,7 @@
 
 | 文件 / 目录 | 内容 |
 | --- | --- |
-| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v10 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型与联网搜索配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`（含 `role_id` 及 `idx_tasks_status_created` 复合索引，Schema v10）、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（过期/撤销保留最近 500 条）、多端与分角色已读游标（`role_read_state`）、多角色目录表（`roles`，Schema v9，内置 `default` 主管家，活跃上限 50）、结构化记忆与梦境表（`memories` 含可选 `role_id` 实现全局共享 + 角色私有分层 / `dreams`）、定时任务与执行日志表（`schedules` 含 `execution_mode` 与 `role_id` / `schedule_runs`，Schema v4+v6+v9）、多模态附件与 FTS5 知识库表（`attachments` / `knowledge_docs` 含 `raw_content` 无损原文列（Schema v10）/ `knowledge_chunks` / `knowledge_chunks_fts` `trigram`，Schema v5+v10）、逐工具审批策略与后台子任务表（`tool_approval_policies` / `subagent_runs` 含 `turns_count`/`steps_json`/`caller_role_id`/`target_role_id`，Schema v6+v7+v9），以及自有客户端推送订阅表（`push_subscriptions` 支持 `web_push` / `apns` / `fcm` + `kv_state` 加密 ES256 VAPID 私钥与通知偏好，Schema v8）；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
+| `cloud.db`（WAL） | Node 24 原生 `node:sqlite` 统一存储（`PRAGMA user_version` 版本化迁移 v11 + 预编译语句缓存 + 嵌套 `SAVEPOINT` 事务）：管理员账号（PHC `scrypt` `N=131072,r=8,p=1` + `POST /v1/account/password` 在线改密轮换 `sessionVersion`）、设备与分权 token 哈希（`pk_<kid>.<secret>` 经 `token_kid` / `client_token_kid` O(1) 索引定位）、6 位配对码（SQL `WHERE used_at IS NULL` 原子 CAS 作废，最多保留 5 个并发活跃码）、云端模型与联网搜索配置（AES-256-GCM 密文）、云端 MCP 服务器表 `mcp_servers`（完整配置经 AES-256-GCM 加密存 `config_cipher`，永不明文落盘）、工单与持久化单调 `task_seq`（含 `role_id` 及 `idx_tasks_status_created` 复合索引，Schema v10）、独立 `task_diffs` 表、工作单元（已关闭保留最近 500 条）、授权台账（含 `role_id` 角色归属索引，Schema v11；过期/撤销保留最近 500 条）、多端与分角色已读游标（`role_read_state`）、多角色目录表（`roles`，Schema v9+v11，含 `last_message_preview`/`last_message_at` 持久化冷预览，内置 `default` 主管家，活跃上限 50）、结构化记忆与梦境表（`memories` 含可选 `role_id` 实现全局共享 + 角色私有分层 / `dreams`）、定时任务与执行日志表（`schedules` 含 `execution_mode` 与 `role_id` / `schedule_runs`，Schema v4+v6+v9）、多模态附件与 FTS5 知识库表（`attachments` / `knowledge_docs` 含 `raw_content` 无损原文列（Schema v10）/ `knowledge_chunks` / `knowledge_chunks_fts` `trigram`，Schema v5+v10）、逐工具审批策略与后台子任务表（`tool_approval_policies` / `subagent_runs` 含 `turns_count`/`steps_json`/`caller_role_id`/`target_role_id`，Schema v6+v7+v9），以及自有客户端推送订阅表（`push_subscriptions` 支持 `web_push` / `apns` / `fcm` + `kv_state` 加密 ES256 VAPID 私钥与通知偏好，Schema v8）；首次升级自动一次性导入旧 JSON（`memories.json` / `dreams.json` 导入后重命名为 `.migrated`） |
 | `roles/<roleId>/` | 多角色独立落盘资产目录（`apps/cloud/src/roles/role-files.ts`）：每个角色拥有独立 `role.json`（原子 JSON，永不存明文密钥）、`SOUL.md`（每轮实时读取，支持磁盘手改即时生效）与专属历史目录 `sessions/*.jsonl`；内置 `default` 主管家同步维护 `roles/default/{role.json,SOUL.md}` 与 `memory/SOUL.md`，并原地继承 `agent/sessions/` 保障现网 100% 无损迁移；启动时 `syncRoleFilesOnStartup` 自动同步或从备份恢复角色 |
 | `attachments/` | 对话上传附件落盘目录（图片与文档原件，通过 `/v1/attachments` 管理，图片魔数校验 ≤5 MiB、文档 ≤15 MiB） |
 | `memory/` | 全局留存文档目录（每日 `backup.sh` 自动备份）：`AGENTS.md`（所有角色共享的全局规则）与 `SOUL.md`（与 `roles/default/SOUL.md` 双向同步），Web 与桌面端透明可查可编辑（结构化记忆与梦境记录已迁入 `cloud.db`） |
@@ -194,8 +194,8 @@
 **游标只有一处定义**：`pi-bridge/src/cloud-protocol.ts` 的 `normalizeResumeCursor()` —— 只有正整数才算
 「我收到哪了」，`0` / 负数 / `NaN` / 空串一律归为「没有游标」，此时必须回整份快照；照 0 去重放日志
 只会把旧事件播一遍，快照里的消息一条都到不了客户端。三处都用它：服务端 upgrade 解析、
-`Hub.sendInitial/resumeClient`（会话层再兜一次）。拼参数用 `clientCursorQuery(lastSeq)`，游标为空时
-返回空串（不能拼出 `?lastAckSeq=0`）。Web 客户端在 `apps/cloud/web-src/CloudWebApp.tsx` 的 `connectSocket()` 保持同样口径（`lastSeq > 0 ? ... : ''`），改规则时两边一起改。
+`Hub.sendInitial/resumeClient`（会话层再兜一次）。拼参数用 `clientCursorQuery(lastSeq, bootId)`，游标为空时
+返回空串（不能拼出 `?lastAckSeq=0`），重连时同时附带服务端启动实例 `bootId` 以识别服务重启。Web 客户端在 `apps/cloud/web-src/cloudWebClient.ts` 的 `buildWebClientCursorQuery()` 保持同样口径，改规则时两边一起改。
 
 **`resume(0)` 就是「给我一份快照」**（`buildSnapshotRequest()`）：桌面端 `CloudClientBridge.open()`
 在连接已活着时（渲染层重载、云端页重新挂载）主动发这一帧——主进程的 socket 和游标还在，但渲染层
@@ -211,7 +211,8 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
 云端与桌面端对齐同一套 8 家供应商预设与 Pi 内置目录（不再支持自定义 Base URL 或旧 `POST /v1/cloud-config/models` 端点）：
 
 - `GET /v1/cloud-config/catalog` 合并 `models-store.json` 远端刷新缓存与 Pi 内置快照（按 `isRemoteCatalogEffective` 过滤上游下架模型），返回白名单 8 家供应商的模型能力摘要、`source`（`remote` / `bundled`）与 `apiKeySupported`；纯 OAuth 供应商（`openai-codex`）在云端开放 OAuth（P-02）前于配置下拉中禁用标注并在接口层显式拒绝 API Key 写入。
-- `PUT /v1/cloud-config` 校验 `providerId` 支持 API Key 且 `model` 在生效目录白名单内，并对新填入的 API Key 执行一次轻量 `/models` 探测（非法字符、401/403 与 400 客户端错误拒绝；404/405/501、429/5xx 与网络抖动放行并记告警）；凭证经 `AES-256-GCM` 加密落盘，响应仅返回脱敏掩码。
+- `PUT /v1/cloud-config` 校验 `providerId` 支持 API Key 且 `model` 在生效目录白名单内：填新 Key 或切换供应商时执行一次轻量 `/models` 探测（非法字符、401/403 与 400 客户端错误拒绝；404/405/501、429/5xx 与网络抖动放行并记告警）；**同一供应商下仅更换默认模型时允许 `apiKey` 留空**（自动沿用已保存密文并返回 `reusedCredential: true`），跨供应商切换时若存在角色级模型覆写不在新目录内则附带非阻塞 `warning` 提示；凭证经 `AES-256-GCM` 加密落盘，响应仅返回脱敏掩码。
+- `POST /v1/account/password` 支持 Web 管理员在设置页校验原密码后在线修改密码（并发 scrypt 限流 + `loginLimiter`），成功后递增 `sessionVersion` 立即吊销其他已登录会话并签发新 Cookie；`GET/PUT /v1/cloud-docs?roleId=` 支持按活跃角色编辑对应 `SOUL.md`（不误覆写 `default`）。
 - 两边界面（Web 控制台与桌面端云端页）共用 `@pi-workbench/cloud-ui` 配置表单与同一套服务端配置。
 
 ### 3.7 云端 MCP 服务器（Phase F：`GET/PUT/DELETE /v1/mcp*` 与 `POST /v1/mcp/test`）

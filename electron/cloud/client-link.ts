@@ -52,6 +52,7 @@ export class CloudClientBridge {
   private reconnectTimer: NodeJS.Timeout | null = null
   private reconnectDelay = RECONNECT_MIN_MS
   private lastAckSeq = 0
+  private lastBootId: string | null = null
   private closed = true
   /** 解绑后永久停手（直到用户重新打开 / 重新配对） */
   private durableStop = false
@@ -130,6 +131,7 @@ export class CloudClientBridge {
     this.connectEpoch += 1
     this.closed = true
     this.lastAckSeq = 0
+    this.lastBootId = null
     this.reconnectDelay = RECONNECT_MIN_MS
     this.clearTimers()
     const prev = this.socket
@@ -172,7 +174,7 @@ export class CloudClientBridge {
     // 归一化规则统一在 cloud-protocol 里（三端共用）。
     let url: string
     try {
-      url = `${wsUrl(baseUrl, CLOUD_WS_PATHS.client)}${clientCursorQuery(this.lastAckSeq)}`
+      url = `${wsUrl(baseUrl, CLOUD_WS_PATHS.client)}${clientCursorQuery(this.lastAckSeq, this.lastBootId)}`
     } catch (error) {
       this.updateState({
         status: 'error',
@@ -222,8 +224,14 @@ export class CloudClientBridge {
       if ((frame as { v?: number }).v !== CLOUD_PROTOCOL_VERSION) return
       if (typeof (frame as { seq?: number }).seq === 'number') {
         const seq = (frame as { seq: number }).seq
-        // 服务端重启后游标可能从 0 重新开始；收到 snapshot 时必须直接重置游标，避免被旧大值钉死
+        // 服务端重启后游标可能从 0 重新开始；收到 snapshot 时必须直接重置游标与 bootId，避免被旧大值钉死
         this.lastAckSeq = frame.type === 'snapshot' ? seq : Math.max(this.lastAckSeq, seq)
+      }
+      if (frame.type === 'snapshot') {
+        const snapBootId = (frame as { snapshot?: { bootId?: unknown } }).snapshot?.bootId
+        if (typeof snapBootId === 'string' && snapBootId.trim()) {
+          this.lastBootId = snapBootId.trim()
+        }
       }
       try {
         this.deps.onFrame(frame)

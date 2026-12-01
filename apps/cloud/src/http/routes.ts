@@ -140,8 +140,12 @@ export interface RouteDeps {
   listRoleSummaries?: (includeArchived?: boolean) => CloudRoleSummary[]
   /** 角色增删改后广播 roles_updated 事件 */
   onRolesChanged?: () => void
-  /** 角色被硬删除后清理内存中的单角色未读与已读缓存 */
-  onRoleDeleted?: (roleId: string) => void
+  /** 角色被归档时联动清理其定时任务、挂起审批、运行中子任务与派活授权 */
+  onRoleArchived?: (roleId: string) => Promise<void> | void
+  /** 角色被硬删除后清理内存中的单角色未读、已读缓存与关联运行态 */
+  onRoleDeleted?: (roleId: string) => Promise<void> | void
+  /** 模型配置更新后触发空闲态热重载（修复纯定时子任务实例配置不生效） */
+  onConfigChanged?: () => void
   loginLimiter: AttemptLimiter
   pairLimiter: AttemptLimiter
   snapshot: () => Promise<CloudSnapshot>
@@ -434,6 +438,64 @@ export function buildRouter(deps: RouteDeps): Router {
     return { ok: true }
   })
 
+  /** 修改 Web 管理员密码：仅管理员 Cookie 可调；校验原密码后更新哈希并递增 sessionVersion 令其他端旧 Cookie 失效 */
+  router.post('/v1/account/password', async (ctx) => {
+    requireSession(ctx)
+    const account = deps.store.getAccount()
+    if (!account) throw new HttpError(409, 'No account yet', 'conflict')
+    const source = ctx.source
+    const body = await ctx.json<{ currentPassword?: string; newPassword?: string }>(16 * 1024)
+    const currentPassword = String(body.currentPassword ?? '')
+    const newPassword = String(body.newPassword ?? '')
+    if (!currentPassword || !newPassword) {
+      throw new HttpError(400, 'currentPassword and newPassword are required')
+    }
+    if (newPassword.length < 8) {
+      throw new HttpError(400, 'Password must be at least 8 characters')
+    }
+    if (
+      Buffer.byteLength(currentPassword, 'utf8') > MAX_PASSWORD_BYTES ||
+      Buffer.byteLength(newPassword, 'utf8') > MAX_PASSWORD_BYTES
+    ) {
+      throw new HttpError(400, `Password must be at most ${MAX_PASSWORD_BYTES} bytes`)
+    }
+    const lease = deps.loginLimiter.tryAcquire(source)
+    if (!lease.allowed) {
+      throw new HttpError(429, CREDENTIAL_ERROR, 'rate-limited')
+    }
+    let verified = false
+    let nextHash: { hash: string; salt: string } | null = null
+    try {
+      await withScryptSlot(async () => {
+        verified = await verifyPassword(currentPassword, {
+          hash: account.passwordHash,
+          salt: account.salt,
+        })
+        if (verified) {
+          nextHash = await hashPassword(newPassword)
+        }
+      })
+    } finally {
+      lease.release()
+    }
+    if (!verified || !nextHash) {
+      deps.loginLimiter.recordFailure(source)
+      throw new HttpError(401, 'Current password is incorrect', 'invalid-credentials')
+    }
+    deps.loginLimiter.recordSuccess(source)
+    const hashValue = nextHash as { hash: string; salt: string }
+    await deps.store.updateAccountPasswordHash(hashValue.hash, hashValue.salt, Date.now())
+    const nextVersion = await deps.store.bumpSessionVersion()
+    deps.onLogout?.()
+    const freshCookie = issueSessionCookie(deps.config.cookieSecret, Date.now(), nextVersion)
+    ctx.res.setHeader(
+      'Set-Cookie',
+      sessionCookieHeader({ value: freshCookie, secure: deps.config.secureCookies })
+    )
+    deps.logger.info('[cloud] admin password updated')
+    return { ok: true }
+  })
+
   /** F-04：6 位纯数字、一次性、5 分钟、只显示一次 */
   router.post('/v1/pair/code', async (ctx) => {
     requireSession(ctx)
@@ -578,7 +640,8 @@ export function buildRouter(deps: RouteDeps): Router {
 
   /**
    * F-10 ~ F-13：保存配置。只接受白名单支持 API Key 的 provider + 生效 catalog 内模型；
-   * 保存前做一次轻量 Key 探测（D24）。Key 加密落盘，只回掩码。
+   * - 更换新 Key 或切换供应商时做一次轻量 Key 探测（D24），Key 加密落盘，只回掩码；
+   * - 同一供应商下仅更换默认模型时允许 `apiKey` 留空，复用已保存密文。
    */
   router.put('/v1/cloud-config', async (ctx) => {
     requireUser(ctx)
@@ -593,28 +656,80 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!model || !(await isEffectiveCatalogModel(providerId, model, deps.modelsStore))) {
       throw new HttpError(400, `Model ${model || '(empty)'} is not in the Pi catalog for ${providerId}`)
     }
-    if (!apiKey) throw new HttpError(400, 'apiKey is required')
 
-    const probe = await deps.probeConfig({ providerId, apiKey })
-    if (!probe.ok) throw new HttpError(400, probe.reason)
-    if (probe.warning) deps.logger.warn(`[cloud] key probe: ${probe.warning}`)
+    const existing = deps.store.getCloudConfig()
+    let credentialCipher: string
+    let apiKeyMasked: string
+    let probeWarning: string | undefined
+    let reusedCredential = false
 
-    const credentialCipher = encryptSecret(
-      JSON.stringify({ type: 'api_key', key: apiKey }),
-      deps.config.encryptionKey
-    )
+    if (apiKey) {
+      const probe = await deps.probeConfig({ providerId, apiKey })
+      if (!probe.ok) throw new HttpError(400, probe.reason)
+      if (probe.warning) {
+        probeWarning = probe.warning
+        deps.logger.warn(`[cloud] key probe: ${probe.warning}`)
+      }
+      credentialCipher = encryptSecret(
+        JSON.stringify({ type: 'api_key', key: apiKey }),
+        deps.config.encryptionKey
+      )
+      apiKeyMasked = maskSecret(apiKey)
+    } else if (existing && existing.providerId === providerId && existing.credentialCipher) {
+      let existingKey = ''
+      try {
+        const raw = decryptSecret(existing.credentialCipher, deps.config.encryptionKey)
+        const parsed = JSON.parse(raw) as Credential
+        if (parsed.type === 'api_key' && typeof parsed.key === 'string' && parsed.key.trim()) {
+          existingKey = parsed.key.trim()
+        }
+      } catch {
+        // fall through to 400 below
+      }
+      if (!existingKey) {
+        throw new HttpError(400, 'Saved credential is unreadable; please re-enter apiKey')
+      }
+      credentialCipher = existing.credentialCipher
+      apiKeyMasked = maskSecret(existingKey)
+      reusedCredential = true
+    } else {
+      throw new HttpError(400, 'apiKey is required')
+    }
+
     await deps.store.saveCloudConfig({
       providerId,
       model,
       credentialCipher,
       updatedAt: Date.now(),
     })
-    deps.logger.info(`[cloud] cloud config updated for ${providerId} / ${model}`)
+    deps.onConfigChanged?.()
+
+    // 若切换了供应商，检查自定义角色的 modelId 覆写是否仍在新供应商 catalog 内，给出非阻塞提示
+    const warnings: string[] = []
+    if (probeWarning) warnings.push(probeWarning)
+    if (existing && existing.providerId !== providerId) {
+      const catalog = await resolveCatalogModels(providerId, deps.modelsStore)
+      const validIds = new Set(catalog.models.map((item) => item.id))
+      const affected = deps.store
+        .listRoles({ includeArchived: false })
+        .filter((role) => role.modelId && !validIds.has(role.modelId))
+        .map((role) => `${role.name}(${role.modelId})`)
+      if (affected.length > 0) {
+        warnings.push(
+          `以下角色的自定义模型覆写不在 ${providerId} 目录内，运行时将回退全局默认模型：${affected.join('、')}`
+        )
+      }
+    }
+
+    deps.logger.info(
+      `[cloud] cloud config updated for ${providerId} / ${model}${reusedCredential ? ' (reused saved key)' : ''}`
+    )
     return {
       ok: true,
-      apiKeyMasked: maskSecret(apiKey),
+      apiKeyMasked,
+      reusedCredential,
       takesEffect: 'next-turn',
-      ...(probe.warning ? { warning: probe.warning } : {}),
+      ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
     }
   })
 
@@ -665,6 +780,7 @@ export function buildRouter(deps: RouteDeps): Router {
       planText?: string
       items?: Array<{ deviceId?: string; workspacePath?: string }>
       quota?: number
+      roleId?: string
     }>()
     const items = (body.items ?? [])
       .map((item) => ({
@@ -673,9 +789,21 @@ export function buildRouter(deps: RouteDeps): Router {
       }))
       .filter((item) => item.deviceId && item.workspacePath)
     if (items.length === 0) throw new HttpError(400, 'At least one device/repository is required')
+    const roleId =
+      typeof body.roleId === 'string' && body.roleId.trim()
+        ? body.roleId.trim()
+        : CLOUD_DEFAULT_ROLE_ID
+    const role = deps.store.getRole(roleId)
+    if (role && role.archived) {
+      throw new HttpError(409, `Role "${role.name}" is archived.`, 'role-archived')
+    }
+    if (role && !role.capabilities.desktopDispatch) {
+      throw new HttpError(403, `Role "${role.name}" does not have desktopDispatch capability enabled.`)
+    }
     const now = Date.now()
     const record: AuthorizationRecord = {
       id: `auth-${randomBytes(4).toString('hex')}`,
+      roleId: role ? role.id : CLOUD_DEFAULT_ROLE_ID,
       items,
       quota: Math.max(1, Math.min(50, Number(body.quota ?? DEFAULT_QUOTA) || DEFAULT_QUOTA)),
       used: 0,
@@ -773,7 +901,22 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.get('/v1/cloud-docs', async (ctx) => {
     requireUser(ctx)
-    return { docs: await requireMemoryStore().listDocs() }
+    const docs = await requireMemoryStore().listDocs()
+    const rawRoleId = ctx.url.searchParams.get('roleId')?.trim()
+    if (rawRoleId && rawRoleId !== CLOUD_DEFAULT_ROLE_ID) {
+      const role = deps.store.getRole(rawRoleId)
+      if (role) {
+        const soulText = await readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
+        return {
+          docs: docs.map((doc) =>
+            doc.name === 'SOUL.md'
+              ? { ...doc, content: soulText, updatedAt: role.updatedAt }
+              : doc
+          ),
+        }
+      }
+    }
+    return { docs }
   })
 
   router.get('/v1/cloud-docs/:name', async (ctx) => {
@@ -781,6 +924,19 @@ export function buildRouter(deps: RouteDeps): Router {
     const name = ctx.params.name ?? ''
     if (!isWhitelistedDocName(name)) {
       throw new HttpError(400, 'Unsupported cloud document name')
+    }
+    const rawRoleId = ctx.url.searchParams.get('roleId')?.trim()
+    if (name === 'SOUL.md' && rawRoleId && rawRoleId !== CLOUD_DEFAULT_ROLE_ID) {
+      const role = deps.store.getRole(rawRoleId)
+      if (!role) throw new HttpError(404, `Role not found: ${rawRoleId}`)
+      const soulText = await readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
+      return {
+        doc: {
+          name: 'SOUL.md',
+          content: soulText,
+          updatedAt: role.updatedAt,
+        },
+      }
     }
     return { doc: await requireMemoryStore().readDoc(name) }
   })
@@ -791,11 +947,38 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!isWhitelistedDocName(name)) {
       throw new HttpError(400, 'Unsupported cloud document name')
     }
-    const body = await ctx.json<{ content?: string }>(CLOUD_DOC_MAX_BYTES + 4096)
+    const body = await ctx.json<{ content?: string; roleId?: string }>(CLOUD_DOC_MAX_BYTES + 4096)
     if (typeof body.content !== 'string') throw new HttpError(400, 'content must be a string')
+    const rawRoleId =
+      typeof body.roleId === 'string' && body.roleId.trim()
+        ? body.roleId.trim()
+        : ctx.url.searchParams.get('roleId')?.trim() || undefined
     try {
+      if (name === 'SOUL.md' && rawRoleId && rawRoleId !== CLOUD_DEFAULT_ROLE_ID) {
+        if (Buffer.byteLength(body.content, 'utf8') > CLOUD_DOC_MAX_BYTES) {
+          throw new HttpError(400, `Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
+        }
+        const role = deps.store.getRole(rawRoleId)
+        if (!role) throw new HttpError(404, `Role not found: ${rawRoleId}`)
+        const now = Date.now()
+        const nextRole: CloudRoleRecord = {
+          ...role,
+          systemPrompt: body.content.slice(0, 32_000),
+          updatedAt: now,
+        }
+        deps.store.upsertRole(nextRole)
+        await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, nextRole, { writeSoul: true })
+        deps.onRolesChanged?.()
+        return {
+          doc: {
+            name: 'SOUL.md',
+            content: nextRole.systemPrompt,
+            updatedAt: now,
+          },
+        }
+      }
       const doc = await requireMemoryStore().writeDoc(name, body.content)
-      // 向后兼容：通过旧版文档页编辑 SOUL.md 时同步回写默认主管家角色人设与磁盘文件
+      // 向后兼容：通过旧版文档页编辑默认 SOUL.md 时同步回写默认主管家角色人设与磁盘文件
       if (name === 'SOUL.md') {
         const defaultRole = deps.store.getRole(CLOUD_DEFAULT_ROLE_ID)
         if (defaultRole) {
@@ -811,6 +994,7 @@ export function buildRouter(deps: RouteDeps): Router {
       }
       return { doc }
     } catch (error) {
+      if (error instanceof HttpError) throw error
       throw new HttpError(400, error instanceof Error ? error.message : 'Failed to write document')
     }
   })
@@ -1400,6 +1584,15 @@ export function buildRouter(deps: RouteDeps): Router {
       typeof body?.systemPrompt === 'string' ? body.systemPrompt.slice(0, 32_000) : ''
     const modelId =
       typeof body?.modelId === 'string' && body.modelId.trim() ? body.modelId.trim().slice(0, 256) : null
+    if (modelId) {
+      const activeConfig = deps.store.getCloudConfig()
+      if (activeConfig && !(await isEffectiveCatalogModel(activeConfig.providerId, modelId, deps.modelsStore))) {
+        throw new HttpError(
+          400,
+          `Model ${modelId} is not in the Pi catalog for ${activeConfig.providerId}`
+        )
+      }
+    }
     const rawThinking =
       typeof body?.thinkingLevel === 'string' && body.thinkingLevel.trim()
         ? body.thinkingLevel.trim().toLowerCase()
@@ -1512,6 +1705,18 @@ export function buildRouter(deps: RouteDeps): Router {
         : typeof body.modelId === 'string' && body.modelId.trim()
           ? body.modelId.trim().slice(0, 256)
           : null
+    if (nextModelId && nextModelId !== existing.modelId) {
+      const activeConfig = deps.store.getCloudConfig()
+      if (
+        activeConfig &&
+        !(await isEffectiveCatalogModel(activeConfig.providerId, nextModelId, deps.modelsStore))
+      ) {
+        throw new HttpError(
+          400,
+          `Model ${nextModelId} is not in the Pi catalog for ${activeConfig.providerId}`
+        )
+      }
+    }
 
     const updated: CloudRoleRecord = {
       ...existing,
@@ -1557,6 +1762,17 @@ export function buildRouter(deps: RouteDeps): Router {
       syncLegacySoulDoc: hasExplicitPrompt ? deps.memoryStore : undefined,
       writeSoul: hasExplicitPrompt,
     })
+    if (!existing.archived && updated.archived) {
+      // 归档角色时同步暂停定时任务、取消待审批、中止运行中子任务与撤销授权
+      if (deps.onRoleArchived) {
+        await deps.onRoleArchived(updated.id)
+      } else {
+        if (deps.scheduler) deps.scheduler.pauseByRole(updated.id)
+        else deps.store.pauseSchedulesByRole(updated.id)
+        deps.approvalBroker?.cancelByRole(updated.id, 'Role was archived.')
+        deps.subagents?.cancelByRole(updated.id, 'Role was archived.')
+      }
+    }
     await deps.sessionPool?.applyRoleUpdate(updated.id)
     deps.logger.info(`[cloud] role updated: ${updated.id} (${updated.name})`)
     deps.onRolesChanged?.()
@@ -1584,8 +1800,10 @@ export function buildRouter(deps: RouteDeps): Router {
     } else {
       deps.store.pauseSchedulesByRole(id)
     }
+    deps.approvalBroker?.cancelByRole(id, 'Role was deleted.')
+    deps.subagents?.cancelByRole(id, 'Role was deleted.')
     await deps.sessionPool?.removeRole(id)
-    deps.onRoleDeleted?.(id)
+    await deps.onRoleDeleted?.(id)
     if (deps.memoryStore) {
       if (ctx.url.searchParams.get('deleteMemories') === '1') {
         await deps.memoryStore.deleteRoleMemories(id)
@@ -1613,7 +1831,9 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.get('/v1/session/history', async (ctx) => {
     requireUser(ctx)
-    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'), {
+      allowArchived: true,
+    })
     const rawBefore = ctx.url.searchParams.get('before')
     const rawLimit = ctx.url.searchParams.get('limit')
     const query = ctx.url.searchParams.get('q') ?? undefined
@@ -1682,7 +1902,9 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.get('/v1/session/export', async (ctx) => {
     requireUser(ctx)
-    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'), {
+      allowArchived: true,
+    })
     const rawLang = ctx.url.searchParams.get('lang')
     const language: 'zh' | 'en' = rawLang === 'en' ? 'en' : 'zh'
     const exported = await targetSession.exportMarkdown(language)
@@ -1870,6 +2092,7 @@ export function buildRouter(deps: RouteDeps): Router {
 function toView(record: AuthorizationRecord) {
   return {
     id: record.id,
+    roleId: record.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID,
     items: record.items,
     quota: record.quota,
     used: record.used,

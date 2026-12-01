@@ -45,7 +45,7 @@ export function formatCloudTokens(value?: number): string {
 export function parseCloudTagsInput(raw: string): string[] {
   return String(raw || '')
     .split(/[,，\s]+/)
-    .map((item) => item.trim())
+    .map((item) => item.trim().slice(0, 32))
     .filter(Boolean)
     .slice(0, 12)
 }

@@ -82,32 +82,14 @@ export const ACTIVE_TASK_STATUSES = CLOUD_ACTIVE_TASK_STATUSES
 export const PROVIDER_PRESETS = CLOUD_PROVIDER_PRESETS
 export const INITIAL_WEB_SESSION_STATE = INITIAL_CLOUD_SESSION_STATE
 
-export const TASK_STATUS_LABELS: Record<string, string> = {
-  queued: '排队中',
-  assigned: '已派发',
-  running: '执行中',
-  waiting_human: '等你回答',
-  done: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  interrupted: '已中断',
-  expired: '已过期',
-  rejected: '被拒绝',
-}
-
-export const AGENT_STATUS_LABELS: Record<string, string> = {
-  idle: '空闲',
-  thinking: '思考中…',
-  replying: '回复中…',
-  error: '异常',
-}
-
-export const MEMORY_KIND_LABELS: Record<CloudMemoryKind, string> = {
-  fact: '事实',
-  preference: '偏好',
-  project: '项目',
-  decision: '决策',
-  todo: '待办',
+/** 构造 `/client/ws` 续传游标查询串（首连 lastSeq<=0 留空，重连同时携带 bootId 以识别服务重启） */
+export function buildWebClientCursorQuery(lastSeq: number, bootId?: string | null): string {
+  if (!Number.isFinite(lastSeq) || lastSeq <= 0) return ''
+  const seq = Math.floor(lastSeq)
+  const cleanBoot = typeof bootId === 'string' ? bootId.trim() : ''
+  return cleanBoot
+    ? `?lastAckSeq=${seq}&bootId=${encodeURIComponent(cleanBoot)}`
+    : `?lastAckSeq=${seq}`
 }
 
 export function getAgentStatusLabel(status: string, language: Language = 'zh'): string {
