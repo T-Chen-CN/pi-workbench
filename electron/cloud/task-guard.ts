@@ -428,6 +428,19 @@ function pushTargets(dest: string[], raw: string, splitCommas: boolean): void {
   }
 }
 
+/** 归一化 shell 命令里的目标路径（跨平台兼容 Windows 命令的 `\` 分隔符与盘符/UNC 路径） */
+function resolveShellTargetPath(cwd: string, rawTarget: string, treatBackslashAsSep: boolean): string | null {
+  const cleaned = rawTarget.replace(/^['"]|['"]$/g, '').trim()
+  if (!cleaned) return null
+  // 在 POSIX 上遇到 Windows 盘符或 UNC 路径直接视为工作树外（fail-closed）
+  if (process.platform !== 'win32' && (/^[A-Za-z]:[\\/]/.test(cleaned) || cleaned.startsWith('\\\\'))) {
+    return null
+  }
+  const normalized =
+    treatBackslashAsSep || /^\.\.?\\/.test(cleaned) ? cleaned.replace(/\\/g, '/') : cleaned
+  return resolveToolPath(cwd, normalized)
+}
+
 /** 从 rm / del / rmdir / rd / erase / Remove-Item 段里取出目标路径；返回越界的那一个（有则拒绝） */
 function escapingRmTarget(cwd: string, root: string, command: string, depth = 0): string | null {
   if (depth > MAX_NESTED_SHELL_DEPTH) return null
@@ -446,6 +459,7 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
       }
 
       if (CD_COMMANDS.has(cmd)) {
+        const isWinCd = cmd === 'chdir' || cmd === 'set-location' || cmd === 'sl'
         let cdTarget: string | undefined
         for (let i = 0; i < args.length; i += 1) {
           const tok = args[i]
@@ -470,7 +484,7 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
         if (!cdTarget || cdTarget === '-' || /[$%`]/.test(cdTarget)) {
           effectiveCwd = canonicalizePath(os.homedir())
         } else {
-          effectiveCwd = effectiveCwd ? resolveToolPath(effectiveCwd, cdTarget) : null
+          effectiveCwd = effectiveCwd ? resolveShellTargetPath(effectiveCwd, cdTarget, isWinCd) : null
         }
         continue
       }
@@ -525,6 +539,7 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
       // fail-closed：无法解析工作树根或当前工作目录（如符号链接循环）时一律拒绝删除
       if (!canonicalRoot || !effectiveCwd) return targets[0]
 
+      const treatBackslashAsSep = isWindowsCmd || isPowerShellCmd
       for (const raw of targets) {
         const cleaned = raw.replace(/^['"]|['"]$/g, '')
         if (!cleaned) continue
@@ -541,11 +556,15 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
             return cleaned
           }
           const staticPrefix = cleaned.split(/[*?]/)[0].replace(/[\\/]+$/, '')
-          const prefixTarget = resolveToolPath(effectiveCwd, staticPrefix || '.')
+          const prefixTarget = resolveShellTargetPath(
+            effectiveCwd,
+            staticPrefix || '.',
+            treatBackslashAsSep
+          )
           if (!prefixTarget || !isPathInsideRoot(canonicalRoot, prefixTarget)) return cleaned
           continue
         }
-        const target = resolveToolPath(effectiveCwd, cleaned)
+        const target = resolveShellTargetPath(effectiveCwd, cleaned, treatBackslashAsSep)
         if (!target || !isPathInsideRoot(canonicalRoot, target)) return target ?? cleaned
       }
     }
