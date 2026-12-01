@@ -209,7 +209,9 @@ describe('Key 探测', () => {
       await expect(isEffectiveCatalogModel('deepseek', 'deepseek-v5-remote', store)).resolves.toBe(true)
       await expect(isEffectiveCatalogModel('deepseek', 'deepseek-flash', store)).resolves.toBe(false)
     } finally {
-      await fs.rm(dir, { recursive: true, force: true })
+      await fs
+        .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+        .catch(() => undefined)
     }
   })
 })

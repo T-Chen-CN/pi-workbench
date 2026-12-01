@@ -136,12 +136,15 @@ export interface CloudServerHooks {
   pushFetch?: typeof fetch
   /** 覆盖 VAPID subject 标识 */
   vapidSubject?: string
+  /** 覆盖启动后的远端模型目录网络刷新（默认 true；测试可设为 false 避免后台外网写盘） */
+  allowModelNetwork?: boolean
 }
 
 export async function createCloudServer(
   overrides: Partial<CloudConfig> = {},
   hooks: CloudServerHooks = {}
 ): Promise<CloudServer> {
+  let closing = false
   const config = loadConfig(overrides)
   await fs.mkdir(config.dataDir, { recursive: true })
   await fs.mkdir(config.workspaceDir, { recursive: true })
@@ -167,7 +170,21 @@ export async function createCloudServer(
   })
   const attachments = new CloudAttachmentStore(config.dataDir, store)
   await attachments.init()
-  void attachments.pruneUnused().catch(() => undefined)
+  let activeAttachmentPrune: Promise<void> | null = null
+  function runAttachmentPrune(onError?: (error: unknown) => void): void {
+    if (closing || activeAttachmentPrune) return
+    const task = attachments
+      .pruneUnused()
+      .then(() => undefined)
+      .catch((error) => {
+        onError?.(error)
+      })
+      .finally(() => {
+        if (activeAttachmentPrune === task) activeAttachmentPrune = null
+      })
+    activeAttachmentPrune = task
+  }
+  runAttachmentPrune()
   const knowledge = new CloudKnowledgeService(store)
   const resolvedVapidSubject = hooks.vapidSubject ?? config.vapidSubject
   const pushService = new CloudPushService({
@@ -272,7 +289,7 @@ export async function createCloudServer(
   let coldMetadataHydrating: Promise<void> | null = null
 
   async function ensureColdMetadataHydrated(): Promise<void> {
-    if (coldMetadataHydrated) return
+    if (coldMetadataHydrated || closing) return
     if (coldMetadataHydrating) {
       await coldMetadataHydrating
       return
@@ -280,6 +297,7 @@ export async function createCloudServer(
     coldMetadataHydrating = (async () => {
       try {
         const unreadMap = await sessionPool.hydrateColdRoleMetadata(persistedReadAtByRole)
+        if (closing) return
         for (const [rid, count] of unreadMap.entries()) {
           if (persistedReadAtByRole.has(rid)) {
             persistedRoleUnreadCache.set(rid, count)
@@ -1024,8 +1042,6 @@ export async function createCloudServer(
     return { ok: false, status: 401 }
   }
 
-  let closing = false
-
   async function onClientFrame(peer: ClientPeer, frame: ClientToServerFrame): Promise<void> {
     if (closing) return
     switch (frame.type) {
@@ -1636,7 +1652,7 @@ export async function createCloudServer(
       apiConfig: { providerId: resolved.providerId, modelId: resolved.model },
       credentials,
       modelsStore,
-      allowModelNetwork: true,
+      allowModelNetwork: hooks.allowModelNetwork ?? true,
       logger,
       // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；按角色动态裁剪工具与 MCP 白名单
       builtinExtensions: { approval: false, plan: false, worktree: false },
@@ -1905,9 +1921,7 @@ export async function createCloudServer(
     const now = Date.now()
     if (now - lastAttachmentPruneAt >= ATTACHMENT_PRUNE_INTERVAL_MS) {
       lastAttachmentPruneAt = now
-      void attachments
-        .pruneUnused()
-        .catch((error) => logger.warn('[cloud] periodic attachment prune failed:', error))
+      runAttachmentPrune((error) => logger.warn('[cloud] periodic attachment prune failed:', error))
     }
     const lastDreamAnchor = Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt)
     if (
@@ -2012,8 +2026,10 @@ export async function createCloudServer(
           scheduler.awaitIdle(3_000),
           subagents.awaitIdle(3_000),
         ])
-        // 3. 停止并释放云端 Agent（先等在途初始化/重载收尾，确保所有角色会话与 McpClientHost 子进程完整关闭）
+        // 3. 停止并释放云端 Agent（先等在途冷数据预热、附件清理与初始化/重载收尾，确保所有句柄与 McpClientHost 子进程完整关闭）
         sessionPool.dispose()
+        if (coldMetadataHydrating) await coldMetadataHydrating.catch(() => undefined)
+        if (activeAttachmentPrune) await activeAttachmentPrune.catch(() => undefined)
         if (applyingConfig) await applyingConfig.catch(() => undefined)
         if (agentInitializing) await agentInitializing.catch(() => undefined)
         await sessionPool.stopAllReplies().catch(() => undefined)

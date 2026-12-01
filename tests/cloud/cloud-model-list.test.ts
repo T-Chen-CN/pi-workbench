@@ -48,7 +48,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await server?.close()
-  await fs.rm(tmpRoot, { recursive: true, force: true })
+  await fs
+    .rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    .catch(() => undefined)
 })
 
 async function get(pathname: string) {

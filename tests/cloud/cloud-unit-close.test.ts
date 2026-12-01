@@ -119,7 +119,9 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await fs.rm(tmpRoot, { recursive: true, force: true })
+  await fs
+    .rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    .catch(() => undefined)
 })
 
 beforeEach(async () => {
@@ -129,7 +131,7 @@ beforeEach(async () => {
   bindCalls = []
   bindings = new Set()
   releaseResult = { success: true, removed: true, dirty: false }
-  await fs.rm(dataDir, { recursive: true, force: true })
+  await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   await fs.mkdir(dataDir, { recursive: true })
 })
 

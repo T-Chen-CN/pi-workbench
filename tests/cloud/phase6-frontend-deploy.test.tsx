@@ -561,8 +561,12 @@ describe('Phase 6.3: static.ts HEAD/ETag/304 与部署脚本/SW 安全护栏', (
       expect(getB.getBody().toString('utf-8')).toBe('<html>B-different</html>')
       expect(getB.getHeaders()['etag']).not.toBe(etagA)
     } finally {
-      await fs.rm(dirA, { recursive: true, force: true })
-      await fs.rm(dirB, { recursive: true, force: true })
+      await fs
+        .rm(dirA, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+        .catch(() => undefined)
+      await fs
+        .rm(dirB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+        .catch(() => undefined)
     }
   })
 

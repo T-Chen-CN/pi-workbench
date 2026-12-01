@@ -74,8 +74,8 @@ beforeAll(async () => {
       secureCookies: false,
       version: 'test',
     },
-    // 配置保存会做一次 Key 探测：测试不打外网
-    { probeConfig: async () => ({ ok: true }) }
+    // 配置保存会做一次 Key 探测与远端目录刷新：测试不打外网
+    { probeConfig: async () => ({ ok: true }), allowModelNetwork: false }
   )
   const port = await server.listen()
   base = `http://127.0.0.1:${port}`
@@ -107,7 +107,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await server?.close()
-  await fs.rm(tmpRoot, { recursive: true, force: true })
+  await fs
+    .rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    .catch(() => undefined)
 })
 
 function openClient(path: string): Promise<{ first: any; socket: WebSocket }> {
