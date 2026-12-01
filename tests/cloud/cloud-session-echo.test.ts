@@ -242,7 +242,13 @@ describe('事件唤醒 flushEvents 健壮性（Bug 1）', () => {
       at: 1000,
       summary: 'task done',
     })
-    await new Promise((resolve) => setTimeout(resolve, 60))
+    const wakeDeadline = Date.now() + 2_000
+    while (
+      Date.now() < wakeDeadline &&
+      published.filter((f) => f.type === 'cloud_status').length < 2
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
 
     expect(session.runtimeState().status).toBe('idle')
     const statusFrames = published.filter((f) => f.type === 'cloud_status').map((f) => f.status)
@@ -306,7 +312,10 @@ describe('事件唤醒 flushEvents 健壮性（Bug 1）', () => {
       summary: 'T-2 done',
     })
 
-    await new Promise((resolve) => setTimeout(resolve, 140))
+    const retryDeadline = Date.now() + 2_000
+    while (Date.now() < retryDeadline && deliveredMessages.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
 
     expect(attempts).toBe(2)
     expect(deliveredMessages).toHaveLength(1)

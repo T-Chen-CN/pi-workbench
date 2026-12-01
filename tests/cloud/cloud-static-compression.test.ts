@@ -60,7 +60,13 @@ describe('serveStatic compression (D11)', () => {
   })
 
   afterAll(() => {
-    if (webDir) rmSync(webDir, { recursive: true, force: true })
+    if (webDir) {
+      try {
+        rmSync(webDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      } catch {
+        // ignore transient Windows temp cleanup lock
+      }
+    }
   })
 
   it('prefers brotli over gzip for .html, .svg, .js, and .css with Vary and Content-Length', async () => {

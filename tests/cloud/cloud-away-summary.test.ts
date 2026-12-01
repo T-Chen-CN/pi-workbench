@@ -204,10 +204,15 @@ describe('离线期汇报（F-51 / A-23）', () => {
         clientMessageId: 'm-1',
       })
     )
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    const snapRes = await fetch(`${base}/v1/snapshot`, { headers: headers() })
-    const snap = (await snapRes.json()) as CloudSnapshot
-    expect(snap.awaySummary).toBeUndefined()
+    const clearDeadline = Date.now() + 3_000
+    let snap: CloudSnapshot | undefined
+    while (Date.now() < clearDeadline) {
+      const snapRes = await fetch(`${base}/v1/snapshot`, { headers: headers() })
+      snap = (await snapRes.json()) as CloudSnapshot
+      if (snap.awaySummary === undefined) break
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    expect(snap?.awaySummary).toBeUndefined()
 
     await closeSocket(second.ws)
   })

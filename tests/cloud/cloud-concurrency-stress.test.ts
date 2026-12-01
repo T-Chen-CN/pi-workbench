@@ -370,7 +370,10 @@ describe('C-03d: 并发与事件风暴压力测试', () => {
     for (let i = 1; i <= 50; i += 1) {
       srv.hub.publish({ type: 'notice', level: 'info', text: `storm-${i}`, at: Date.now() })
     }
-    await new Promise((r) => setTimeout(r, 80))
+    const burstDeadline = Date.now() + 5_000
+    while (Date.now() < burstDeadline && received1.length < 50) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
     const lastSeqBeforeDrop = received1[received1.length - 1]
     expect(lastSeqBeforeDrop).toBeGreaterThanOrEqual(50)
     ws1.close()

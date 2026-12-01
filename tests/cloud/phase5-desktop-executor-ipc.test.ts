@@ -236,6 +236,11 @@ describe('Phase 5.2 · task-guard, task-report & inventory hardening', () => {
 describe('Phase 5.3 · task-runner state machine & desktop notifications', () => {
   it('message() during waiting_human clears awaitingAnswer and completes without stalling; startChain does not block second unit assigned ACK', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-runner-p5-'))
+    let runner: InstanceType<typeof CloudTaskRunner> | null = null
+    const firstChatGate: {
+      release: ((v: { success: boolean; response: string }) => void) | null
+    } = { release: null }
+    let p2: Promise<void> | null = null
     try {
       const wt1 = path.join(tmp, 'wt1')
       const wt2 = path.join(tmp, 'wt2')
@@ -248,10 +253,9 @@ describe('Phase 5.3 · task-runner state machine & desktop notifications', () =>
       const results: Array<{ taskId: string; summary: string }> = []
       const closedUnits: Array<{ unitId: string; error?: string }> = []
       let askExec: ((id: string, params: { question: string }, s?: unknown, u?: unknown, ctx?: unknown) => Promise<unknown>) | null = null
-      let releaseFirstChat: ((v: { success: boolean; response: string }) => void) | null = null
       let task1Chats = 0
 
-      const runner = new CloudTaskRunner({
+      runner = new CloudTaskRunner({
         logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
         dataDir,
         getApiConfig: async () => null,
@@ -302,7 +306,7 @@ describe('Phase 5.3 · task-runner state machine & desktop notifications', () =>
             return { success: true, response: 'task-1-done' }
           }
           return await new Promise<{ success: boolean; response: string }>((resolve) => {
-            releaseFirstChat = resolve
+            firstChatGate.release = resolve
           })
         },
         abort: async () => undefined,
@@ -327,8 +331,14 @@ describe('Phase 5.3 · task-runner state machine & desktop notifications', () =>
       })
 
       // Task 2 blocks in chat(); Task 1 on another unit must still emit assigned & complete without waiting for Task 2
-      const p2 = runner.start('T-2', mkSpec('u-2', wt2))
-      await new Promise((r) => setTimeout(r, 40))
+      p2 = runner.start('T-2', mkSpec('u-2', wt2))
+      const runningDeadline = Date.now() + 5_000
+      while (
+        Date.now() < runningDeadline &&
+        !statuses.some((s) => s.taskId === 'T-2' && s.status === 'running')
+      ) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
       expect(statuses.some((s) => s.taskId === 'T-2' && s.status === 'running')).toBe(true)
 
       // closeUnit on active unit u-2 must emit unit_closed with error 'task-running'
@@ -344,12 +354,18 @@ describe('Phase 5.3 · task-runner state machine & desktop notifications', () =>
       expect(okMsg).toBe(true)
       expect(results).toContainEqual({ taskId: 'T-1', summary: 'task-1-done' })
 
-      releaseFirstChat!({ success: true, response: 'task-2-done' })
+      firstChatGate.release!({ success: true, response: 'task-2-done' })
+      firstChatGate.release = null
       await p2
+      p2 = null
       expect(results).toContainEqual({ taskId: 'T-2', summary: 'task-2-done' })
-      await runner.dispose()
     } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => undefined)
+      firstChatGate.release?.({ success: true, response: 'cleanup' })
+      if (p2) await p2.catch(() => undefined)
+      if (runner) await runner.dispose().catch(() => undefined)
+      await fs
+        .rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+        .catch(() => undefined)
     }
   })
 

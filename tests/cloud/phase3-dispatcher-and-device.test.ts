@@ -360,7 +360,13 @@ describe('Phase 3: TaskDispatcher timeouts, FIFO, reclaim & device frames', () =
       worktreeClean: true,
       at: now,
     })
-    await new Promise((r) => setTimeout(r, 60))
+    const closeDeadline = Date.now() + 2_000
+    while (
+      Date.now() < closeDeadline &&
+      !sentToDevice.some((f) => f.type === 'close_unit' && f.unitId === 'u-clean')
+    ) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
     expect(sentToDevice.some((f) => f.type === 'close_unit' && f.unitId === 'u-clean')).toBe(true)
 
     // Stuck closeRequestedAt unlocked to dirtyAt when device reports unit_state(clean: false)

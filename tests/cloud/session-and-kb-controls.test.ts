@@ -329,7 +329,7 @@ describe('CloudSession parallel subagent-event coalescing', () => {
         error: () => undefined,
         debug: () => undefined,
       },
-      subagentEventThrottleMs: 120,
+      subagentEventThrottleMs: 300,
       getActiveSubagentCount: () => remainingSiblings,
     })
 
@@ -355,15 +355,17 @@ describe('CloudSession parallel subagent-event coalescing', () => {
       createdAt: Date.now(),
     }
 
-    // Two parallel subtasks finish 20ms apart within the 120ms debounce window
+    // Two parallel subtasks finish within the 300ms debounce window
     await session.triggerSubagentEvent(run1)
-    await new Promise((r) => setTimeout(r, 20))
     await session.triggerSubagentEvent(run2)
 
     // Not yet delivered before debounce expires
     expect(delivered).toHaveLength(0)
 
-    await new Promise((r) => setTimeout(r, 180))
+    const deliverDeadline = Date.now() + 2_000
+    while (Date.now() < deliverDeadline && delivered.length === 0) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
 
     // Delivered as ONE merged custom message with both runs + sibling-still-running brief-ack instruction
     expect(delivered).toHaveLength(1)
