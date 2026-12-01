@@ -112,7 +112,7 @@ declare const __PI_CLOUD_WEB_VERSION__: string | undefined
 const FALLBACK_WEB_VERSION =
   typeof __PI_CLOUD_WEB_VERSION__ === 'string' && __PI_CLOUD_WEB_VERSION__
     ? __PI_CLOUD_WEB_VERSION__
-    : '0.12.3'
+    : '0.12.4'
 
 const PUSH_SUB_ID_STORAGE_KEY = 'pi-cloud-push-sub-id'
 

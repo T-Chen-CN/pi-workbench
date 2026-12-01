@@ -173,10 +173,10 @@ npm run test:e2e:smoke
 
 | 项       | 现状                                                                                                                   |
 | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 当前版本 | `0.12.3`（2026-11-30）                                                                                                 |
+| 当前版本 | `0.12.4`（2026-12-01）                                                                                                 |
 | 发布     | 三平台安装包、Windows 便携 `.zip` 与 `latest*.yml` 由 CI 在 tag 上产出                                                 |
-| 阶段     | 本地 Agent 工作台与云端 Agent（Pi 内核）全面稳定；完成进程隔离、原生多窗、统一 MCP 接入与严格两目录改造                 |
-| 质量     | 全仓 9 份 type-check + `eslint --max-warnings 0` + 2,090+ Vitest 用例 + 全量 build / build:cloud + Playwright Electron 冒烟 |
+| 阶段     | 本地 Agent 工作台与云端 Agent（Pi 内核）全面稳定；完成进程隔离、原生多窗、统一 MCP 接入、云端个人助理多角色体系与严格两目录改造 |
+| 质量     | 全仓 9 份 type-check + `eslint --max-warnings 0` + 2,260+ Vitest 用例 + 全量 build / build:cloud + Playwright Electron 冒烟 |
 | 依赖     | Electron 44 · React 19 · TypeScript 5.9 · Zustand 5 · Monaco 0.57 · Zod 4 · i18next · `@earendil-works/pi-coding-agent` 1.3 |
 | 已知边界 | 未签名未公证；旧格式 Office 不解析；扫描件不做 OCR；Linux 托盘降级为最小化；macOS / Linux 实机与真实账号手工验收仍待补测 |
 
