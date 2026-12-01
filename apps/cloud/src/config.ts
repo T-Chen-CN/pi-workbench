@@ -67,10 +67,38 @@ export interface CloudConfig {
   webDir: string
   /** 可选：首次初始化 `/v1/setup` 所需的启动令牌，公网部署建议设置防抢注 */
   setupToken?: string
+  /** 可选：Web Push VAPID `sub` 标识（`https://...` 或 `mailto:...`），缺省由 `PI_CLOUD_DOMAIN` 推导 */
+  vapidSubject?: string
   /** 干净工作树自动回收的空闲延迟（毫秒，默认 10 分钟，由 PI_CLOUD_WORKTREE_RECLAIM_DELAY_MS 控制） */
   worktreeReclaimDelayMs?: number
   /** `/client/ws` 并发客户端连接上限（默认 32，由 PI_CLOUD_MAX_CLIENT_CONNECTIONS 控制） */
   maxClientConnections?: number
+}
+
+function normalizeVapidSubject(raw: string | undefined, domain: string): string | undefined {
+  const explicit = raw?.trim()
+  if (explicit) {
+    if (!/^https:\/\/[^\s]+$/i.test(explicit) && !/^mailto:[^\s@]+@[^\s@]+$/i.test(explicit)) {
+      throw new Error('PI_CLOUD_VAPID_SUBJECT must start with https:// or mailto:')
+    }
+    return explicit
+  }
+  const cleanDomain = domain
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .toLowerCase()
+  if (
+    !cleanDomain ||
+    cleanDomain === 'localhost' ||
+    cleanDomain.endsWith('.localhost') ||
+    cleanDomain.endsWith('.local') ||
+    /^\d+(?:\.\d+){3}$/.test(cleanDomain) ||
+    cleanDomain.includes(':')
+  ) {
+    return undefined
+  }
+  return `https://${cleanDomain}`
 }
 
 function required(name: string): string {
@@ -90,6 +118,7 @@ function decodeKey(raw: string): Buffer {
 export function loadConfig(overrides: Partial<CloudConfig> = {}): CloudConfig {
   const dataDir = overrides.dataDir || process.env.PI_CLOUD_DATA_DIR || '/var/lib/pi-cloud'
   const envSetupToken = process.env.PI_CLOUD_SETUP_TOKEN?.trim()
+  const envVapidSubject = process.env.PI_CLOUD_VAPID_SUBJECT?.trim()
   const rawReclaimDelay = process.env.PI_CLOUD_WORKTREE_RECLAIM_DELAY_MS
   const envReclaimDelay =
     rawReclaimDelay !== undefined && rawReclaimDelay.trim() !== ''
@@ -122,8 +151,18 @@ export function loadConfig(overrides: Partial<CloudConfig> = {}): CloudConfig {
     ...(envMaxClients !== undefined ? { maxClientConnections: envMaxClients } : {}),
     ...overrides,
   }
-  if (!Number.isFinite(config.port) || config.port < 0) {
-    throw new Error(`Invalid PI_CLOUD_PORT: ${process.env.PI_CLOUD_PORT}`)
+  const resolvedVapidSubject = normalizeVapidSubject(
+    overrides.vapidSubject ?? envVapidSubject,
+    config.domain
+  )
+  if (resolvedVapidSubject) {
+    config.vapidSubject = resolvedVapidSubject
+  }
+  if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) {
+    throw new Error(`Invalid PI_CLOUD_PORT: ${String(config.port)}`)
+  }
+  if (!Buffer.isBuffer(config.encryptionKey) || config.encryptionKey.length !== 32) {
+    throw new Error('encryptionKey must be a 32-byte Buffer')
   }
   if (
     config.worktreeReclaimDelayMs !== undefined &&

@@ -151,11 +151,17 @@ export function normalizeBaseUrl(input: string): string {
   }
 }
 
-/** ws(s) 根地址：与云端同源，路径由协议常量给出 */
+/** ws(s) 根地址：保留反向代理子路径，并与云端同源；非法地址必须明确报错而非抛未捕获 URL 异常 */
 export function wsUrl(baseUrl: string, pathname: string): string {
-  const url = new URL(normalizeBaseUrl(baseUrl))
+  const normalized = normalizeBaseUrl(baseUrl)
+  if (!normalized) {
+    throw new Error('Invalid cloud base URL')
+  }
+  const url = new URL(normalized)
+  const basePathname = url.pathname.replace(/\/+$/, '')
+  const wsPath = pathname.startsWith('/') ? pathname : `/${pathname}`
   url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:'
-  url.pathname = pathname
+  url.pathname = `${basePathname}${wsPath}`
   url.search = ''
   return url.toString()
 }

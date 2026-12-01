@@ -645,6 +645,14 @@ const mockAPI = {
     docs: [],
     error: 'Cloud knowledge base is only available in the Electron app',
   }),
+  cloudKnowledgeRead: async () => ({
+    success: false,
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudKnowledgeUpdate: async () => ({
+    success: false,
+    error: 'Cloud knowledge base is only available in the Electron app',
+  }),
   cloudKnowledgeAddNote: async () => ({
     success: false,
     error: 'Cloud knowledge base is only available in the Electron app',
@@ -661,6 +669,91 @@ const mockAPI = {
     success: false,
     hits: [],
     error: 'Cloud knowledge base is only available in the Electron app',
+  }),
+  cloudApprovalsList: async () => ({
+    success: false,
+    pending: [],
+    policies: [],
+    error: 'Cloud approvals are only available in the Electron app',
+  }),
+  cloudApprovalsRespond: async () => ({
+    success: false,
+    error: 'Cloud approvals are only available in the Electron app',
+  }),
+  cloudApprovalsSetPolicy: async () => ({
+    success: false,
+    error: 'Cloud approvals are only available in the Electron app',
+  }),
+  cloudApprovalsDeletePolicy: async () => ({
+    success: false,
+    error: 'Cloud approvals are only available in the Electron app',
+  }),
+  cloudSubtasksList: async () => ({
+    success: false,
+    runs: [],
+    error: 'Cloud subtasks are only available in the Electron app',
+  }),
+  cloudSubtasksGet: async () => ({
+    success: false,
+    error: 'Cloud subtasks are only available in the Electron app',
+  }),
+  cloudSubtasksCancel: async () => ({
+    success: false,
+    error: 'Cloud subtasks are only available in the Electron app',
+  }),
+  cloudSessionStatus: async () => ({
+    success: false,
+    error: 'Cloud session controls are only available in the Electron app',
+  }),
+  cloudSessionHistory: async () => ({
+    success: false,
+    error: 'Cloud session controls are only available in the Electron app',
+  }),
+  cloudSessionCompact: async () => ({
+    success: false,
+    error: 'Cloud session controls are only available in the Electron app',
+  }),
+  cloudSessionSetThinking: async () => ({
+    success: false,
+    error: 'Cloud session controls are only available in the Electron app',
+  }),
+  cloudSessionExport: async () => ({
+    success: false,
+    error: 'Cloud session controls are only available in the Electron app',
+  }),
+  cloudNotificationsGet: async () => ({
+    success: false,
+    error: 'Cloud notifications are only available in the Electron app',
+  }),
+  cloudNotificationsSave: async () => ({
+    success: false,
+    error: 'Cloud notifications are only available in the Electron app',
+  }),
+  cloudNotificationsDeleteSub: async () => ({
+    success: false,
+    error: 'Cloud notifications are only available in the Electron app',
+  }),
+  cloudNotificationsTest: async () => ({
+    success: false,
+    error: 'Cloud notifications are only available in the Electron app',
+  }),
+  cloudRolesList: async () => ({
+    success: false,
+    roles: [],
+    templates: [],
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesCreate: async () => ({
+    success: false,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesUpdate: async () => ({
+    success: false,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesDelete: async () => ({
+    success: false,
+    error: 'Cloud roles are only available in the Electron app',
   }),
   onCloudClientFrame: (_callback: (frame: unknown) => void) => () => {},
   onCloudClientState: (_callback: (state: CloudClientState) => void) => () => {},

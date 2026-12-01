@@ -207,7 +207,7 @@ export async function apiRequest<T = unknown>(
   return { ok: response.ok, status: response.status, payload }
 }
 
-/** 原始二进制流式上传（供附件与个人知识库使用，避免 Base64 膨胀） */
+/** 原始二进制流式上传（供附件与个人知识库使用，固定 octet-stream 并在 X-Mime-Type 透传真实类型，防 .json 被误判为 JSON API 载荷） */
 export async function apiUploadBinary<T = unknown>(
   path: string,
   file: File,
@@ -219,7 +219,8 @@ export async function apiUploadBinary<T = unknown>(
     response = await fetch(path, {
       method: 'POST',
       headers: {
-        'content-type': file.type || 'application/octet-stream',
+        'content-type': 'application/octet-stream',
+        'x-mime-type': file.type || 'application/octet-stream',
         'x-filename': encodeURIComponent(file.name || 'attachment'),
         ...extraHeaders,
       },

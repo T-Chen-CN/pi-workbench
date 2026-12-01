@@ -68,6 +68,8 @@ export interface SessionNotification {
   kind: NotificationKind
   /** 通知目标视图；缺省为本地工作区会话，`'cloud'` 点击后切到云端视图 */
   target?: 'cloud'
+  /** 云端多角色目标角色 ID（点击通知后切换对应角色） */
+  roleId?: string
   /** 本地工作区会话的目录 */
   workspaceDir: string | null
   sessionId: string
@@ -132,11 +134,13 @@ export function extractCloudFrameNotification(
       (typeof req.rawToolName === 'string' && req.rawToolName.trim()) ||
       (typeof req.toolName === 'string' ? req.toolName.trim() : '')
     const summary = typeof req.summary === 'string' ? req.summary.trim() : ''
+    const roleId = typeof req.roleId === 'string' && req.roleId.trim() ? req.roleId.trim() : undefined
     const prefix = serverName ? `${serverName} · ${tool}` : tool
     const body = summary ? `${prefix}：${summary}` : prefix || (zh ? '需要你的确认' : 'Action requires confirmation')
     return {
       kind: 'approval',
       target: 'cloud',
+      ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
       title: zh ? 'Pi Cloud · 需要确认操作' : 'Pi Cloud · Approval required',
@@ -156,6 +160,10 @@ export function extractCloudFrameNotification(
       if (firstKey) trackers.subagentStatuses.delete(firstKey)
     }
     if (prev === status || (status !== 'completed' && status !== 'failed')) return null
+    const roleId =
+      (typeof run.callerRoleId === 'string' && run.callerRoleId.trim()) ||
+      (typeof run.targetRoleId === 'string' && run.targetRoleId.trim()) ||
+      undefined
     const titleText = String(run.title ?? id)
     const detail =
       status === 'completed'
@@ -165,6 +173,7 @@ export function extractCloudFrameNotification(
     return {
       kind: status === 'completed' ? 'complete' : 'error',
       target: 'cloud',
+      ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
       title:
@@ -186,14 +195,21 @@ export function extractCloudFrameNotification(
     if (!id || !status) return null
     const prev = trackers.taskStatuses.get(id)
     trackers.taskStatuses.set(id, status)
+    if (trackers.taskStatuses.size > 200) {
+      const firstKey = trackers.taskStatuses.keys().next().value
+      if (firstKey) trackers.taskStatuses.delete(firstKey)
+    }
     if (prev === status) return null
     if (status !== 'waiting_human' && status !== 'done' && status !== 'failed') return null
+    const roleId =
+      typeof task.roleId === 'string' && task.roleId.trim() ? task.roleId.trim() : undefined
     const spec = task.spec && typeof task.spec === 'object' ? (task.spec as Record<string, unknown>) : {}
     const taskTitle = String(spec.title ?? id)
     if (status === 'done') trackers.lastStructuredCompleteAt = now
     return {
       kind: status === 'waiting_human' ? 'approval' : status === 'done' ? 'complete' : 'error',
       target: 'cloud',
+      ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
       title:
@@ -220,9 +236,12 @@ export function extractCloudFrameNotification(
     if (trackers.lastStructuredCompleteAt && now - trackers.lastStructuredCompleteAt < 10_000) {
       return null
     }
+    const roleId =
+      typeof event.roleId === 'string' && event.roleId.trim() ? event.roleId.trim() : undefined
     return {
       kind: 'complete',
       target: 'cloud',
+      ...(roleId ? { roleId } : {}),
       workspaceDir: null,
       sessionId: 'cloud',
       title: zh ? 'Pi Cloud · 收到新回复' : 'Pi Cloud · New reply',
@@ -239,6 +258,7 @@ export class NotificationRouter {
       title: string
       body: string
       target?: 'cloud'
+      roleId?: string
       workspaceDir: string | null
       sessionId: string
     }) => void,
@@ -277,6 +297,7 @@ export class NotificationRouter {
         title: event.title,
         body: event.body,
         ...(event.target ? { target: event.target } : {}),
+        ...(event.roleId ? { roleId: event.roleId } : {}),
         workspaceDir: event.workspaceDir,
         sessionId: event.sessionId
       })

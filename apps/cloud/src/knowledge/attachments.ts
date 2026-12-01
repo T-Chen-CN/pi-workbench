@@ -92,8 +92,15 @@ export interface ResolvedChatAttachments {
   metas: CloudAttachmentMeta[]
 }
 
+const SAFE_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i
+
+function sanitizeDeclaredMime(raw?: string): string {
+  const clean = String(raw ?? '').split(';')[0].trim().toLowerCase()
+  return SAFE_MIME_RE.test(clean) ? clean : ''
+}
+
 export interface CloudAttachmentStoreOptions {
-  extractPdf?: (bytes: Buffer, maxPages: number) => Promise<ExtractPdfResult>
+  extractPdf?: (bytes: Buffer, maxPages: number, maxChars?: number) => Promise<ExtractPdfResult>
   now?: () => number
 }
 
@@ -112,8 +119,8 @@ export class CloudAttachmentStore {
     return this.options.now?.() ?? Date.now()
   }
 
-  private extractPdf = (bytes: Buffer, maxPages: number) =>
-    (this.options.extractPdf ?? extractCloudPdfText)(bytes, maxPages)
+  private extractPdf = (bytes: Buffer, maxPages: number, maxChars?: number) =>
+    (this.options.extractPdf ?? extractCloudPdfText)(bytes, maxPages, maxChars)
 
   async init(): Promise<void> {
     await fs.mkdir(this.dir, { recursive: true })
@@ -124,14 +131,14 @@ export class CloudAttachmentStore {
     filename: string
     mimeType?: string
   }): Promise<AttachmentUploadResult> {
-    await this.init()
     const bytes = input.bytes
     if (!bytes || bytes.length === 0) {
       throw new Error('Uploaded file is empty.')
     }
     const filename = sanitizeFilename(input.filename)
     const detectedImageMime = sniffImageMime(bytes)
-    const declaredMime = String(input.mimeType ?? '').split(';')[0].trim().toLowerCase()
+    const rawDeclaredMime = String(input.mimeType ?? '').split(';')[0].trim().toLowerCase()
+    const declaredMime = sanitizeDeclaredMime(input.mimeType)
 
     const id = `att-${randomBytes(6).toString('hex')}`
     const sha256 = createHash('sha256').update(bytes).digest('hex')
@@ -141,9 +148,11 @@ export class CloudAttachmentStore {
       if (bytes.length > MAX_CLOUD_IMAGE_BYTES) {
         throw new Error(`Image exceeds the ${Math.round(MAX_CLOUD_IMAGE_BYTES / 1024 / 1024)} MB limit.`)
       }
+      await this.init()
       const ext = IMAGE_EXT_BY_MIME[detectedImageMime] ?? 'bin'
       const storageName = `${id}.${ext}`
-      await fs.writeFile(path.join(this.dir, storageName), bytes)
+      const targetPath = path.join(this.dir, storageName)
+      await fs.writeFile(targetPath, bytes)
       const record: CloudAttachmentRecord = {
         id,
         filename,
@@ -156,7 +165,12 @@ export class CloudAttachmentStore {
         createdAt: now,
         usedAt: null,
       }
-      this.store.insertAttachment(record)
+      try {
+        this.store.insertAttachment(record)
+      } catch (error) {
+        await fs.unlink(targetPath).catch(() => undefined)
+        throw error
+      }
       return {
         attachment: {
           id: record.id,
@@ -169,8 +183,8 @@ export class CloudAttachmentStore {
       }
     }
 
-    // 非图片：按文档/纯文本处理并预先提取纯文本
-    if (declaredMime.startsWith('image/')) {
+    // 非图片：先校验格式与大小并提取文本，全部通过后再落盘与入库，失败回滚磁盘文件
+    if (rawDeclaredMime.startsWith('image/')) {
       throw new Error('Unsupported or corrupted image format. Only PNG, JPEG, WebP, and GIF are allowed.')
     }
     if (bytes.length > MAX_CLOUD_DOCUMENT_BYTES) {
@@ -183,9 +197,11 @@ export class CloudAttachmentStore {
       extractPdf: this.extractPdf,
       maxChars: MAX_ATTACHMENT_TEXT_CHARS,
     })
+    await this.init()
     const ext = safeExt(filename, 'txt')
     const storageName = `${id}.${ext}`
-    await fs.writeFile(path.join(this.dir, storageName), bytes)
+    const targetPath = path.join(this.dir, storageName)
+    await fs.writeFile(targetPath, bytes)
 
     const resolvedMime =
       declaredMime && declaredMime !== 'application/octet-stream'
@@ -208,7 +224,12 @@ export class CloudAttachmentStore {
       createdAt: now,
       usedAt: null,
     }
-    this.store.insertAttachment(record)
+    try {
+      this.store.insertAttachment(record)
+    } catch (error) {
+      await fs.unlink(targetPath).catch(() => undefined)
+      throw error
+    }
     return {
       attachment: {
         id: record.id,
@@ -253,28 +274,22 @@ export class CloudAttachmentStore {
     const rawImages: ChatImageInput[] = []
     const documentBlocks: Array<{ id: string; filename: string; text: string }> = []
     const metas: CloudAttachmentMeta[] = []
-    const now = this.now()
+    const resolvedIds: string[] = []
 
     for (const id of uniqueIds) {
       const record = this.store.getAttachment(id)
-      if (!record) continue
-      this.store.markAttachmentUsed(record.id, now)
-      metas.push({
-        id: record.id,
-        filename: record.filename,
-        mimeType: record.mimeType,
-        kind: record.kind,
-        sizeBytes: record.sizeBytes,
-      })
-
+      if (!record) {
+        throw new Error(`Attachment not found or expired: ${id}`)
+      }
       if (record.kind === 'image') {
         const loaded = await this.readBinary(record.id)
-        if (loaded) {
-          rawImages.push({
-            data: loaded.bytes.toString('base64'),
-            mimeType: record.mimeType,
-          })
+        if (!loaded) {
+          throw new Error(`Attachment file is missing on disk: ${record.filename}`)
         }
+        rawImages.push({
+          data: loaded.bytes.toString('base64'),
+          mimeType: record.mimeType,
+        })
       } else if (record.extractedText) {
         documentBlocks.push({
           id: record.id,
@@ -282,11 +297,25 @@ export class CloudAttachmentStore {
           text: record.extractedText,
         })
       }
+      resolvedIds.push(record.id)
+      metas.push({
+        id: record.id,
+        filename: record.filename,
+        mimeType: record.mimeType,
+        kind: record.kind,
+        sizeBytes: record.sizeBytes,
+      })
     }
 
+    // 必须先完成图片校验，再把附件标记为已使用，否则超限失败时孤儿附件将被永久保留
     const validated = validateChatImages(rawImages)
     if (validated.error) {
       throw new Error(validated.error)
+    }
+
+    const now = this.now()
+    for (const id of resolvedIds) {
+      this.store.markAttachmentUsed(id, now)
     }
 
     return {
@@ -296,13 +325,20 @@ export class CloudAttachmentStore {
     }
   }
 
-  /** 清理超过 TTL 仍未被消息引用的孤儿上传附件 */
+  /** 清理超过 TTL 仍未被消息引用的孤儿上传附件（原子条件删库，防与 resolveForChat 竞态） */
   async pruneUnused(maxAgeMs = UNUSED_ATTACHMENT_TTL_MS): Promise<number> {
     const cutoff = this.now() - maxAgeMs
     const stale = this.store.listStaleUnusedAttachments(cutoff)
     let removed = 0
     for (const item of stale) {
-      if (await this.delete(item.id)) removed += 1
+      const deleted =
+        typeof this.store.deleteAttachmentIfUnused === 'function'
+          ? this.store.deleteAttachmentIfUnused(item.id)
+          : this.store.deleteAttachment(item.id)
+      if (deleted) {
+        await fs.unlink(path.join(this.dir, path.basename(item.storageName))).catch(() => undefined)
+        removed += 1
+      }
     }
     return removed
   }

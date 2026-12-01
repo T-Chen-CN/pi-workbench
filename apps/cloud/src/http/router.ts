@@ -350,19 +350,3 @@ export function sendJson(res: ServerResponse, status: number, value: unknown): v
   })
   res.end(body)
 }
-
-export function sendText(res: ServerResponse, status: number, text: string, contentType = 'text/plain; charset=utf-8'): void {
-  res.writeHead(status, { 'Content-Type': contentType, 'Cache-Control': 'no-store' })
-  res.end(text)
-}
-
-export function readCookieFrom(req: IncomingMessage, name: string): string | undefined {
-  const header = req.headers.cookie
-  if (!header) return undefined
-  for (const part of header.split(';')) {
-    const index = part.indexOf('=')
-    if (index === -1) continue
-    if (part.slice(0, index).trim() === name) return part.slice(index + 1).trim()
-  }
-  return undefined
-}

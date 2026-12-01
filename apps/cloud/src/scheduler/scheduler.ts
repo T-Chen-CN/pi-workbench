@@ -5,11 +5,11 @@
  * - 基于零依赖 `croner`（原生支持 IANA 时区、DST、5 段标准 Cron 与单次远期 Date）；
  * - 全部计划持久化在 `cloud.db`（`schedules` / `schedule_runs`），进程重启自动恢复；
  * - 停机期间错过的单次提醒在 15 分钟宽限窗内补触发，超窗标 `skipped` 防止积压轰炸；
- * - 安全护栏：最多 50 条启用任务、周期任务最小间隔 ≥ 5 分钟、同任务防重入。
+ * - 安全护栏：最多 50 条启用任务、周期任务最小间隔 ≥ 5 分钟（静态分析 + 64 次采样 + 运行时 interval 护栏）、同任务防重入。
  */
 
 import { randomBytes } from 'node:crypto'
-import { Cron } from 'croner'
+import { Cron, CronPattern } from 'croner'
 import type {
   CloudScheduleCreator,
   CloudScheduleExecutionMode,
@@ -24,6 +24,11 @@ export const MAX_ENABLED_SCHEDULES = 50
 export const MIN_CRON_INTERVAL_MS = 5 * 60 * 1000
 export const MISSED_ONCE_GRACE_MS = 15 * 60 * 1000
 export const DEFAULT_SCHEDULE_TIMEZONE = 'Asia/Shanghai'
+/** JS Date 合法时间戳边界与单次提醒最大合理跨度（100 年） */
+const MAX_SAFE_DATE_MS = 8.64e15
+const MAX_ONCE_HORIZON_MS = 100 * 365 * 24 * 60 * 60 * 1000
+const NAIVE_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/
 
 export interface CreateScheduleInput {
   roleId?: string
@@ -79,25 +84,136 @@ export function isValidTimezone(tz: string): boolean {
   }
 }
 
-export function parseRunAt(raw: number | string | null | undefined): number | null {
+/** 计算指定 UTC 毫秒在目标 IANA 时区的本地年月日时分秒对应的 UTC 毫秒（用于精确反算本地墙钟 -> UTC） */
+function getZonedWallClockAsUtcMs(utcMs: number, timeZone: string): number {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  })
+  const parts = formatter.formatToParts(new Date(utcMs))
+  const read = (type: string): number =>
+    Number.parseInt(parts.find((p) => p.type === type)?.value ?? '0', 10)
+  const hour = read('hour') % 24
+  return Date.UTC(read('year'), read('month') - 1, read('day'), hour, read('minute'), read('second'))
+}
+
+/** 将不含时区偏移的 ISO 墙钟时间按指定 IANA 时区换算为 UTC 毫秒 */
+function parseNaiveIsoInTimezone(
+  match: RegExpExecArray,
+  timeZone: string
+): number | null {
+  const year = Number.parseInt(match[1], 10)
+  const month = Number.parseInt(match[2], 10)
+  const day = Number.parseInt(match[3], 10)
+  const hour = Number.parseInt(match[4], 10)
+  const minute = Number.parseInt(match[5], 10)
+  const second = match[6] ? Number.parseInt(match[6], 10) : 0
+  const ms = match[7] ? Number.parseInt(match[7].padEnd(3, '0'), 10) : 0
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null
+  }
+  const desiredWallUtc = Date.UTC(year, month - 1, day, hour, minute, second)
+  // 校验非法日历日（如 2 月 30 日）
+  const check = new Date(desiredWallUtc)
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null
+  }
+  // 两轮不动点迭代收敛 DST 偏移
+  let guess = desiredWallUtc
+  for (let i = 0; i < 2; i += 1) {
+    const observedWall = getZonedWallClockAsUtcMs(guess, timeZone)
+    const diff = observedWall - desiredWallUtc
+    guess -= diff
+    if (diff === 0) break
+  }
+  const result = guess + ms
+  return Number.isFinite(result) && Math.abs(result) <= MAX_SAFE_DATE_MS ? result : null
+}
+
+function isValidEpochMs(ms: number): boolean {
+  return Number.isFinite(ms) && ms > 0 && Math.abs(ms) <= MAX_SAFE_DATE_MS && !Number.isNaN(new Date(ms).getTime())
+}
+
+export function parseRunAt(
+  raw: number | string | null | undefined,
+  timezone = DEFAULT_SCHEDULE_TIMEZONE
+): number | null {
   if (raw === null || raw === undefined || raw === '') return null
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null
+    const floor = Math.floor(raw)
+    return isValidEpochMs(floor) ? floor : null
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (!trimmed) return null
     if (/^\d+$/.test(trimmed)) {
       const num = Number(trimmed)
-      return Number.isFinite(num) && num > 0 ? Math.floor(num) : null
+      const floor = Math.floor(num)
+      return isValidEpochMs(floor) ? floor : null
+    }
+    const naive = NAIVE_ISO_RE.exec(trimmed)
+    if (naive) {
+      const tz = isValidTimezone(timezone) ? timezone : DEFAULT_SCHEDULE_TIMEZONE
+      const zoned = parseNaiveIsoInTimezone(naive, tz)
+      return zoned !== null && isValidEpochMs(zoned) ? Math.floor(zoned) : null
     }
     const parsed = Date.parse(trimmed)
-    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null
+    const floor = Math.floor(parsed)
+    return isValidEpochMs(floor) ? floor : null
   }
   return null
 }
 
-/** 校验 5 段 Cron 表达式并计算下次触发时间，同时强制最小间隔护栏 */
+/** 静态分析 5 段 Cron 的分钟与小时激活位，封堵如 `0,5,10-59 * * * *` 的前几次采样绕过 */
+function hasSubIntervalStaticPattern(pattern: CronPattern, minIntervalMs: number): boolean {
+  if (minIntervalMs <= 60_000) return false
+  const minMinutes = Math.ceil(minIntervalMs / 60_000)
+  const activeMinutes: number[] = []
+  for (let m = 0; m < 60; m += 1) {
+    if (pattern.minute[m]) activeMinutes.push(m)
+  }
+  if (activeMinutes.length >= 2) {
+    for (let i = 1; i < activeMinutes.length; i += 1) {
+      if (activeMinutes[i] - activeMinutes[i - 1] < minMinutes) {
+        return true
+      }
+    }
+  }
+  // 检查跨小时边界：若存在相邻两个激活小时（含 23 -> 0），首尾分钟差也必须 >= minMinutes
+  if (activeMinutes.length >= 1) {
+    const activeHours: number[] = []
+    for (let h = 0; h < 24; h += 1) {
+      if (pattern.hour[h]) activeHours.push(h)
+    }
+    let hasAdjacentHours = false
+    for (let i = 1; i < activeHours.length; i += 1) {
+      if (activeHours[i] - activeHours[i - 1] === 1) {
+        hasAdjacentHours = true
+        break
+      }
+    }
+    if (!hasAdjacentHours && activeHours.includes(23) && activeHours.includes(0)) {
+      hasAdjacentHours = true
+    }
+    if (hasAdjacentHours) {
+      const wrapGap = 60 - activeMinutes[activeMinutes.length - 1] + activeMinutes[0]
+      if (wrapGap < minMinutes) return true
+    }
+  }
+  return false
+}
+
+/** 校验 5 段 Cron 表达式并计算下次触发时间，同时强制静态 + 64 次扩展采样的最小间隔护栏 */
 export function validateCronSpec(
   cronExpr: string,
   timezone: string,
@@ -114,8 +230,16 @@ export function validateCronSpec(
   }
   let probe: Cron | null = null
   try {
+    const parsedPattern = new CronPattern(expr, timezone, { mode: '5-part' })
+    if (minIntervalMs > 0 && hasSubIntervalStaticPattern(parsedPattern, minIntervalMs)) {
+      const mins = Math.ceil(minIntervalMs / 60_000)
+      return {
+        ok: false,
+        error: `Cron interval is too frequent (minimum allowed interval is ${mins} minutes).`,
+      }
+    }
     probe = new Cron(expr, { timezone, paused: true, mode: '5-part' })
-    const runs = probe.nextRuns(3, new Date(referenceMs))
+    const runs = probe.nextRuns(64, new Date(referenceMs))
     if (runs.length === 0) {
       return { ok: false, error: 'Cron expression has no upcoming execution time.' }
     }
@@ -145,6 +269,7 @@ export function validateCronSpec(
 export class CloudScheduler {
   private readonly jobs = new Map<string, Cron>()
   private readonly inFlight = new Set<string>()
+  private readonly inFlightPromises = new Set<Promise<unknown>>()
   private started = false
   private stopped = false
 
@@ -174,12 +299,14 @@ export class CloudScheduler {
     return this.deps.store.listScheduleRuns(scheduleId, limit)
   }
 
-  /** 启动调度器：从 SQLite 恢复全部已启用计划，并处理停机期间错过的单次提醒 */
+  /** 启动调度器：从 SQLite 恢复全部已启用计划，并处理停机期间错过的单次提醒（subagent 补跑串行错峰） */
   start(): void {
     if (this.started || this.stopped) return
     this.started = true
     const schedules = this.deps.store.listSchedules()
     const now = this.now()
+    const graceSubagentIds: string[] = []
+
     for (const schedule of schedules) {
       if (!schedule.enabled) continue
       if (schedule.kind === 'once') {
@@ -190,7 +317,11 @@ export class CloudScheduler {
         }
         if (targetAt <= now) {
           if (now - targetAt <= this.graceMs()) {
-            void this.executeSchedule(schedule.id, 'grace')
+            if (schedule.executionMode === 'subagent') {
+              graceSubagentIds.push(schedule.id)
+            } else {
+              void this.executeSchedule(schedule.id, 'grace')
+            }
           } else {
             this.recordSkippedOnce(schedule, now, 'Missed run window while server was offline')
           }
@@ -199,6 +330,18 @@ export class CloudScheduler {
       }
       this.armJob(schedule)
     }
+
+    if (graceSubagentIds.length > 0) {
+      // 串行错峰补跑错过的后台调研单次任务，避免同时启动撞爆 3 并发上限
+      const chain = (async () => {
+        for (const scheduleId of graceSubagentIds) {
+          if (this.stopped) break
+          await this.executeSchedule(scheduleId, 'grace')
+        }
+      })()
+      this.trackInFlight(chain)
+    }
+
     this.deps.logger.info(`[cloud] scheduler started (${this.jobs.size} active schedule(s))`)
   }
 
@@ -212,6 +355,27 @@ export class CloudScheduler {
       }
     }
     this.jobs.clear()
+  }
+
+  /** 停机等待在途定时回调执行完毕（带超时防阻塞退出） */
+  async awaitIdle(timeoutMs = 3_000): Promise<void> {
+    if (this.inFlightPromises.size === 0) return
+    await Promise.race([
+      Promise.allSettled([...this.inFlightPromises]),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  }
+
+  private trackInFlight<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightPromises.add(promise)
+    const cleanup = () => {
+      this.inFlightPromises.delete(promise)
+    }
+    void promise.then(cleanup, cleanup)
+    return promise
   }
 
   create(
@@ -248,12 +412,15 @@ export class CloudScheduler {
       cronExpr = rawExpr
       nextRunAt = enabled ? checked.nextRunAt : null
     } else {
-      const parsedAt = parseRunAt(input.runAt)
+      const parsedAt = parseRunAt(input.runAt, timezone)
       if (!parsedAt) {
         return { ok: false, error: 'Valid runAt (ISO-8601 timestamp or epoch ms) is required for once schedules.' }
       }
       if (parsedAt <= now) {
         return { ok: false, error: 'runAt must be in the future.' }
+      }
+      if (parsedAt - now > MAX_ONCE_HORIZON_MS) {
+        return { ok: false, error: 'runAt is too far in the future.' }
       }
       runAt = parsedAt
       nextRunAt = enabled ? parsedAt : null
@@ -264,8 +431,12 @@ export class CloudScheduler {
 
     const roleId =
       typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : 'default'
-    if (roleId !== 'default' && !this.deps.store.getRole(roleId)) {
+    const boundRole = this.deps.store.getRole(roleId)
+    if (roleId !== 'default' && !boundRole) {
       return { ok: false, error: `Unknown role: ${roleId}` }
+    }
+    if (boundRole?.archived) {
+      return { ok: false, error: `Role "${boundRole.name}" is archived.` }
     }
 
     const record: CloudScheduleRecord = {
@@ -289,9 +460,13 @@ export class CloudScheduler {
     }
     this.deps.store.upsertSchedule(record)
     if (this.started && !this.stopped && record.enabled) {
-      this.armJob(record)
+      const armed = this.armJob(record, { disableOnFailure: false })
+      if (!armed.ok) {
+        this.deps.store.deleteSchedule(record.id)
+        return { ok: false, error: armed.error }
+      }
     }
-    return { ok: true, schedule: record }
+    return { ok: true, schedule: this.deps.store.getSchedule(record.id) ?? record }
   }
 
   update(
@@ -331,7 +506,7 @@ export class CloudScheduler {
 
     const now = this.now()
     let cronExpr = patch.cronExpr !== undefined ? (patch.cronExpr ? patch.cronExpr.trim() : null) : existing.cronExpr
-    let runAt = patch.runAt !== undefined ? parseRunAt(patch.runAt) : existing.runAt
+    let runAt = patch.runAt !== undefined ? parseRunAt(patch.runAt, timezone) : existing.runAt
     let nextRunAt: number | null = null
 
     if (kind === 'cron') {
@@ -345,6 +520,9 @@ export class CloudScheduler {
       if (!runAt) return { ok: false, error: 'Valid runAt is required for once schedules.' }
       if (enabled && runAt <= now) {
         return { ok: false, error: 'runAt must be in the future to enable a one-shot schedule.' }
+      }
+      if (enabled && runAt - now > MAX_ONCE_HORIZON_MS) {
+        return { ok: false, error: 'runAt is too far in the future.' }
       }
       nextRunAt = enabled ? runAt : null
     }
@@ -360,8 +538,12 @@ export class CloudScheduler {
       patch.roleId !== undefined
         ? String(patch.roleId).trim() || 'default'
         : existing.roleId || 'default'
-    if (roleId !== 'default' && !this.deps.store.getRole(roleId)) {
+    const boundRole = this.deps.store.getRole(roleId)
+    if (roleId !== 'default' && !boundRole) {
       return { ok: false, error: `Unknown role: ${roleId}` }
+    }
+    if (enabled && boundRole?.archived) {
+      return { ok: false, error: `Role "${boundRole.name}" is archived.` }
     }
 
     const updated: CloudScheduleRecord = {
@@ -381,14 +563,29 @@ export class CloudScheduler {
     this.deps.store.upsertSchedule(updated)
     this.disarmJob(id)
     if (this.started && !this.stopped && updated.enabled) {
-      this.armJob(updated)
+      const armed = this.armJob(updated, { disableOnFailure: false })
+      if (!armed.ok) {
+        this.deps.store.upsertSchedule(existing)
+        if (existing.enabled) this.armJob(existing)
+        return { ok: false, error: armed.error }
+      }
     }
-    return { ok: true, schedule: updated }
+    return { ok: true, schedule: this.deps.store.getSchedule(id) ?? updated }
   }
 
   remove(id: string): boolean {
     this.disarmJob(id)
     return this.deps.store.deleteSchedule(id)
+  }
+
+  /** 角色被删除时同步解除内存定时器并持久化停用关联定时任务 */
+  pauseByRole(roleId: string): number {
+    for (const schedule of this.deps.store.listSchedules()) {
+      if (schedule.roleId === roleId) {
+        this.disarmJob(schedule.id)
+      }
+    }
+    return this.deps.store.pauseSchedulesByRole(roleId, this.now())
   }
 
   async runNow(
@@ -412,10 +609,15 @@ export class CloudScheduler {
     this.jobs.delete(id)
   }
 
-  private armJob(schedule: CloudScheduleRecord): void {
+  private armJob(
+    schedule: CloudScheduleRecord,
+    options: { disableOnFailure?: boolean } = {}
+  ): { ok: true } | { ok: false; error: string } {
     this.disarmJob(schedule.id)
-    if (!schedule.enabled || this.stopped) return
+    if (!schedule.enabled || this.stopped) return { ok: true }
     try {
+      const minIntervalSec =
+        this.minIntervalMs() >= 1_000 ? Math.floor(this.minIntervalMs() / 1_000) : 0
       const job =
         schedule.kind === 'cron' && schedule.cronExpr
           ? new Cron(
@@ -423,6 +625,7 @@ export class CloudScheduler {
               {
                 timezone: schedule.timezone,
                 mode: '5-part',
+                ...(minIntervalSec > 0 ? { interval: minIntervalSec } : {}),
                 protect: true,
                 unref: true,
               },
@@ -443,7 +646,7 @@ export class CloudScheduler {
                 }
               )
             : null
-      if (!job) return
+      if (!job) return { ok: false, error: 'Schedule has neither cronExpr nor runAt.' }
       this.jobs.set(schedule.id, job)
       const computedNext = job.nextRun()?.getTime() ?? null
       if (computedNext !== schedule.nextRunAt) {
@@ -452,10 +655,14 @@ export class CloudScheduler {
           nextRunAt: computedNext,
         })
       }
+      return { ok: true }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.deps.logger.warn(`[cloud] failed to arm schedule ${schedule.id}: ${message}`)
-      this.disableSchedule(schedule, 'failed', message)
+      if (options.disableOnFailure !== false) {
+        this.disableSchedule(schedule, 'failed', message)
+      }
+      return { ok: false, error: message }
     }
   }
 
@@ -490,91 +697,124 @@ export class CloudScheduler {
     this.disableSchedule(schedule, 'skipped', reason)
   }
 
-  private async executeSchedule(
+  private executeSchedule(
     scheduleId: string,
     trigger: 'scheduled' | 'manual' | 'grace'
   ): Promise<CloudScheduleRunRecord | null> {
-    if (this.stopped || this.inFlight.has(scheduleId)) return null
+    if (this.stopped || this.inFlight.has(scheduleId)) return Promise.resolve(null)
     const schedule = this.deps.store.getSchedule(scheduleId)
-    if (!schedule) return null
+    if (!schedule) return Promise.resolve(null)
 
-    this.inFlight.add(scheduleId)
-    const firedAt = this.now()
-    const runId = `run-${randomBytes(4).toString('hex')}`
-    const run: CloudScheduleRunRecord = {
-      id: runId,
-      scheduleId: schedule.id,
-      scheduleTitle: schedule.title,
-      firedAt,
-      completedAt: null,
-      status: 'triggered',
-      summary: null,
-      error: null,
-    }
-    this.deps.store.insertScheduleRun(run)
-
-    try {
-      const outcome = await this.deps.onFire(schedule, { runId, trigger, firedAt })
-      const completedAt = this.now()
-      const status: CloudScheduleRunStatus = outcome.ok ? 'completed' : 'failed'
-      const summary = outcome.summary ?? null
-      const error = outcome.ok ? null : (outcome.error ?? 'Failed to wake cloud session')
-
-      this.deps.store.updateScheduleRun(runId, { completedAt, status, summary, error })
-
-      const latest = this.deps.store.getSchedule(scheduleId)
-      if (latest) {
-        const shouldDisableOnce = latest.kind === 'once' && trigger !== 'manual'
-        if (shouldDisableOnce) this.disarmJob(scheduleId)
-        const nextEnabled = shouldDisableOnce ? false : latest.enabled
-        const nextRunAt = !nextEnabled
-          ? null
-          : latest.kind === 'cron'
-            ? (this.jobs.get(scheduleId)?.nextRun()?.getTime() ?? null)
-            : latest.runAt
-        this.deps.store.upsertSchedule({
-          ...latest,
-          enabled: nextEnabled,
-          lastRunAt: firedAt,
-          nextRunAt,
-          lastStatus: status,
-          lastError: error,
-          updatedAt: completedAt,
-        })
-      }
-
-      this.deps.onNotice?.(
-        outcome.ok ? 'info' : 'warn',
-        outcome.ok
-          ? `定时任务已触发：${schedule.title}`
-          : `定时任务触发失败（${schedule.title}）：${error}`,
-        `schedule-${runId}`
-      )
-
-      return { ...run, completedAt, status, summary, error }
-    } catch (error) {
-      const completedAt = this.now()
-      const message = error instanceof Error ? error.message : String(error)
-      this.deps.store.updateScheduleRun(runId, {
-        completedAt,
-        status: 'failed',
+    const task = (async (): Promise<CloudScheduleRunRecord | null> => {
+      this.inFlight.add(scheduleId)
+      const firedAt = this.now()
+      const runId = `run-${randomBytes(4).toString('hex')}`
+      const run: CloudScheduleRunRecord = {
+        id: runId,
+        scheduleId: schedule.id,
+        scheduleTitle: schedule.title,
+        firedAt,
+        completedAt: null,
+        status: 'triggered',
         summary: null,
-        error: message,
-      })
-      const latest = this.deps.store.getSchedule(scheduleId)
-      if (latest) {
+        error: null,
+      }
+      this.deps.store.insertScheduleRun(run)
+
+      // 崩溃幂等保护：单次提醒在触发前先持久化标记已停用，避免执行期间崩溃重启后宽限窗重复触发
+      const shouldDisableOnce = schedule.kind === 'once' && trigger !== 'manual'
+      if (shouldDisableOnce) {
+        this.disarmJob(scheduleId)
         this.deps.store.upsertSchedule({
-          ...latest,
+          ...schedule,
+          enabled: false,
           lastRunAt: firedAt,
-          lastStatus: 'failed',
-          lastError: message,
-          updatedAt: completedAt,
+          nextRunAt: null,
+          lastStatus: 'triggered',
+          lastError: null,
+          updatedAt: firedAt,
         })
       }
-      this.deps.logger.warn(`[cloud] schedule ${scheduleId} execution failed: ${message}`)
-      return { ...run, completedAt, status: 'failed', error: message }
-    } finally {
-      this.inFlight.delete(scheduleId)
-    }
+
+      try {
+        const outcome = await this.deps.onFire(schedule, { runId, trigger, firedAt })
+        const completedAt = this.now()
+        const status: CloudScheduleRunStatus = outcome.ok ? 'completed' : 'failed'
+        const summary = outcome.summary ?? null
+        const error = outcome.ok ? null : (outcome.error ?? 'Failed to wake cloud session')
+
+        if (!this.stopped) {
+          this.deps.store.updateScheduleRun(runId, { completedAt, status, summary, error })
+
+          const latest = this.deps.store.getSchedule(scheduleId)
+          if (latest) {
+            const disableOnce = latest.kind === 'once' && trigger !== 'manual'
+            if (disableOnce) this.disarmJob(scheduleId)
+            const nextEnabled = disableOnce ? false : latest.enabled
+            const nextRunAt = !nextEnabled
+              ? null
+              : latest.kind === 'cron'
+                ? (this.jobs.get(scheduleId)?.nextRun()?.getTime() ?? null)
+                : latest.runAt
+            this.deps.store.upsertSchedule({
+              ...latest,
+              enabled: nextEnabled,
+              lastRunAt: firedAt,
+              nextRunAt,
+              lastStatus: status,
+              lastError: error,
+              updatedAt: completedAt,
+            })
+          }
+
+          this.deps.onNotice?.(
+            outcome.ok ? 'info' : 'warn',
+            outcome.ok
+              ? `定时任务已触发：${schedule.title}`
+              : `定时任务触发失败（${schedule.title}）：${error}`,
+            `schedule-${runId}`
+          )
+        }
+
+        return { ...run, completedAt, status, summary, error }
+      } catch (error) {
+        const completedAt = this.now()
+        const message = error instanceof Error ? error.message : String(error)
+        if (!this.stopped) {
+          this.deps.store.updateScheduleRun(runId, {
+            completedAt,
+            status: 'failed',
+            summary: null,
+            error: message,
+          })
+          const latest = this.deps.store.getSchedule(scheduleId)
+          if (latest) {
+            const disableOnce = latest.kind === 'once' && trigger !== 'manual'
+            if (disableOnce) this.disarmJob(scheduleId)
+            const nextEnabled = disableOnce ? false : latest.enabled
+            const nextRunAt = !nextEnabled
+              ? null
+              : latest.kind === 'cron'
+                ? (this.jobs.get(scheduleId)?.nextRun()?.getTime() ?? null)
+                : latest.runAt
+            this.deps.store.upsertSchedule({
+              ...latest,
+              enabled: nextEnabled,
+              lastRunAt: firedAt,
+              nextRunAt,
+              lastStatus: 'failed',
+              lastError: message,
+              updatedAt: completedAt,
+            })
+          }
+        }
+        this.deps.logger.warn(`[cloud] schedule ${scheduleId} execution failed: ${message}`)
+        return { ...run, completedAt, status: 'failed', error: message }
+      } finally {
+        this.inFlight.delete(scheduleId)
+      }
+    })()
+
+    return this.trackInFlight(task)
   }
 }

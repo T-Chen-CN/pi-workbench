@@ -149,6 +149,10 @@ export interface EphemeralPromptOptions {
   timeoutMs?: number
   /** 无任何模型/工具进展的卡死看门狗超时毫秒（默认 120 秒；<=0 表示关闭） */
   stallTimeoutMs?: number
+  /** 外部工具审批策略检查回调（deny / ask 工具绝不在只读子任务放行） */
+  isToolPolicyAllowed?: (toolName: string) => { allowed: boolean; reason?: string }
+  /** 中止信号触发后的强停宽限毫秒（默认 5000ms，防卡死工具忽略 AbortSignal 永久占槽） */
+  abortGraceMs?: number
   /** 外部中止信号（用户停止或服务关闭） */
   signal?: AbortSignal
   /** 工具调用与步骤轨迹进度回调 */
@@ -251,6 +255,7 @@ export class AgentManager {
   private rebinding = new Set<string>()
   private rebindingPromises = new Map<string, Promise<boolean>>()
   private creatingControllers = new Map<string, Promise<SessionController>>()
+  private disposingControllers = new Map<string, Promise<void>>()
   private deletedSessions = new Set<string>()
   private lastWebAccessVersion: string | null = null
   private seedPermissions = new Map<string, SessionPermission>()
@@ -499,10 +504,25 @@ export class AgentManager {
     controller: SessionController,
     options?: { skipAbort?: boolean }
   ): Promise<void> {
-    await controller.dispose(options)
-    if (this.controllers.get(controller.id) === controller) this.controllers.delete(controller.id)
-    if (this.runtimes.get(controller.id) === controller.runtime) this.runtimes.delete(controller.id)
-    if (this.lastSessionId === controller.id) this.lastSessionId = null
+    const id = controller.id
+    // 必须先同步移出索引并登记 disposingControllers 屏障，否则并发 ensureController 会取到正在销毁的控制器
+    if (this.controllers.get(id) === controller) this.controllers.delete(id)
+    if (this.runtimes.get(id) === controller.runtime) this.runtimes.delete(id)
+    if (this.lastSessionId === id) this.lastSessionId = null
+
+    const prev = this.disposingControllers.get(id)
+    const task = (async () => {
+      if (prev) await prev.catch(() => undefined)
+      await controller.dispose(options)
+    })()
+    this.disposingControllers.set(id, task)
+    try {
+      await task
+    } finally {
+      if (this.disposingControllers.get(id) === task) {
+        this.disposingControllers.delete(id)
+      }
+    }
   }
 
   private async disposeAllControllers(): Promise<void> {
@@ -519,11 +539,17 @@ export class AgentManager {
     factory: () => Promise<SessionController>
   ): Promise<SessionController> {
     const existing = this.controllers.get(sessionId)
-    if (existing) return Promise.resolve(existing)
+    if (existing && !existing.isDisposed()) return Promise.resolve(existing)
     const inflight = this.creatingControllers.get(sessionId)
     if (inflight) return inflight
 
-    const creation = factory()
+    const creation = (async () => {
+      const disposing = this.disposingControllers.get(sessionId)
+      if (disposing) await disposing.catch(() => undefined)
+      const afterDispose = this.controllers.get(sessionId)
+      if (afterDispose && !afterDispose.isDisposed()) return afterDispose
+      return await factory()
+    })()
     this.creatingControllers.set(sessionId, creation)
     const cleanup = () => {
       if (this.creatingControllers.get(sessionId) === creation) {
@@ -898,6 +924,15 @@ export class AgentManager {
     return (await this.ensureController(sessionId)).subscribeTrace(sink)
   }
 
+  /** 云端自定义审批扩展等待用户确认期间暂停空闲看门狗（防 180s 看门狗误杀 5 分钟审批） */
+  pauseWatchdogForApproval(sessionId: string): void {
+    this.controllers.get(sessionId)?.pauseWatchdogForApproval()
+  }
+
+  resumeWatchdogForApproval(sessionId: string): void {
+    this.controllers.get(sessionId)?.resumeWatchdogForApproval()
+  }
+
   isSessionBusy(sessionId?: string): boolean {
     const id = sessionId ?? this.lastSessionId
     return id ? (this.controllers.get(id)?.isBusy() ?? false) : false
@@ -1137,16 +1172,19 @@ export class AgentManager {
   async completeAuxiliaryPrompt(
     systemPrompt: string,
     userPrompt: string,
-    options?: { maxTokens?: number; timeoutMs?: number }
+    options?: { maxTokens?: number; timeoutMs?: number; signal?: AbortSignal }
   ): Promise<string | null> {
     const runtime = this.modelRuntime
     const config = this.config
     if (!runtime || !config) return null
+    if (options?.signal?.aborted) return null
     const model =
       this.catalogService.resolveActiveModel() ??
       runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
     if (!model) return null
     const controller = new AbortController()
+    const onExternalAbort = () => controller.abort()
+    options?.signal?.addEventListener('abort', onExternalAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 20_000)
     timer.unref?.()
     try {
@@ -1175,6 +1213,7 @@ export class AgentManager {
       return null
     } finally {
       clearTimeout(timer)
+      options?.signal?.removeEventListener('abort', onExternalAbort)
     }
   }
 
@@ -1293,12 +1332,15 @@ export class AgentManager {
     let turnsCount = 0
     let toolCallsCount = 0
     let blockedAfterBudgetCount = 0
+    let budgetHitTurn: number | null = null
     const maxTurns = Math.max(1, options.maxTurns ?? 12)
     const maxToolCalls = Math.max(1, options.maxToolCalls ?? 40)
+    const abortGraceMs = Math.max(200, options.abortGraceMs ?? 5_000)
     const steps: EphemeralPromptStep[] = []
     const runningStepIndexById = new Map<string, number>()
     const blockedCallIds = new Set<string>()
     const runningToolTimers = new Map<string, NodeJS.Timeout>()
+    const runningToolNames = new Map<string, string>()
 
     const recordStep = (step: EphemeralPromptStep): number => {
       if (steps.length >= MAX_EPHEMERAL_STEPS) return -1
@@ -1348,10 +1390,13 @@ export class AgentManager {
     const readOnlyMcpNames: string[] = []
     if (options.includeReadOnlyMcp && this.mcpHost) {
       for (const tool of this.mcpHost.getTools()) {
-        if (tool.readOnly && (!allowedMcpServerSet || allowedMcpServerSet.has(tool.serverId))) {
-          allowedSet.add(tool.qualifiedName)
-          readOnlyMcpNames.push(tool.qualifiedName)
+        if (!tool.readOnly) continue
+        if (allowedMcpServerSet && !allowedMcpServerSet.has(tool.serverId)) continue
+        if (options.isToolPolicyAllowed && !options.isToolPolicyAllowed(tool.qualifiedName).allowed) {
+          continue
         }
+        allowedSet.add(tool.qualifiedName)
+        readOnlyMcpNames.push(tool.qualifiedName)
       }
     }
 
@@ -1429,14 +1474,31 @@ export class AgentManager {
               reason: `Tool "${toolName}" is not permitted inside a read-only background subtask.`,
             }
           }
+          if (options.isToolPolicyAllowed) {
+            const policyCheck = options.isToolPolicyAllowed(toolName)
+            if (!policyCheck.allowed) {
+              markBlockedStep(callId, toolName, argsPreview)
+              return {
+                block: true,
+                reason:
+                  policyCheck.reason ||
+                  `Tool "${toolName}" is blocked by the tool approval policy inside a background subtask.`,
+              }
+            }
+          }
           const currentTurn = Math.max(1, turnsCount)
           const hitTurnBudget = currentTurn >= maxTurns
           const hitToolBudget = toolCallsCount >= maxToolCalls
           if (hitTurnBudget || hitToolBudget) {
             markBlockedStep(callId, toolName, argsPreview)
             blockedAfterBudgetCount += 1
-            // 给模型一轮收口机会把已收集资料汇总成最终报告；若跨轮仍顽固调用工具则中止并降级提取部分成果
-            if ((hitTurnBudget && currentTurn > maxTurns) || blockedAfterBudgetCount > 4) {
+            if (budgetHitTurn === null) budgetHitTurn = currentTurn
+            // 同轮并行工具调用批量拒绝但不误杀，给模型一整轮收口写最终报告；仅跨轮仍顽固调用或超硬上限时强停
+            if (
+              (hitTurnBudget && currentTurn > maxTurns) ||
+              currentTurn > budgetHitTurn ||
+              blockedAfterBudgetCount > 20
+            ) {
               budgetExhausted = true
               combined.abort()
             }
@@ -1563,6 +1625,21 @@ export class AgentManager {
 
       if (typeof session.subscribe === 'function') {
         const singleToolStallMs = stallTimeoutMs > 0 ? Math.max(90_000, stallTimeoutMs) : 0
+        const armToolStallTimer = (callId: string, toolName: string) => {
+          if (singleToolStallMs <= 0) return
+          const existing = runningToolTimers.get(callId)
+          if (existing) clearTimeout(existing)
+          const toolTimer = setTimeout(() => {
+            stalled = true
+            stalledIdleSec = Math.round(singleToolStallMs / 1000)
+            this.logger.warn(
+              `[Agent Manager] Ephemeral subtask tool "${toolName}" stalled for ${stalledIdleSec}s; aborting.`
+            )
+            combined.abort()
+          }, singleToolStallMs)
+          toolTimer.unref?.()
+          runningToolTimers.set(callId, toolTimer)
+        }
         unsubscribeSession = session.subscribe((event: any) => {
           try {
             if (event.type === 'turn_start') {
@@ -1600,28 +1677,25 @@ export class AgentManager {
                 startedAt: Date.now(),
               })
               if (idx >= 0) runningStepIndexById.set(callId, idx)
-              if (permitted && singleToolStallMs > 0) {
-                const toolTimer = setTimeout(() => {
-                  stalled = true
-                  stalledIdleSec = Math.round(singleToolStallMs / 1000)
-                  this.logger.warn(
-                    `[Agent Manager] Ephemeral subtask tool "${toolName}" stalled for ${stalledIdleSec}s; aborting.`
-                  )
-                  combined.abort()
-                }, singleToolStallMs)
-                toolTimer.unref?.()
-                runningToolTimers.set(callId, toolTimer)
+              if (permitted) {
+                runningToolNames.set(callId, toolName)
+                armToolStallTimer(callId, toolName)
+                emitProgress(toolName)
               }
-              if (permitted) emitProgress(toolName)
               return
             }
             if (event.type === 'tool_execution_update') {
               watchdog?.touch()
+              const callId = String(event.toolCallId ?? '')
+              if (callId && runningToolTimers.has(callId)) {
+                armToolStallTimer(callId, runningToolNames.get(callId) ?? String(event.toolName ?? 'tool'))
+              }
               return
             }
             if (event.type === 'tool_execution_end') {
               const callId = String(event.toolCallId ?? '')
               watchdog?.endTool(callId)
+              runningToolNames.delete(callId)
               const existingTimer = runningToolTimers.get(callId)
               if (existingTimer) {
                 clearTimeout(existingTimer)
@@ -1652,10 +1726,36 @@ export class AgentManager {
       }
 
       watchdog?.start()
-      await session.prompt(options.prompt)
-
-      if (combined.signal.aborted) {
-        return buildAbortedResult()
+      // 若卡死工具无视 AbortSignal，abort 后经过宽限窗强制结算防止永久泄漏并发槽位与死锁重载
+      let hardStopTimer: NodeJS.Timeout | null = null
+      let hardStopListener: (() => void) | null = null
+      const hardStopPromise = new Promise<'hard-stopped'>((resolve) => {
+        const armHardStop = () => {
+          if (hardStopTimer) return
+          hardStopTimer = setTimeout(() => resolve('hard-stopped'), abortGraceMs)
+          hardStopTimer.unref?.()
+        }
+        if (combined.signal.aborted) {
+          armHardStop()
+        } else {
+          hardStopListener = armHardStop
+          combined.signal.addEventListener('abort', armHardStop, { once: true })
+        }
+      })
+      const promptPromise = Promise.resolve(session.prompt(options.prompt))
+      // 防止 hard-stopped 胜出后迟到的 prompt rejection 变成 unhandledRejection
+      promptPromise.catch(() => undefined)
+      try {
+        const raced = await Promise.race([
+          promptPromise.then(() => 'completed' as const),
+          hardStopPromise,
+        ])
+        if (raced === 'hard-stopped' || combined.signal.aborted) {
+          return buildAbortedResult()
+        }
+      } finally {
+        if (hardStopTimer) clearTimeout(hardStopTimer)
+        if (hardStopListener) combined.signal.removeEventListener('abort', hardStopListener)
       }
 
       const messages = session.messages ?? []
@@ -1698,9 +1798,11 @@ export class AgentManager {
           .map((part: any) => String(part.text ?? ''))
           .join('\n')
       }
+      const finalResponse =
+        responseText.trim() || extractPartialSubtaskReport(messages, steps) || ''
       return {
         success: true,
-        response: responseText.trim(),
+        response: finalResponse,
         turnsCount: Math.max(1, turnsCount),
         toolCallsCount,
         steps: steps.map((s) => ({ ...s })),

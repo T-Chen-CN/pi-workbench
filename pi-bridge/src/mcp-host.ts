@@ -18,6 +18,7 @@ import {
   MCP_DEFAULT_TIMEOUT_MS,
   canonicalMcpFingerprintInput,
   maskMcpSecretRecord,
+  mcpDisambiguatedToolName,
   mcpQualifiedToolName,
   type McpFingerprintTarget,
   type McpServerConfig,
@@ -481,7 +482,23 @@ export class McpClientHost {
           }
           this.connections.set(server.id, connection)
           const timeoutMs = server.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
-          for (const info of tools) {
+          const resolvedTools: McpToolInfo[] = []
+          for (const rawInfo of tools) {
+            let info = rawInfo
+            if (this.toolLookup.has(info.qualifiedName)) {
+              const disambiguated = mcpDisambiguatedToolName(server.id, info.name)
+              this.logger.warn(
+                `[MCP Host] Qualified tool name collision for "${info.qualifiedName}" (server="${server.id}", tool="${info.name}"); renaming to "${disambiguated}"`
+              )
+              info = { ...info, qualifiedName: disambiguated }
+            }
+            if (this.toolLookup.has(info.qualifiedName)) {
+              this.logger.warn(
+                `[MCP Host] Skipping duplicate MCP tool "${info.qualifiedName}" from server "${server.id}"`
+              )
+              continue
+            }
+            resolvedTools.push(info)
             this.toolLookup.set(info.qualifiedName, {
               serverId: server.id,
               toolName: info.name,
@@ -492,12 +509,12 @@ export class McpClientHost {
           this.statuses.set(
             server.id,
             this.buildBaseStatus(server, 'connected', {
-              tools,
+              tools: resolvedTools,
               checkedAt: Date.now(),
             })
           )
           this.logger.info(
-            `[MCP Host] Connected server "${server.id}" (${server.transport}) with ${tools.length} tool(s)`
+            `[MCP Host] Connected server "${server.id}" (${server.transport}) with ${resolvedTools.length} tool(s)`
           )
         } catch (error) {
           if (this.disposed || this.generation !== syncGen) return

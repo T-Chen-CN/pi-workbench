@@ -97,6 +97,9 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const readerSeqRef = useRef(0)
+  const editorSeqRef = useRef(0)
+  const searchSeqRef = useRef(0)
 
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState('')
@@ -172,14 +175,28 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
     }
   }
 
+  const closeReader = () => {
+    readerSeqRef.current += 1
+    setReaderDoc(null)
+    setReaderLoading(false)
+  }
+
+  const closeEditor = () => {
+    editorSeqRef.current += 1
+    setEditingDoc(null)
+    setEditLoading(false)
+  }
+
   const openReader = async (doc: CloudKnowledgeDocItem) => {
     if (!onReadDoc) return
+    const seq = ++readerSeqRef.current
     setReaderDoc(doc)
     setReaderContent('')
     setReaderError('')
     setReaderLoading(true)
     try {
       const full = await onReadDoc(doc.id)
+      if (readerSeqRef.current !== seq) return
       if (!full) {
         setReaderError(t('unknownError'))
         return
@@ -187,30 +204,39 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       setReaderDoc(full.doc)
       setReaderContent(full.content)
     } catch (error) {
+      if (readerSeqRef.current !== seq) return
       setReaderError(error instanceof Error ? error.message : t('unknownError'))
     } finally {
-      setReaderLoading(false)
+      if (readerSeqRef.current === seq) {
+        setReaderLoading(false)
+      }
     }
   }
 
   const openEditor = async (doc: CloudKnowledgeDocItem, preloadedContent?: string) => {
     if (!onUpdateDoc) return
+    const seq = ++editorSeqRef.current
     setEditingDoc(doc)
     setEditTitle(doc.title)
     setEditTags(doc.tags.join(', '))
     setEditContent(preloadedContent ?? '')
     setEditError('')
+    setEditLoading(false)
     if (doc.source === 'note' && preloadedContent === undefined && onReadDoc) {
       setEditLoading(true)
       try {
         const full = await onReadDoc(doc.id)
+        if (editorSeqRef.current !== seq) return
         if (full) {
           setEditContent(full.content)
         }
       } catch (error) {
+        if (editorSeqRef.current !== seq) return
         setEditError(error instanceof Error ? error.message : t('unknownError'))
       } finally {
-        setEditLoading(false)
+        if (editorSeqRef.current === seq) {
+          setEditLoading(false)
+        }
       }
     }
   }
@@ -242,24 +268,29 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
         if (res.doc) setReaderDoc(res.doc)
         if (editingDoc.source === 'note') setReaderContent(editContent.trim())
       }
-      setEditingDoc(null)
+      closeEditor()
     } finally {
       setEditSaving(false)
     }
   }
 
   const runSearch = async () => {
+    const seq = ++searchSeqRef.current
     const q = searchQuery.trim()
     if (!q) {
       setSearchHits(null)
+      setSearching(false)
       return
     }
     setSearching(true)
     try {
       const hits = await onSearch(q)
+      if (searchSeqRef.current !== seq) return
       setSearchHits(hits)
     } finally {
-      setSearching(false)
+      if (searchSeqRef.current === seq) {
+        setSearching(false)
+      }
     }
   }
 
@@ -467,7 +498,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       {/* 全文阅读器弹窗（Markdown 渲染 + .md 导出 + 一键编辑） */}
       <Modal
         open={Boolean(readerDoc)}
-        onClose={() => setReaderDoc(null)}
+        onClose={closeReader}
         title={readerDoc?.title ?? t('cloudKnowledgeRead')}
         size="lg"
         closeLabel={t('close')}
@@ -490,7 +521,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
                 onClick={() => {
                   const current = readerDoc
                   const loaded = readerContent
-                  setReaderDoc(null)
+                  closeReader()
                   void openEditor(current, current.source === 'note' ? loaded : undefined)
                 }}
               >
@@ -498,7 +529,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
                 {t('cloudKnowledgeEdit')}
               </Button>
             )}
-            <Button variant="ghost" size="sm" onClick={() => setReaderDoc(null)}>
+            <Button variant="ghost" size="sm" onClick={closeReader}>
               {t('close')}
             </Button>
           </>
@@ -601,13 +632,13 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       {/* 编辑知识库文档弹窗 */}
       <Modal
         open={Boolean(editingDoc)}
-        onClose={() => setEditingDoc(null)}
+        onClose={closeEditor}
         title={t('cloudKnowledgeEdit')}
         size="md"
         closeLabel={t('close')}
         footer={
           <>
-            <Button variant="ghost" size="sm" onClick={() => setEditingDoc(null)}>
+            <Button variant="ghost" size="sm" onClick={closeEditor}>
               {t('cancel')}
             </Button>
             <Button

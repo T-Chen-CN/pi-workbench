@@ -555,13 +555,16 @@ describe('R-2 / R-3 / R-4：WS 重放游标重置、事件合并保真与 cancel
       buildSnapshot: vi.fn(),
       logger: { info: vi.fn(), warn: vi.fn() },
     })
-    // 先离线缓存一条帧（seq=1），再让设备带着旧服务端的 resumeFrom=99 重连
+    // 先离线缓存一条帧（seq=1），再让设备带着旧服务端的 resumeFrom=99 重连；
+    // Phase 3 起待投递帧在 hello 对账完成后由 replayDevicePending 统一重放，避免对账前误下发旧工单
     hub.sendToDevice(
       'dev-1',
       { v: 1, type: 'task_cancel', seq: 0, taskId: 'T-1', reason: 'user-cancel' },
       'T-1'
     )
     hub.addDevice(fakeSocket as never, 'dev-1', 99)
+    expect(sent).toHaveLength(0)
+    hub.replayDevicePending('dev-1')
 
     expect(sent[0]).toEqual({ v: 1, type: 'ack', seq: 0 })
     expect(sent[1]).toMatchObject({ type: 'task_cancel', seq: 1, taskId: 'T-1' })

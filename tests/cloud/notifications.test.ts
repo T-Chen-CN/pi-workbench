@@ -60,8 +60,8 @@ describe('CloudPushService (Web Push + VAPID + Quiet Hours)', () => {
     cleanupDirs.push(dir)
     const encKey = randomBytes(32)
     const store = await CloudStore.open(dir)
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(9)
-    expect(store.getSchemaVersion()).toBe(9)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBe(10)
+    expect(store.getSchemaVersion()).toBe(10)
 
     const captured: Array<{ url: string; init: RequestInit }> = []
     let nextStatus = 201
@@ -73,7 +73,7 @@ describe('CloudPushService (Web Push + VAPID + Quiet Hours)', () => {
     const service = new CloudPushService({
       store,
       encryptionKey: encKey,
-      vapidSubject: 'https://tchen-xiaoxiao.com',
+      vapidSubject: 'https://cloud.example.com',
       fetchImpl: fakeFetch,
       logger: silentLogger,
     })

@@ -603,7 +603,10 @@ export const CloudConfirmPlanModal: React.FC<{
       return
     }
     const currentGit = (currentDevice.workspaces ?? []).filter((ws) => ws.isGit !== false)
-    if (workspacePath && !currentGit.some((ws) => ws.path === workspacePath)) {
+    if (
+      (!workspacePath && currentGit.length > 0) ||
+      (workspacePath && !currentGit.some((ws) => ws.path === workspacePath))
+    ) {
       setWorkspacePath(currentGit[0]?.path ?? '')
     }
   }, [open, devices, deviceId, workspacePath])

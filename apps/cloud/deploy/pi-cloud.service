@@ -20,6 +20,7 @@ RestartSec=2
 TimeoutStopSec=15s
 # 云端只监听 127.0.0.1，TLS 与 WS 升级交给 Caddy
 Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=896
 
 # 收紧权限：只允许写数据目录（/var/backups/pi-cloud 仅限独立备份任务写入，防运行期被篡改）
 UMask=0077
@@ -41,6 +42,7 @@ RestrictNamespaces=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallFilter=@system-service
 LockPersonality=true
+MemoryHigh=1200M
 MemoryMax=1500M
 ReadWritePaths=/var/lib/pi-cloud
 # 云主机本地 stdio MCP 服务器可部署在 /opt/pi-cloud/mcp（只读可执行）或 /var/lib/pi-cloud/mcp（可读写）；

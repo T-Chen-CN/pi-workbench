@@ -22,22 +22,12 @@ if [ ! -d "${DATA_DIR}" ]; then
   exit 1
 fi
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+# 暂存目录放在 BACKUP_DIR 同文件系统下（仅存一致性 cloud.db 快照），避免整包复制 DATA_DIR 打满 /tmp
+STAGE="$(mktemp -d "${BACKUP_DIR}/.stage.XXXXXX")"
+trap 'rm -rf "$STAGE" "${ARCHIVE}.part"' EXIT
 
-# 1) 拷贝非数据库持久文件（agent/、memory/ 等），显式排除运行中的 SQLite/WAL 与缓存/临时文件
-tar -cf - \
-  -C "${DATA_DIR}" \
-  --exclude='./workspace' \
-  --exclude='./cache' \
-  --exclude='./cloud.db' \
-  --exclude='./cloud.db-wal' \
-  --exclude='./cloud.db-shm' \
-  --exclude='./cloud.db-journal' \
-  --exclude='*.tmp' \
-  . | tar -xf - -C "${STAGE}"
-
-# 2) 使用 sqlite3 在线备份一致性快照并校验完整性，绝不直接打包运行中的 WAL 文件
+# 1) 使用 sqlite3 在线备份一致性快照并校验完整性，绝不直接打包运行中的 WAL 文件
+TAR_EXTRA_ARGS=()
 if [ -f "${DATA_DIR}/cloud.db" ]; then
   if ! command -v sqlite3 >/dev/null 2>&1; then
     echo "sqlite3 CLI is required to snapshot ${DATA_DIR}/cloud.db safely" >&2
@@ -48,10 +38,34 @@ if [ -f "${DATA_DIR}/cloud.db" ]; then
     echo "sqlite integrity_check failed for backup snapshot: ${STAGE}/cloud.db" >&2
     exit 1
   fi
+  TAR_EXTRA_ARGS+=(-C "${STAGE}" ./cloud.db)
 fi
 
-# 3) 原子写入压缩归档（umask 077 保证归档从创建起仅属主可读）
-tar -czf "${ARCHIVE}.part" -C "${STAGE}" .
+# 2) 直接流式打包 DATA_DIR + 一致性 cloud.db 快照；活写时 GNU tar 返回 1（file changed as we read it）视为告警，>= 2 才判失败
+set +e
+tar -czf "${ARCHIVE}.part" \
+  -C "${DATA_DIR}" \
+  --exclude='./workspace' \
+  --exclude='./cache' \
+  --exclude='./.cache' \
+  --exclude='./.npm' \
+  --exclude='./.local' \
+  --exclude='./cloud.db' \
+  --exclude='./cloud.db-wal' \
+  --exclude='./cloud.db-shm' \
+  --exclude='./cloud.db-journal' \
+  --exclude='*.tmp' \
+  . \
+  "${TAR_EXTRA_ARGS[@]}"
+TAR_RC=$?
+set -e
+if [ "$TAR_RC" -eq 1 ]; then
+  echo "[pi-cloud-backup] warning: tar exited 1 (files changed while reading live data); archive kept" >&2
+elif [ "$TAR_RC" -ge 2 ]; then
+  echo "[pi-cloud-backup] fatal: tar failed with exit code ${TAR_RC}" >&2
+  exit "$TAR_RC"
+fi
+
 chmod 600 "${ARCHIVE}.part"
 mv "${ARCHIVE}.part" "${ARCHIVE}"
 

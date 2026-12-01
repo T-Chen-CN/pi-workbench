@@ -231,7 +231,7 @@ export const CloudRoleMobileBar: React.FC<CloudRoleMobileBarProps> = ({
   return (
     <>
       <div
-        className={`flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-3 py-1.5 ${className}`}
+        className={`flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-3 py-1.5 md:hidden ${className}`}
       >
         <button
           type="button"

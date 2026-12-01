@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Archive, ArchiveRestore, Trash2 } from 'lucide-react'
 import {
   translate,
@@ -97,9 +97,17 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteMemories, setDeleteMemories] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const initializedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      initializedKeyRef.current = null
+      return
+    }
+    const nextKey = role ? role.id : '__new__'
+    // 仅在首次打开或切换目标角色 ID 时初始化表单，避免 WS roles_updated 刷新打断用户输入
+    if (initializedKeyRef.current === nextKey) return
+    initializedKeyRef.current = nextKey
     setError('')
     setDeleteOpen(false)
     setDeleteMemories(false)

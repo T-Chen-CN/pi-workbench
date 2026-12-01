@@ -418,6 +418,13 @@ describe('Bug 9 & Bug 10c: 畸形 Host 400、优雅关闭顺序与服务端中�
       status: 'assigned',
       at: 10,
     })
+    await dispatcher.handleDeviceFrame('dev-1', {
+      v: CLOUD_PROTOCOL_VERSION,
+      type: 'task_status',
+      taskId: dispatched.task.id,
+      status: 'running',
+      at: 15,
+    })
     // 构造严格大于 CLOUD_MAX_DIFF_LIMIT_BYTES 且截断边界落在 3 字节中文字符中间的 diff
     const suffixLen = Buffer.byteLength('\n... [clipped by server]', 'utf8')
     const budget = CLOUD_MAX_DIFF_LIMIT_BYTES - suffixLen
@@ -453,7 +460,7 @@ describe('Bug 11: task-runner porcelain、路径解析、answer 防重放、disp
       { path: 'docs/DESIGN.md', kind: 'modified' },
       { path: 'old.txt', kind: 'deleted' },
       { path: 'new.ts', kind: 'added' },
-      { path: 'a.ts -> b.ts', kind: 'renamed' },
+      { path: 'b.ts', kind: 'renamed' },
     ])
   })
 

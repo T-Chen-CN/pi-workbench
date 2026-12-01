@@ -21,7 +21,7 @@ import {
   type CloudRoleMemoryPolicy,
 } from 'pi-bridge'
 import { readJsonAsyncWithBackup, writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
-import { CLOUD_DOC_MAX_BYTES, type CloudMemoryStore } from '../memory/memory-store.js'
+import { CLOUD_DOC_MAX_BYTES, withCloudFileLock, type CloudMemoryStore } from '../memory/memory-store.js'
 import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 
 const ROLE_CONFIG_FILENAME = 'role.json'
@@ -83,26 +83,65 @@ export function resolveRoleSessionDir(dataDir: string, agentDir: string, roleId:
   return path.join(resolveRoleDir(dataDir, safeId), ROLE_SESSIONS_DIRNAME)
 }
 
-async function writeTextAtomic(filePath: string, content: string): Promise<void> {
-  const dir = path.dirname(filePath)
-  await fs.mkdir(dir, { recursive: true })
-  const tmp = path.join(
-    dir,
-    `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-  )
-  await fs.writeFile(tmp, content, 'utf8')
-  try {
-    await fs.rename(tmp, filePath)
-  } catch (error) {
-    await fs.unlink(tmp).catch(() => undefined)
-    throw error
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let bytes = 0
+  let end = 0
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxBytes) break
+    bytes += chBytes
+    end += ch.length
   }
+  return text.slice(0, end)
 }
 
-async function readTextIfExists(filePath: string): Promise<{ text: string; mtimeMs: number } | null> {
+async function writeTextAtomic(filePath: string, content: string): Promise<void> {
+  await withCloudFileLock(filePath, async () => {
+    const dir = path.dirname(filePath)
+    await fs.mkdir(dir, { recursive: true })
+    const tmp = path.join(
+      dir,
+      `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    )
+    const handle = await fs.open(tmp, 'w')
+    try {
+      await handle.writeFile(content, 'utf8')
+      await handle.sync()
+    } catch (error) {
+      await handle.close().catch(() => undefined)
+      await fs.unlink(tmp).catch(() => undefined)
+      throw error
+    }
+    await handle.close()
+    try {
+      await fs.rename(tmp, filePath)
+    } catch (error) {
+      await fs.unlink(tmp).catch(() => undefined)
+      throw error
+    }
+  })
+}
+
+async function readTextIfExists(
+  filePath: string,
+  maxBytes = CLOUD_DOC_MAX_BYTES
+): Promise<{ text: string; mtimeMs: number } | null> {
   try {
-    const [text, stat] = await Promise.all([fs.readFile(filePath, 'utf8'), fs.stat(filePath)])
-    return { text, mtimeMs: stat.mtimeMs }
+    const stat = await fs.lstat(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) return null
+    if (stat.size > maxBytes * 2) {
+      const handle = await fs.open(filePath, 'r')
+      try {
+        const buf = Buffer.alloc(maxBytes)
+        const { bytesRead } = await handle.read(buf, 0, maxBytes, 0)
+        return { text: buf.subarray(0, bytesRead).toString('utf8'), mtimeMs: stat.mtimeMs }
+      } finally {
+        await handle.close()
+      }
+    }
+    const text = await fs.readFile(filePath, 'utf8')
+    return { text: truncateUtf8Bytes(text, maxBytes), mtimeMs: stat.mtimeMs }
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
     throw error
@@ -138,12 +177,12 @@ function toConfigFile(
   }
 }
 
-/** 原子落盘单个角色的 `role.json`、`SOUL.md` 与专属 `sessions/` 目录 */
+/** 原子落盘单个角色的 `role.json`、（可选）`SOUL.md` 与专属 `sessions/` 目录 */
 export async function writeRoleFiles(
   dataDir: string,
   agentDir: string,
   role: CloudRoleRecord,
-  options?: { syncLegacySoulDoc?: CloudMemoryStore }
+  options?: { syncLegacySoulDoc?: CloudMemoryStore; writeSoul?: boolean }
 ): Promise<void> {
   const roleDir = resolveRoleDir(dataDir, role.id)
   await fs.mkdir(roleDir, { recursive: true })
@@ -154,14 +193,13 @@ export async function writeRoleFiles(
   const soulPath = path.join(roleDir, ROLE_SOUL_FILENAME)
   const payload = toConfigFile(dataDir, agentDir, role)
   await writeJsonAtomicAsync(configPath, payload, { backup: false })
-  const safeSoul =
-    Buffer.byteLength(role.systemPrompt, 'utf8') > CLOUD_DOC_MAX_BYTES
-      ? role.systemPrompt.slice(0, 32_000)
-      : role.systemPrompt
-  await writeTextAtomic(soulPath, safeSoul)
+  if (options?.writeSoul !== false) {
+    const safeSoul = truncateUtf8Bytes(role.systemPrompt, CLOUD_DOC_MAX_BYTES)
+    await writeTextAtomic(soulPath, safeSoul)
 
-  if (role.id === CLOUD_DEFAULT_ROLE_ID && options?.syncLegacySoulDoc) {
-    await options.syncLegacySoulDoc.writeDoc('SOUL.md', safeSoul).catch(() => undefined)
+    if (role.id === CLOUD_DEFAULT_ROLE_ID && options?.syncLegacySoulDoc) {
+      await options.syncLegacySoulDoc.writeDoc('SOUL.md', safeSoul).catch(() => undefined)
+    }
   }
 }
 
@@ -208,7 +246,9 @@ function parseRoleConfigFromDisk(
       ? raw.slug.trim().toLowerCase()
       : existing?.slug || dirId
   const memoryPolicy: CloudRoleMemoryPolicy =
-    raw.memoryPolicy === 'role_only' || raw.memoryPolicy === 'global_only'
+    raw.memoryPolicy === 'role_only' ||
+    raw.memoryPolicy === 'global_only' ||
+    raw.memoryPolicy === 'global_plus_role'
       ? raw.memoryPolicy
       : existing?.memoryPolicy ?? 'global_plus_role'
   const knowledgeTags = Array.isArray(raw.knowledgeTags)

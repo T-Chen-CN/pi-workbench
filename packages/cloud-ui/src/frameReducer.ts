@@ -38,11 +38,57 @@ const MAX_CLOUD_CHAT_ROWS = 2_000
 
 /** 提取当前已加载历史消息里最早的 `h-<index>` 索引；返回 `> 0` 说明服务端仍有更早历史可向前翻页 */
 export function extractEarliestHistoryIndex(messages: readonly CloudChatRow[]): number | null {
+  // 已触达客户端消息上限时停止暴露向前翻页，否则 prepend 后 slice(-MAX_CLOUD_CHAT_ROWS) 会丢弃新页导致死循环
+  if (messages.length >= MAX_CLOUD_CHAT_ROWS) return null
   for (const row of messages) {
     const match = /^h-(\d+)$/.exec(row.id)
     if (match) return Number(match[1])
   }
   return null
+}
+
+function finalizeLingeringTraces(
+  traces: readonly CloudTraceRow[],
+  terminalStatus: 'ok' | 'error'
+): CloudTraceRow[] {
+  let changed = false
+  const next = traces.map((item) => {
+    if (item.status !== 'running') return item
+    changed = true
+    return { ...item, status: terminalStatus }
+  })
+  return changed ? next : (traces as CloudTraceRow[])
+}
+
+function finalizeLingeringMessages(
+  messages: readonly CloudChatRow[],
+  now: number,
+  options: { errorText?: string; traceStatus?: 'ok' | 'error' } = {}
+): { messages: CloudChatRow[]; changed: boolean; attachedError: boolean } {
+  const traceStatus = options.traceStatus ?? (options.errorText ? 'error' : 'ok')
+  let changed = false
+  let attachedError = false
+  const next = messages.map((row) => {
+    const hasRunningTrace = row.traces.some((t) => t.status === 'running')
+    if (!row.streaming && !row.pendingTrace && !hasRunningTrace) return row
+    changed = true
+    const thinkingDurationMs =
+      row.thinkingStartedAt && row.thinkingDurationMs === undefined
+        ? Math.max(0, now - row.thinkingStartedAt)
+        : row.thinkingDurationMs
+    const shouldAttachError = Boolean(options.errorText && row.role === 'assistant' && !row.error)
+    if (shouldAttachError) attachedError = true
+    return {
+      ...row,
+      streaming: false,
+      pendingTrace: false,
+      thinkingStartedAt: undefined,
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      traces: finalizeLingeringTraces(row.traces, traceStatus),
+      ...(shouldAttachError ? { error: options.errorText } : {}),
+    }
+  })
+  return { messages: changed ? next : (messages as CloudChatRow[]), changed, attachedError }
 }
 
 /** 获取指定角色的本地聊天切片（若无缓存且为当前激活角色，则回落顶层投影） */
@@ -146,7 +192,7 @@ export function switchCloudActiveRole(
   }
 }
 
-/** 按需拉回某个非默认角色的历史后写入该角色缓存（并合并已到达的实时流式尾巴） */
+/** 按需拉回某个非默认角色的历史后写入该角色缓存（并合并已到达的实时尾巴，同时去重乐观气泡） */
 export function hydrateCloudRoleHistory(
   state: CloudSessionState,
   roleId: string,
@@ -155,10 +201,27 @@ export function hydrateCloudRoleHistory(
   const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
   const current = getCloudRoleChatSlice(state, id)
   const historyIds = new Set(historyRows.map((row) => row.id))
-  // 保留拉历史期间已到达的实时流式消息或本地乐观气泡，避免覆盖进行中的回复
-  const liveTail = current.messages.filter(
-    (row) => !historyIds.has(row.id) && (row.streaming || row.id.startsWith('c-'))
-  )
+  const recentHistory = historyRows.slice(-20)
+  const lastHistoryAt = historyRows.reduce((max, row) => Math.max(max, row.at || 0), 0)
+  const matchesHistoryContent = (row: CloudChatRow): boolean => {
+    const trimmed = row.text.trim()
+    if (!trimmed) return false
+    return recentHistory.some(
+      (h) =>
+        h.role === row.role &&
+        h.text.trim() === trimmed &&
+        Math.abs((h.at || 0) - (row.at || 0)) <= 120_000
+    )
+  }
+  // 保留拉历史期间已到达的实时流式消息、用户回显（u-）、本地乐观气泡（c-）或刚完成的非流式尾巴
+  const liveTail = current.messages.filter((row) => {
+    if (historyIds.has(row.id)) return false
+    if (row.streaming || row.pendingTrace) return true
+    if (row.id.startsWith('h-')) return false
+    if (matchesHistoryContent(row)) return false
+    if (historyRows.length === 0) return true
+    return (row.at || 0) >= lastHistoryAt - 15_000
+  })
   const merged = [...historyRows, ...liveTail].slice(-MAX_CLOUD_CHAT_ROWS)
   return commitCloudRoleSlice(state, id, {
     ...current,
@@ -272,7 +335,7 @@ export function prependCloudHistoryMessages(
   existing: readonly CloudChatRow[],
   older: readonly CloudChatRow[]
 ): CloudChatRow[] {
-  if (older.length === 0) return existing.slice()
+  if (older.length === 0 || existing.length >= MAX_CLOUD_CHAT_ROWS) return existing.slice()
   const existingIds = new Set(existing.map((row) => row.id))
   const uniqueOlder = older.filter((row) => !existingIds.has(row.id))
   if (uniqueOlder.length === 0) return existing.slice()
@@ -592,6 +655,42 @@ function normalizeSubagentRun(raw: unknown, now = Date.now()): CloudSubagentRunR
   }
 }
 
+/** 将 HTTP 拉取的子任务列表与实时 WS 状态归并，绝不用陈旧 GET 快照覆写更新的 WS 进展或终态 */
+export function mergeCloudSubagentRuns(
+  fetched: readonly CloudSubagentRunRow[],
+  live: readonly CloudSubagentRunRow[]
+): CloudSubagentRunRow[] {
+  const byId = new Map<string, CloudSubagentRunRow>()
+  const pickNewer = (a: CloudSubagentRunRow, b: CloudSubagentRunRow): CloudSubagentRunRow => {
+    const aTerminal = a.status !== 'running'
+    const bTerminal = b.status !== 'running'
+    let winner: CloudSubagentRunRow
+    if (aTerminal !== bTerminal) {
+      winner = bTerminal ? b : a
+    } else if (aTerminal && bTerminal) {
+      winner = (b.finishedAt ?? 0) >= (a.finishedAt ?? 0) ? b : a
+    } else {
+      const aProgress = (a.toolCallsCount ?? 0) * 1000 + (a.turnsCount ?? 0) * 10 + (a.steps?.length ?? 0)
+      const bProgress = (b.toolCallsCount ?? 0) * 1000 + (b.turnsCount ?? 0) * 10 + (b.steps?.length ?? 0)
+      winner = bProgress >= aProgress ? b : a
+    }
+    const loser = winner === b ? a : b
+    if (!winner.report && loser.report) {
+      return { ...winner, report: loser.report }
+    }
+    return winner
+  }
+  for (const run of fetched) {
+    const existing = byId.get(run.id)
+    byId.set(run.id, existing ? pickNewer(existing, run) : run)
+  }
+  for (const run of live) {
+    const existing = byId.get(run.id)
+    byId.set(run.id, existing ? pickNewer(existing, run) : run)
+  }
+  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 50)
+}
+
 export interface ApplyCloudFrameOptions {
   /** 桌面端乐观发送 `c-...` 用户消息后，收到服务端回显 `u-c-...` 时原地替换 id 去重 */
   matchOptimisticUserEcho?: boolean
@@ -661,8 +760,14 @@ export function applyCloudFrame(
     for (const [rid, slice] of Object.entries(prev.roleChats)) {
       if (rid !== CLOUD_DEFAULT_ROLE_ID && (roles.length === 0 || roles.some((r) => r.id === rid))) {
         const meta = roles.find((r) => r.id === rid)
+        // 快照仅携带默认角色历史；非默认角色重连后必须标记未加载并清理残留 streaming/pendingTrace 态
+        const cleaned = finalizeLingeringMessages(slice.messages, now, {
+          traceStatus: meta?.status === 'error' ? 'error' : 'ok',
+        })
         nextRoleChats[rid] = {
           ...slice,
+          messages: cleaned.messages,
+          loadedHistory: false,
           agentStatus: meta?.status ?? slice.agentStatus,
           canStopReply: meta?.canStopReply ?? slice.canStopReply,
         }
@@ -808,21 +913,25 @@ export function applyCloudFrame(
         }
       }
       if (!isUser) {
-        // 工具先于正文到达时会先建一条 pendingTrace 占位行；正文开始时原地复用，避免出现双气泡与永久 streaming
-        const lastIndex = messages.length - 1
-        const last = messages[lastIndex]
-        if (last && last.role === 'assistant' && last.pendingTrace && !last.text) {
-          messages[lastIndex] = {
-            ...last,
-            id,
-            at: Number(event.at ?? last.at),
-            streaming: true,
-            pendingTrace: false,
-          }
-          return {
-            state: commitCloudRoleSlice(base, eventRoleId, { ...slice, messages }),
-            unreadWorthy: false,
-            snapshotUnread: false,
+        // 工具先于正文到达时会先建一条 pendingTrace 占位行；向后跳过中途 steer 插入的用户气泡原地复用，避免双气泡
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const candidate = messages[i]
+          if (candidate.role === 'assistant') {
+            if (candidate.pendingTrace && !candidate.text) {
+              messages[i] = {
+                ...candidate,
+                id,
+                at: Number(event.at ?? candidate.at),
+                streaming: true,
+                pendingTrace: false,
+              }
+              return {
+                state: commitCloudRoleSlice(base, eventRoleId, { ...slice, messages }),
+                unreadWorthy: false,
+                snapshotUnread: false,
+              }
+            }
+            break
           }
         }
       }
@@ -860,9 +969,14 @@ export function applyCloudFrame(
         }
       }
       if (targetIndex < 0) {
-        const last = messages[messages.length - 1]
-        if (last && last.role === 'assistant' && last.streaming) {
-          targetIndex = messages.length - 1
+        for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+          const candidate = messages[idx]
+          if (candidate.role === 'assistant') {
+            if (candidate.streaming || candidate.pendingTrace) {
+              targetIndex = idx
+            }
+            break
+          }
         }
       }
       if (targetIndex >= 0) {
@@ -908,6 +1022,7 @@ export function applyCloudFrame(
             ? Math.max(0, now - row.thinkingStartedAt)
             : row.thinkingDurationMs
         const attachments = normalizeCloudAttachments(event.attachments)
+        const errText = typeof event.error === 'string' ? event.error : undefined
         return {
           ...row,
           text: event.text !== undefined ? String(event.text) : row.text,
@@ -916,13 +1031,16 @@ export function applyCloudFrame(
           thinkingStartedAt: undefined,
           ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
-          error: typeof event.error === 'string' ? event.error : undefined,
+          traces: finalizeLingeringTraces(row.traces, errText ? 'error' : 'ok'),
+          error: errText,
         }
       }
+      const isUserEcho = targetId.startsWith(USER_ECHO_PREFIX)
       let idx = targetId ? messages.findIndex((item) => item.id === targetId) : -1
-      if (idx < 0) {
+      // 用户回显（u-）严禁回退匹配到流式中的助手气泡，否则会用用户文本覆盖正在生成的回复
+      if (idx < 0 && !isUserEcho) {
         for (let i = messages.length - 1; i >= 0; i -= 1) {
-          if (messages[i].role === 'assistant' && messages[i].streaming) {
+          if (messages[i].role === 'assistant' && (messages[i].streaming || messages[i].pendingTrace)) {
             idx = i
             break
           }
@@ -982,9 +1100,15 @@ export function applyCloudFrame(
         }
       }
       if (rowIndex < 0) {
-        const last = messages[messages.length - 1]
-        if (last && last.role === 'assistant' && last.streaming) {
-          rowIndex = messages.length - 1
+        // 向后跳过中途 steer 插入的用户气泡，定位当前轮次未完成的助手行（含 pendingTrace）
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const candidate = messages[i]
+          if (candidate.role === 'assistant') {
+            if (candidate.streaming || candidate.pendingTrace) {
+              rowIndex = i
+            }
+            break
+          }
         }
       }
       const row: CloudChatRow =
@@ -1036,14 +1160,16 @@ export function applyCloudFrame(
                 : traces[index].resultPreview,
           }
         } else if (traceType === 'tool_end' && index >= 0) {
+          const preview =
+            typeof trace.resultPreview === 'string' && trace.resultPreview.trim().length > 0
+              ? trace.resultPreview
+              : undefined
           traces[index] = {
             ...traces[index],
             status: trace.status === 'error' ? 'error' : 'ok',
-            summary: String(trace.resultPreview ?? traces[index].summary),
+            summary: preview ?? traces[index].summary,
             ...(typeof trace.durationMs === 'number' ? { durationMs: trace.durationMs } : {}),
-            ...(typeof trace.resultPreview === 'string'
-              ? { resultPreview: trace.resultPreview }
-              : {}),
+            ...(preview !== undefined ? { resultPreview: preview } : {}),
           }
         }
         updated = {
@@ -1067,12 +1193,69 @@ export function applyCloudFrame(
     case 'cloud_status': {
       const status = normalizeAgentStatus(event.status)
       const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const errText =
+        status === 'error' && typeof event.error === 'string' && event.error.trim()
+          ? event.error.trim()
+          : undefined
+      let nextMessages = slice.messages
+      let nextNotices = base.notices
+      if (status === 'idle' || status === 'error') {
+        const finalized = finalizeLingeringMessages(slice.messages, now, {
+          errorText: errText,
+          traceStatus: status === 'error' ? 'error' : 'ok',
+        })
+        nextMessages = finalized.messages
+        if (errText && !finalized.attachedError) {
+          const noticeKey = `cloud-status-error:${eventRoleId}`
+          const notice: CloudNotice = {
+            level: 'error',
+            text: errText,
+            at: Number(event.at ?? now),
+            key: noticeKey,
+          }
+          nextNotices = [notice, ...base.notices.filter((item) => item.key !== noticeKey)].slice(
+            0,
+            20
+          )
+        }
+      }
+      const committed = commitCloudRoleSlice(base, eventRoleId, {
+        ...slice,
+        messages: nextMessages,
+        agentStatus: status,
+        canStopReply: status === 'thinking' || status === 'replying',
+      })
+      return {
+        state: nextNotices === base.notices ? committed : { ...committed, notices: nextNotices },
+        unreadWorthy: false,
+        snapshotUnread: false,
+      }
+    }
+    case 'role_rewound': {
+      const slice = getCloudRoleChatSlice(base, eventRoleId)
+      const messages = Array.isArray(event.messages)
+        ? event.messages.map((item: unknown) => hydrateCloudMessage(item, now))
+        : []
       return {
         state: commitCloudRoleSlice(base, eventRoleId, {
           ...slice,
-          agentStatus: status,
-          canStopReply: status === 'thinking' || status === 'replying',
+          messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
+          loadedHistory: true,
         }),
+        unreadWorthy: false,
+        snapshotUnread: false,
+      }
+    }
+    case 'authorizations_updated': {
+      const authorizations = Array.isArray(event.authorizations)
+        ? event.authorizations
+            .map((item: unknown) => normalizeCloudAuthorization(item))
+            .filter(
+              (row: CloudAuthorizationRow | null): row is CloudAuthorizationRow => row !== null
+            )
+        : []
+      return {
+        state: { ...base, authorizations },
         unreadWorthy: false,
         snapshotUnread: false,
       }
@@ -1174,9 +1357,22 @@ export function applyCloudFrame(
       const activeStillPresent =
         incoming.length === 0 ||
         incoming.some((r) => r.id === base.activeRoleId && !r.archived)
+      // 同步清理已删除角色的 roleChats 缓存，防止重建同 slug 或陈旧切片残留幽灵历史
+      let nextRoleChats = base.roleChats
+      if (incoming.length > 0) {
+        const incomingIds = new Set(incoming.map((r) => r.id))
+        const pruned: Record<string, CloudRoleChatSlice> = {}
+        for (const [rid, slice] of Object.entries(base.roleChats)) {
+          if (rid === CLOUD_DEFAULT_ROLE_ID || incomingIds.has(rid)) {
+            pruned[rid] = slice
+          }
+        }
+        nextRoleChats = pruned
+      }
       const nextState: CloudSessionState = {
         ...base,
         roles: incoming,
+        roleChats: nextRoleChats,
       }
       return {
         state: activeStillPresent
@@ -1189,6 +1385,9 @@ export function applyCloudFrame(
     case 'approval_request': {
       const approval = normalizePendingApproval(event.approval, now)
       if (!approval) return { state: base, unreadWorthy: false, snapshotUnread: false }
+      const alreadyPending = base.pendingApprovals.some(
+        (item) => item.requestId === approval.requestId
+      )
       const pendingApprovals = [
         ...base.pendingApprovals.filter((item) => item.requestId !== approval.requestId),
         approval,
@@ -1197,9 +1396,9 @@ export function applyCloudFrame(
         state: {
           ...base,
           pendingApprovals,
-          unreadCount: incrementUnread ? base.unreadCount + 1 : base.unreadCount,
+          unreadCount: incrementUnread && !alreadyPending ? base.unreadCount + 1 : base.unreadCount,
         },
-        unreadWorthy: true,
+        unreadWorthy: !alreadyPending,
         snapshotUnread: false,
       }
     }

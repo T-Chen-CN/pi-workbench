@@ -10,6 +10,7 @@
  *   （慢消费者超 4 MiB 立即断开防 OOM）；单客户端高开销帧（`resume` / `say` / `confirm_plan`）走令牌桶限流。
  */
 
+import { randomUUID } from 'node:crypto'
 import type { WebSocket } from 'ws'
 import {
   CLOUD_HEARTBEAT_INTERVAL_MS,
@@ -44,7 +45,40 @@ const EXPENSIVE_CLIENT_FRAMES: ReadonlySet<string> = new Set([
   'edit_resend',
   'confirm_plan',
 ])
+const LIGHT_RATE_LIMITED_CLIENT_FRAMES: ReadonlySet<string> = new Set([
+  'mark_read',
+  'close_unit',
+  'stop_task',
+  'stop_reply',
+  'task_message',
+  'approval_response',
+  'cancel_subtask',
+])
 const DEFAULT_EXPENSIVE_BUCKET = { capacity: 10, refillPerSec: 2 }
+const DEFAULT_LIGHT_BUCKET = { capacity: 30, refillPerSec: 10 }
+
+function decodeWsRawData(raw: unknown): string {
+  if (typeof raw === 'string') return raw
+  if (Buffer.isBuffer(raw)) return raw.toString('utf8')
+  if (Array.isArray(raw)) {
+    const chunks: Buffer[] = []
+    for (const part of raw) {
+      if (Buffer.isBuffer(part)) chunks.push(part)
+      else if (part instanceof ArrayBuffer) chunks.push(Buffer.from(part))
+      else if (ArrayBuffer.isView(part)) {
+        chunks.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength))
+      } else {
+        chunks.push(Buffer.from(String(part), 'utf8'))
+      }
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8')
+  if (ArrayBuffer.isView(raw)) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
+  }
+  return String(raw)
+}
 
 interface TokenBucketState {
   tokens: number
@@ -150,7 +184,6 @@ export class BoundedLog {
 interface PeerBase {
   id: string
   socket: WebSocket
-  alive: boolean
   lastSeenAt: number
 }
 
@@ -165,11 +198,18 @@ export interface ClientPeer extends PeerBase {
    * 否则“快照还没建好”的窗口里推下来的事件会跑到快照前面，客户端拿到的第一帧就不是快照。
    */
   initialized: boolean
+  /** 串行化单连接的 sendInitial / resumeClient，防止旧快照 await 返回后覆盖新游标 */
+  syncEpoch: number
 }
 
 export interface DevicePeer extends PeerBase {
   role: 'device'
   deviceId: string
+  /** 建连时声明的游标；延后至设备首帧 hello 与对账完成后再重放，避免未冲完 task_interrupted 前抢投 */
+  pendingResumeFrom?: number | null
+  /** 建连瞬间已存在于 deviceLog 的最大 seq，重放首包只补该水位之前的历史帧，防止对账期新发帧重复投递 */
+  replayCutoffSeq?: number
+  replayed?: boolean
 }
 
 export type HubPeer = ClientPeer | DevicePeer
@@ -197,14 +237,18 @@ export interface HubOptions {
   maxBufferedBytes?: number
   /** 单 socket 高开销帧（`resume` / `say` / `confirm_plan`）令牌桶参数 */
   expensiveFrameBucket?: { capacity: number; refillPerSec: number }
+  /** 服务端本次启动的唯一标识（缺省自动生成 UUID）；跨重启不匹配时强制重下快照 */
+  bootId?: string
 }
 
 export class Hub {
+  readonly bootId: string
   private clients = new Set<ClientPeer>()
   private devices = new Map<string, DevicePeer>()
   private clientLog = new BoundedLog()
   private deviceLogs = new Map<string, BoundedLog>()
   private clientBuckets = new WeakMap<ClientPeer, TokenBucketState>()
+  private lightBuckets = new WeakMap<ClientPeer, TokenBucketState>()
   private heartbeat: NodeJS.Timeout | null = null
   private readonly maxClientConnections: number
   private readonly maxBufferedBytes: number
@@ -216,6 +260,7 @@ export class Hub {
     private readonly now: () => number = Date.now,
     options: HubOptions = {}
   ) {
+    this.bootId = options.bootId?.trim() || randomUUID()
     this.maxClientConnections = Math.max(1, options.maxClientConnections ?? MAX_CLIENT_CONNECTIONS)
     this.maxBufferedBytes = Math.max(1024, options.maxBufferedBytes ?? MAX_WS_BUFFERED_BYTES)
     this.bucketConfig = {
@@ -233,7 +278,12 @@ export class Hub {
     return this.clients.size < this.maxClientConnections
   }
 
-  addClient(socket: WebSocket, resumeFrom: number | null, deviceId?: string): ClientPeer | null {
+  addClient(
+    socket: WebSocket,
+    resumeFrom: number | null,
+    deviceId?: string,
+    clientBootId?: string | null
+  ): ClientPeer | null {
     if (!this.canAcceptClient()) {
       this.handlers.logger.warn(
         `[cloud] rejecting client ws: connection cap (${this.maxClientConnections}) reached`
@@ -256,16 +306,15 @@ export class Hub {
       role: 'client',
       deviceId,
       socket,
-      alive: true,
       lastSeenAt: this.now(),
       resumeFrom,
       initialized: false,
+      syncEpoch: 0,
     }
     this.clients.add(peer)
     this.handlers.onClientConnected?.(wasEmpty)
     socket.on('message', (raw: unknown) => this.handleClientMessage(peer, raw))
     socket.on('pong', () => {
-      peer.alive = true
       peer.lastSeenAt = this.now()
     })
     socket.on('close', () => this.removeClient(peer))
@@ -273,7 +322,7 @@ export class Hub {
       this.handlers.logger.warn('[cloud] client socket error:', error.message)
       this.removeClient(peer)
     })
-    void this.sendInitial(peer, resumeFrom).catch((error) => {
+    void this.sendInitial(peer, resumeFrom, clientBootId).catch((error) => {
       this.handlers.logger.warn('[cloud] failed to send initial client snapshot:', error)
     })
     return peer
@@ -288,7 +337,6 @@ export class Hub {
 
   private terminatePeer(peer: HubPeer, reason: string): void {
     this.handlers.logger.warn(`[cloud] terminating ${peer.role} ${peer.id}: ${reason}`)
-    peer.alive = false
     if (peer.role === 'client') {
       this.removeClient(peer)
     } else if (this.devices.get(peer.deviceId) === peer) {
@@ -388,14 +436,15 @@ export class Hub {
       id: `device-${Hub.counter}`,
       role: 'device',
       socket,
-      alive: true,
       lastSeenAt: this.now(),
       deviceId,
+      pendingResumeFrom: resumeFrom,
+      replayCutoffSeq: this.deviceLog(deviceId).lastSeqValue,
+      replayed: false,
     }
     this.devices.set(deviceId, peer)
     socket.on('message', (raw: unknown) => this.handleDeviceMessage(peer, raw))
     socket.on('pong', () => {
-      peer.alive = true
       peer.lastSeenAt = this.now()
     })
     socket.on('close', () => {
@@ -410,9 +459,23 @@ export class Hub {
         this.handlers.onDeviceOffline(deviceId)
       }
     })
-    this.replayDeviceLog(peer, resumeFrom)
     this.handlers.onDeviceOnline(deviceId)
     return peer
+  }
+
+  /** 设备首帧 hello 与对账完成后重放建连前积压的待投递帧（每连接只执行一次） */
+  replayDevicePending(deviceId: string): void {
+    const peer = this.devices.get(deviceId)
+    if (!peer || peer.replayed) return
+    peer.replayed = true
+    this.replayDeviceLog(peer, peer.pendingResumeFrom ?? null, peer.replayCutoffSeq)
+  }
+
+  /** 响应设备主动发送的 `resume` 帧，按指定游标补发待投递帧 */
+  replayDevice(peer: DevicePeer, lastAckSeq: number): void {
+    if (this.devices.get(peer.deviceId) !== peer) return
+    peer.replayed = true
+    this.replayDeviceLog(peer, lastAckSeq)
   }
 
   isDeviceOnline(deviceId: string): boolean {
@@ -432,34 +495,45 @@ export class Hub {
     return this.clientLog.lastSeqValue
   }
 
-  /** 连接内再次 `resume`：按增量补投，溢出时回快照 */
-  async resumeClient(peer: ClientPeer, lastAckSeq: number): Promise<void> {
+  /** 连接内再次 `resume`：按增量补投，溢出或 bootId 失配时回快照 */
+  async resumeClient(
+    peer: ClientPeer,
+    lastAckSeq: number,
+    clientBootId?: string | null
+  ): Promise<void> {
+    const tracked = this.clients.has(peer)
+    const epoch = (peer.syncEpoch ?? 0) + 1
+    peer.syncEpoch = epoch
     // 补包期间先停了实时推送，结束时统一按日志补上（否则快照会跑到事件后面）
     peer.initialized = false
     // 游标 0 / 负数 / 非数字都归一成 null：直接回快照（见 normalizeResumeCursor）。
     // 客户端重载后本地状态已清空，也会主动发 resume(0) 要一份新的。
     const cursor = normalizeResumeCursor(lastAckSeq)
-    const { frames, overflow } = cursor === null ? { frames: [], overflow: false } : this.clientLog.since(cursor)
-    const needsSnapshot = cursor === null || overflow
+    const bootMismatch = Boolean(clientBootId && clientBootId !== this.bootId)
+    const { frames, overflow } =
+      cursor === null || bootMismatch ? { frames: [], overflow: false } : this.clientLog.since(cursor)
+    const needsSnapshot = cursor === null || bootMismatch || overflow
     if (needsSnapshot) {
       const snapshot = await this.handlers.buildSnapshot()
+      if (peer.syncEpoch !== epoch || (tracked && !this.clients.has(peer))) return
+      const enrichedSnapshot = snapshot.bootId ? snapshot : { ...snapshot, bootId: this.bootId }
       const sent = this.safeSend(
         peer,
         encodeFrame({
           v: CLOUD_PROTOCOL_VERSION,
           type: 'snapshot',
-          seq: snapshot.lastSeq,
-          snapshot,
+          seq: enrichedSnapshot.lastSeq,
+          snapshot: enrichedSnapshot,
         })
       )
       if (!sent) {
-        peer.initialized = true
         return
       }
-      this.finishInitial(peer, snapshot.lastSeq)
+      this.finishInitial(peer, enrichedSnapshot.lastSeq, epoch, tracked)
       return
     }
     for (const entry of frames) {
+      if (peer.syncEpoch !== epoch || (tracked && !this.clients.has(peer))) return
       const sent = this.safeSend(
         peer,
         encodeFrame({
@@ -470,11 +544,15 @@ export class Hub {
         })
       )
       if (!sent) {
-        peer.initialized = true
         return
       }
     }
-    this.finishInitial(peer, frames.length > 0 ? frames[frames.length - 1].seq : (cursor ?? 0))
+    this.finishInitial(
+      peer,
+      frames.length > 0 ? frames[frames.length - 1].seq : (cursor ?? 0),
+      epoch,
+      tracked
+    )
   }
 
   // ------------------------------ 投递 ------------------------------
@@ -506,11 +584,12 @@ export class Hub {
     this.clientLog.invalidateHistory()
     if (this.clients.size === 0) return
     const snapshot = await this.handlers.buildSnapshot()
+    const enrichedSnapshot = snapshot.bootId ? snapshot : { ...snapshot, bootId: this.bootId }
     const payload = encodeFrame({
       v: CLOUD_PROTOCOL_VERSION,
       type: 'snapshot',
-      seq: snapshot.lastSeq,
-      snapshot,
+      seq: enrichedSnapshot.lastSeq,
+      snapshot: enrichedSnapshot,
     })
     for (const peer of [...this.clients]) {
       if (!peer.initialized) continue
@@ -564,8 +643,20 @@ export class Hub {
   stop(): void {
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
-    for (const peer of this.clients) peer.socket.terminate()
-    for (const peer of this.devices.values()) peer.socket.terminate()
+    for (const peer of [...this.clients]) {
+      try {
+        peer.socket.terminate()
+      } catch {
+        // ignore
+      }
+    }
+    for (const peer of [...this.devices.values()]) {
+      try {
+        peer.socket.terminate()
+      } catch {
+        // ignore
+      }
+    }
     this.clients.clear()
     this.devices.clear()
   }
@@ -576,53 +667,56 @@ export class Hub {
     // 避免单次延迟 pong 在 25s 就被误杀
     for (const peer of [...this.clients]) {
       if (now - peer.lastSeenAt > CLOUD_OFFLINE_TIMEOUT_MS) {
-        peer.alive = false
-        peer.socket.terminate()
-        this.removeClient(peer)
+        this.terminatePeer(peer, 'heartbeat timeout')
         continue
       }
       try {
         peer.socket.ping()
       } catch {
-        this.removeClient(peer)
+        this.terminatePeer(peer, 'ping failed')
       }
     }
-    for (const [deviceId, peer] of [...this.devices]) {
+    for (const [, peer] of [...this.devices]) {
       if (now - peer.lastSeenAt > CLOUD_OFFLINE_TIMEOUT_MS) {
-        peer.alive = false
-        peer.socket.terminate()
-        this.devices.delete(deviceId)
-        this.handlers.onDeviceOffline(deviceId)
+        this.terminatePeer(peer, 'heartbeat timeout')
         continue
       }
       try {
         peer.socket.ping()
       } catch {
-        this.devices.delete(deviceId)
-        this.handlers.onDeviceOffline(deviceId)
+        this.terminatePeer(peer, 'ping failed')
       }
     }
   }
 
   // ------------------------------ 内部 ------------------------------
 
-  private consumeExpensiveFrameToken(peer: ClientPeer): boolean {
+  private consumeBucketToken(
+    map: WeakMap<ClientPeer, TokenBucketState>,
+    peer: ClientPeer,
+    cfg: { capacity: number; refillPerSec: number }
+  ): boolean {
     const now = this.now()
-    let state = this.clientBuckets.get(peer)
+    let state = map.get(peer)
     if (!state) {
-      state = { tokens: this.bucketConfig.capacity, lastRefillAt: now }
-      this.clientBuckets.set(peer, state)
+      state = { tokens: cfg.capacity, lastRefillAt: now }
+      map.set(peer, state)
     } else {
       const elapsedSec = Math.max(0, (now - state.lastRefillAt) / 1000)
-      state.tokens = Math.min(
-        this.bucketConfig.capacity,
-        state.tokens + elapsedSec * this.bucketConfig.refillPerSec
-      )
+      state.tokens = Math.min(cfg.capacity, state.tokens + elapsedSec * cfg.refillPerSec)
       state.lastRefillAt = now
     }
     if (state.tokens < 1) return false
     state.tokens -= 1
     return true
+  }
+
+  private consumeExpensiveFrameToken(peer: ClientPeer): boolean {
+    return this.consumeBucketToken(this.clientBuckets, peer, this.bucketConfig)
+  }
+
+  private consumeLightFrameToken(peer: ClientPeer): boolean {
+    return this.consumeBucketToken(this.lightBuckets, peer, DEFAULT_LIGHT_BUCKET)
   }
 
   private deviceLog(deviceId: string): BoundedLog {
@@ -634,11 +728,19 @@ export class Hub {
     return log
   }
 
-  private replayDeviceLog(peer: DevicePeer, resumeFrom: number | null): void {
+  private replayDeviceLog(
+    peer: DevicePeer,
+    resumeFrom: number | null,
+    maxSeqInclusive?: number
+  ): void {
     const log = this.deviceLog(peer.deviceId)
     const { frames, overflow } = log.since(resumeFrom ?? 0)
     // 服务端重启游标归零或设备日志溢出：发送 ack(seq: 0) 重置终端游标并重放当前全部待投递帧，防止静默丢帧
-    const toReplay = overflow ? log.since(0).frames : frames
+    const rawReplay = overflow ? log.since(0).frames : frames
+    const toReplay =
+      maxSeqInclusive !== undefined
+        ? rawReplay.filter((entry) => entry.seq <= maxSeqInclusive)
+        : rawReplay
     if (overflow) {
       if (
         !this.safeSend(
@@ -658,13 +760,21 @@ export class Hub {
     }
   }
 
-  private async sendInitial(peer: ClientPeer, resumeFrom: number | null): Promise<void> {
-    // 与 resumeClient 同一条规则：只有真正的游标才走续传，其余一律发快照
+  private async sendInitial(
+    peer: ClientPeer,
+    resumeFrom: number | null,
+    clientBootId?: string | null
+  ): Promise<void> {
+    if (!this.clients.has(peer)) return
+    const epoch = ++peer.syncEpoch
+    // 与 resumeClient 同一条规则：只有真正的游标且 bootId 未失配才走续传，其余一律发快照
     const cursor = normalizeResumeCursor(resumeFrom)
-    if (cursor !== null) {
+    const bootMismatch = Boolean(clientBootId && clientBootId !== this.bootId)
+    if (cursor !== null && !bootMismatch) {
       const { frames, overflow } = this.clientLog.since(cursor)
       if (!overflow) {
         for (const entry of frames) {
+          if (peer.syncEpoch !== epoch || !this.clients.has(peer)) return
           const sent = this.safeSend(
             peer,
             encodeFrame({
@@ -676,29 +786,37 @@ export class Hub {
           )
           if (!sent) return
         }
-        this.finishInitial(peer, frames.length > 0 ? frames[frames.length - 1].seq : cursor)
+        this.finishInitial(peer, frames.length > 0 ? frames[frames.length - 1].seq : cursor, epoch)
         return
       }
     }
     const snapshot = await this.handlers.buildSnapshot()
+    if (peer.syncEpoch !== epoch || !this.clients.has(peer)) return
+    const enrichedSnapshot = snapshot.bootId ? snapshot : { ...snapshot, bootId: this.bootId }
     const sent = this.safeSend(
       peer,
       encodeFrame({
         v: CLOUD_PROTOCOL_VERSION,
         type: 'snapshot',
-        seq: snapshot.lastSeq,
-        snapshot,
+        seq: enrichedSnapshot.lastSeq,
+        snapshot: enrichedSnapshot,
       })
     )
     if (!sent) return
-    this.finishInitial(peer, snapshot.lastSeq)
+    this.finishInitial(peer, enrichedSnapshot.lastSeq, epoch)
   }
 
   /**
    * 首包发完：补上期间错过的事件（`publish()` 在初始化窗口里跳过了这个对端），再开始实时推送。
    * 补发与置位之间不能有 await，否则会漏掉恰好夹在中间的帧。
    */
-  private finishInitial(peer: ClientPeer, fromSeq: number): void {
+  private finishInitial(
+    peer: ClientPeer,
+    fromSeq: number,
+    expectedEpoch: number,
+    requireTracked = true
+  ): void {
+    if (peer.syncEpoch !== expectedEpoch || (requireTracked && !this.clients.has(peer))) return
     const { frames } = this.clientLog.since(fromSeq)
     for (const entry of frames) {
       const sent = this.safeSend(
@@ -717,9 +835,9 @@ export class Hub {
   }
 
   private handleClientMessage(peer: ClientPeer, raw: unknown): void {
-    peer.alive = true
+    if (!this.clients.has(peer)) return
     peer.lastSeenAt = this.now()
-    const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf-8') : String(raw)
+    const text = decodeWsRawData(raw)
     const decoded = decodeClientFrame(text)
     if (!decoded.ok) {
       this.sendError(peer, decoded.code, decoded.message, decoded.code === 'protocol-version')
@@ -729,13 +847,21 @@ export class Hub {
       this.sendError(peer, 'rate-limited', 'Too many requests; slow down.', false)
       return
     }
+    if (
+      LIGHT_RATE_LIMITED_CLIENT_FRAMES.has(decoded.frame.type) &&
+      !this.consumeLightFrameToken(peer)
+    ) {
+      this.sendError(peer, 'rate-limited', 'Too many requests; slow down.', false)
+      return
+    }
     this.handlers.onClientFrame(peer, decoded.frame)
   }
 
   private handleDeviceMessage(peer: DevicePeer, raw: unknown): void {
-    peer.alive = true
+    // 已被新连接替换的旧 socket 必须立即丢弃来帧，防止过时状态污染调度器
+    if (this.devices.get(peer.deviceId) !== peer) return
     peer.lastSeenAt = this.now()
-    const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf-8') : String(raw)
+    const text = decodeWsRawData(raw)
     const decoded = decodeDeviceFrame(text)
     if (!decoded.ok) {
       this.sendError(peer, decoded.code, decoded.message, decoded.code === 'protocol-version')

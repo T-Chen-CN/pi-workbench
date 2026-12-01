@@ -1870,6 +1870,8 @@ export interface AppActiveWorkResult {
 export interface NotifyClickPayload {
   /** 通知目标视图；缺省为本地工作区，`'cloud'` 点击后切到云端视图 */
   target?: 'cloud'
+  /** 云端多角色通知目标角色 ID（点击后切换到该角色） */
+  roleId?: string
   /** 本地工作区会话才有 */
   workspaceDir: string | null
   sessionId: string
@@ -2571,7 +2573,16 @@ export interface IpcInvokeContract {
     result: { success: boolean; memory?: CloudMemoryItemContract; error?: string }
   }
   'cloud:updateMemory': {
-    args: [input: { id: string; kind?: string; content?: string; tags?: string[]; pinned?: boolean }]
+    args: [
+      input: {
+        id: string
+        kind?: string
+        content?: string
+        tags?: string[]
+        pinned?: boolean
+        roleId?: string | null
+      },
+    ]
     result: { success: boolean; memory?: CloudMemoryItemContract; error?: string }
   }
   'cloud:deleteMemory': { args: [id: string]; result: { success: boolean; error?: string } }
@@ -2580,7 +2591,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; doc?: CloudDocItemContract; error?: string }
   }
   'cloud:runDream': {
-    args: [roleId?: string]
+    args: [roleId?: string | null]
     result: { success: boolean; dream?: CloudDreamItemContract | null; error?: string }
   }
   'cloud:mcp:list': { args: []; result: CloudMcpListResult }
@@ -2753,7 +2764,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; role?: CloudRoleDetailContract; error?: string }
   }
   'cloud:roles:update': {
-    args: [input: CloudRoleSaveInputContract & { id: string }]
+    args: [input: Partial<CloudRoleSaveInputContract> & { id: string }]
     result: { success: boolean; role?: CloudRoleDetailContract; error?: string }
   }
   'cloud:roles:delete': {
@@ -3143,16 +3154,25 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:saveConfig': z.tuple([
-      z
-        .object({
-          providerId: z.string().min(1).max(64).optional(),
-          modelId: z.string().min(1).max(256).optional(),
-          model: z.string().min(1).max(256).optional(),
-          apiKey: z.string().max(4096).optional(),
-          thinkingLevel: z.string().max(32).optional(),
-        })
-        .loose(),
+      z.object({
+        providerId: z.string().min(1).max(64).optional(),
+        modelId: z.string().min(1).max(256).optional(),
+        model: z.string().min(1).max(256).optional(),
+        apiKey: z.string().max(4096).optional(),
+        thinkingLevel: z.string().max(32).optional(),
+      }),
     ]),
+    'cloud:updateMemory': z.tuple([
+      z.object({
+        id: z.string().min(1).max(64),
+        kind: z.string().min(1).max(32).optional(),
+        content: z.string().min(1).max(4000).optional(),
+        tags: z.array(z.string().max(32)).max(20).optional(),
+        pinned: z.boolean().optional(),
+        roleId: z.string().min(1).max(64).nullable().optional(),
+      }),
+    ]),
+    'cloud:runDream': z.tuple([z.string().min(1).max(64).nullable().optional()]),
     'mcp:saveGlobal': z.tuple([mcpServerInput]),
     'mcp:deleteGlobal': z.tuple([mcpServerId]),
     'mcp:setGlobalEnabled': z.tuple([mcpServerId, z.boolean()]),
@@ -3333,7 +3353,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:roles:update': z.tuple([
       z.object({
         id: z.string().min(1).max(64),
-        name: z.string().trim().min(1).max(80),
+        name: z.string().trim().min(1).max(80).optional(),
         slug: z.string().max(64).optional(),
         avatar: z
           .enum([

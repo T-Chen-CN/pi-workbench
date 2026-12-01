@@ -85,11 +85,15 @@ export class CloudKnowledgeService {
     return this.store.readKnowledgeChunks(docId, startIndex, count)
   }
 
-  /** 读取整篇文档元信息与按分块顺序拼装的完整正文（供双端知识库阅读器与导出使用） */
+  /** 读取整篇文档元信息与无损原文（优先读 `raw_content`，旧记录回退拼装全部分块且不受 30 块上限截断） */
   readFullDocument(docId: string): { doc: CloudKnowledgeDocRecord; content: string } | null {
     const doc = this.store.getKnowledgeDoc(docId)
     if (!doc) return null
-    const chunks = this.store.readKnowledgeChunks(docId, 0, Math.max(1, doc.chunkCount + 5))
+    const rawContent = this.store.getKnowledgeDocRawContent(docId)
+    if (typeof rawContent === 'string') {
+      return { doc, content: rawContent }
+    }
+    const chunks = this.store.readAllKnowledgeChunks(docId)
     const content = chunks.map((chunk) => chunk.content).join('\n\n')
     return { doc, content }
   }
@@ -131,30 +135,21 @@ export class CloudKnowledgeService {
         contentHash: createHash('sha256').update(text, 'utf8').digest('hex'),
         updatedAt: now,
       }
-      this.store.saveKnowledgeDocWithChunks(updated, chunks)
+      this.store.saveKnowledgeDocWithChunks(updated, chunks, text)
       return { doc: updated }
     }
 
-    const existingChunks = this.store.readKnowledgeChunks(
-      docId,
-      0,
-      Math.max(1, existing.chunkCount + 5)
-    )
     const updated: CloudKnowledgeDocRecord = {
       ...existing,
       title: nextTitle,
       tags: nextTags,
       updatedAt: now,
     }
-    this.store.saveKnowledgeDocWithChunks(
-      updated,
-      existingChunks.map((c) => ({
-        chunkIndex: c.chunkIndex,
-        heading: c.heading,
-        content: c.content,
-        charCount: c.charCount,
-      }))
-    )
+    this.store.updateKnowledgeDocMetadata(docId, {
+      title: nextTitle,
+      tags: nextTags,
+      updatedAt: now,
+    })
     return { doc: updated }
   }
 
@@ -237,7 +232,9 @@ export class CloudKnowledgeService {
       throw new Error('Document content produced no indexable chunks.')
     }
 
-    const existing = this.store.findKnowledgeDocByHash(contentHash)
+    const matchedByHash = this.store.findKnowledgeDocByHash(contentHash)
+    // 仅在来源类型一致时去重覆盖，避免手工笔记覆盖已上传原件（或反向污染来源标识）
+    const existing = matchedByHash && matchedByHash.source === input.source ? matchedByHash : null
     const doc: CloudKnowledgeDocRecord = existing
       ? {
           ...existing,
@@ -262,7 +259,7 @@ export class CloudKnowledgeService {
           updatedAt: now,
         }
 
-    this.store.saveKnowledgeDocWithChunks(doc, chunks)
+    this.store.saveKnowledgeDocWithChunks(doc, chunks, input.text)
     return { doc, deduplicated: Boolean(existing) }
   }
 }

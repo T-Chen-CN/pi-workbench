@@ -18,6 +18,7 @@ import {
   type CloudSecretHit,
   type CloudTaskResult,
 } from 'pi-bridge'
+import { canonicalizePath, isPathInsideRoot } from '../path-safety.js'
 import { sanitizeTerminalEnv } from '../terminal-manager.js'
 
 const GIT_TIMEOUT_MS = 15_000
@@ -271,7 +272,11 @@ const SECRET_RULES: readonly SecretRule[] = [
   { kind: 'google-api-key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { kind: 'stripe-key', pattern: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/ },
   { kind: 'api-key', pattern: /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b/ },
-  { kind: 'npm-token', pattern: /(?:^|\s)\/\/[^/\s]+.*:_authToken\s*=\s*(\S{8,})/i },
+  // 必须使用互不相交的字符类避免回溯（否则 512 KiB 重复 `//...` 触发 O(N^2) ReDoS 阻塞主进程）
+  {
+    kind: 'npm-token',
+    pattern: /(?:^|\s)\/\/[^/\s:]+(?::\d+)?(?:\/[^\s:]*)?:_authToken\s*=\s*(\S{8,})/i,
+  },
   {
     kind: 'database-url',
     pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/]+:([^@\s/]{6,})@[A-Za-z0-9._~:/?#[\]@!$&*+;=%-]+/i,
@@ -300,7 +305,7 @@ const PLACEHOLDER_EXEMPT_KINDS = new Set([
   'npm-token',
 ])
 
-const INLINE_SECRET_RULES = SECRET_RULES.filter((rule) => rule.kind !== 'private-key').map((rule) => ({
+const DETECT_SECRET_RULES = SECRET_RULES.map((rule) => ({
   kind: rule.kind,
   pattern: new RegExp(
     rule.pattern.source,
@@ -308,16 +313,23 @@ const INLINE_SECRET_RULES = SECRET_RULES.filter((rule) => rule.kind !== 'private
   ),
 }))
 
+const INLINE_SECRET_RULES = DETECT_SECRET_RULES.filter((rule) => rule.kind !== 'private-key')
+
 function detectSecretKind(line: string): string | null {
-  for (const rule of SECRET_RULES) {
-    const match = rule.pattern.exec(line)
-    if (!match) continue
-    // 泛化赋值与凭据规则要跳过明显的占位符示例，减少误报
-    if (PLACEHOLDER_EXEMPT_KINDS.has(rule.kind)) {
-      const value = match[1] ?? ''
-      if (PLACEHOLDER_RE.test(value) || /^([a-z0-9])\1{7,}$/i.test(value)) continue
+  for (const rule of DETECT_SECRET_RULES) {
+    rule.pattern.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = rule.pattern.exec(line)) !== null) {
+      // 泛化赋值与凭据规则跳过明显的占位符示例，但必须继续扫描同行后续匹配，避免前置占位符掩盖后置真密钥
+      if (PLACEHOLDER_EXEMPT_KINDS.has(rule.kind)) {
+        const value = match[1] ?? ''
+        if (PLACEHOLDER_RE.test(value) || /^([a-z0-9])\1{7,}$/i.test(value)) {
+          if (match[0].length === 0) rule.pattern.lastIndex += 1
+          continue
+        }
+      }
+      return rule.kind
     }
-    return rule.kind
   }
   return null
 }
@@ -581,33 +593,96 @@ export function scanTextForSecrets(filePath: string, content: string): CloudSecr
   return hits
 }
 
-/** 增量 unified diff 密钥扫描器：供内存字符串扫描与流式 git diff 复用 */
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+
+function parseHunkHeader(rawLine: string): {
+  oldCount: number
+  newStart: number
+  newCount: number
+} | null {
+  const match = HUNK_HEADER_RE.exec(rawLine)
+  if (!match) return null
+  return {
+    oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
+    newStart: Number.parseInt(match[3], 10),
+    newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
+  }
+}
+
+/** 校验传入 `git diff` 的 base ref：禁止以 `-` 开头防止参数注入，禁止含控制字符 */
+function isSafeGitRef(ref: string | undefined): ref is string {
+  if (typeof ref !== 'string') return false
+  const trimmed = ref.trim()
+  return Boolean(trimmed) && !trimmed.startsWith('-') && !/[\0\r\n]/.test(trimmed)
+}
+
+/** 增量 unified diff 密钥扫描器：跟踪 hunk 边界，防止内容行 `+++ ...` 被误判为文件头并致盲后续扫描 */
 function createDiffSecretScanner(
   hits: CloudSecretHit[],
   seen: Set<string>
 ): { feedLine: (rawLine: string) => boolean } {
   let currentPath = ''
   let currentLine = 0
+  let inHunk = false
+  let oldRemaining = 0
+  let newRemaining = 0
 
   return {
     feedLine(rawLine: string): boolean {
       if (hits.length >= MAX_SECRET_HITS) return false
-      if (rawLine.startsWith('+++ ')) {
-        const target = unquoteGitPath(rawLine.slice(4).trim())
-        currentPath =
-          target === '/dev/null'
-            ? ''
-            : normalizePosix(target.replace(/^b\//, ''))
+      if (rawLine.startsWith('diff --git ')) {
+        inHunk = false
         currentLine = 0
+        oldRemaining = 0
+        newRemaining = 0
         return true
       }
-      if (rawLine.startsWith('@@ ')) {
-        const match = /\+(\d+)/.exec(rawLine)
-        currentLine = match ? Number.parseInt(match[1], 10) : 0
+      if (!inHunk) {
+        if (rawLine.startsWith('--- ')) return true
+        if (rawLine.startsWith('+++ ')) {
+          const target = unquoteGitPath(rawLine.slice(4).trim())
+          currentPath =
+            target === '/dev/null'
+              ? ''
+              : normalizePosix(target.replace(/^b\//, ''))
+          currentLine = 0
+          return true
+        }
+      }
+      const hunk = rawLine.startsWith('@@ ') ? parseHunkHeader(rawLine) : null
+      if (hunk) {
+        currentLine = hunk.newStart
+        oldRemaining = hunk.oldCount
+        newRemaining = hunk.newCount
+        inHunk = oldRemaining > 0 || newRemaining > 0
         return true
       }
-      if (!currentPath || currentLine <= 0) return true
-      if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
+      if (!inHunk) {
+        // 兼容极简合成 diff（仅 +++ b/file 后接 @@ +10 @@ 没有 -old 段的旧格式）
+        if (rawLine.startsWith('@@ ')) {
+          const match = /\+(\d+)/.exec(rawLine)
+          currentLine = match ? Number.parseInt(match[1], 10) : 0
+          inHunk = currentLine > 0
+          oldRemaining = Number.POSITIVE_INFINITY
+          newRemaining = Number.POSITIVE_INFINITY
+        }
+        return true
+      }
+      if (rawLine.startsWith('\\')) return true
+      if (!currentPath || currentLine <= 0) {
+        if (rawLine.startsWith('+')) newRemaining = Math.max(0, newRemaining - 1)
+        else if (rawLine.startsWith('-')) oldRemaining = Math.max(0, oldRemaining - 1)
+        else if (rawLine.startsWith(' ')) {
+          oldRemaining = Math.max(0, oldRemaining - 1)
+          newRemaining = Math.max(0, newRemaining - 1)
+        } else {
+          inHunk = false
+        }
+        if (oldRemaining === 0 && newRemaining === 0) inHunk = false
+        return true
+      }
+      if (rawLine.startsWith('+')) {
+        // 已处于 hunk 内时，`+++ ...` 属于新增的 `++ ...` 源码行，必须照常扫描绝不能跳过
         const kind = detectSecretKind(rawLine.slice(1))
         if (kind) {
           const key = `${currentPath}:${currentLine}:${kind}`
@@ -618,8 +693,19 @@ function createDiffSecretScanner(
           }
         }
         currentLine += 1
+        newRemaining = Math.max(0, newRemaining - 1)
       } else if (rawLine.startsWith(' ')) {
         currentLine += 1
+        oldRemaining = Math.max(0, oldRemaining - 1)
+        newRemaining = Math.max(0, newRemaining - 1)
+      } else if (rawLine.startsWith('-')) {
+        oldRemaining = Math.max(0, oldRemaining - 1)
+      } else {
+        inHunk = false
+        return true
+      }
+      if (oldRemaining === 0 && newRemaining === 0) {
+        inHunk = false
       }
       return true
     },
@@ -669,19 +755,35 @@ export async function scanWorktreeSecrets(
     return res.ok
   }
 
-  // 1. 相对 base 的全部 diff（含已提交 + 工作区修改）；没有 base 时退回 HEAD（已含暂存与未暂存），
-  // 仅当 HEAD 不可用（unborn 分支）时再退回暂存/工作区 diff，避免重复扫描
+  // 1. 相对 base 的全部 diff（含已提交 + 工作区修改）；禁用外部 diff/textconv 防止仓库配置执行任意命令；
+  // 没有 base 时退回 HEAD（已含暂存与未暂存），仅当 HEAD 不可用（unborn 分支）时再退回暂存/工作区 diff
   let diffResolved = false
-  if (base) {
-    diffResolved = await scanGitDiff(['diff', '--no-color', '-U0', base])
+  if (isSafeGitRef(base)) {
+    diffResolved = await scanGitDiff([
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '-U0',
+      base.trim(),
+      '--',
+    ])
   }
   if (!diffResolved) {
-    diffResolved = await scanGitDiff(['diff', '--no-color', '-U0', 'HEAD'])
+    diffResolved = await scanGitDiff([
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '-U0',
+      'HEAD',
+      '--',
+    ])
   }
   if (!diffResolved) {
     for (const args of [
-      ['diff', '--no-color', '-U0', '--cached'],
-      ['diff', '--no-color', '-U0'],
+      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', '--cached', '--'],
+      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', '--'],
     ]) {
       if (hits.length >= MAX_SECRET_HITS) break
       await scanGitDiff(args)
@@ -689,7 +791,8 @@ export async function scanWorktreeSecrets(
   }
 
   // 2. 未跟踪的新文件（git diff 看不到它们）
-  if (hits.length < MAX_SECRET_HITS) {
+  const canonicalRoot = canonicalizePath(worktreePath)
+  if (hits.length < MAX_SECRET_HITS && canonicalRoot) {
     const untracked: string[] = []
     const listed = await streamGitLines(
       worktreePath,
@@ -709,10 +812,12 @@ export async function scanWorktreeSecrets(
         const unquoted = unquoteGitPath(relPath)
         const fullPath = path.join(worktreePath, unquoted)
         try {
-          // 必须使用 lstat 拒绝符号链接，防止工单通过软链读取宿主机敏感文件
+          // 必须同时检查 lstat 与规范化真实路径，既拒文件软链也封堵 Windows NTFS 目录联接（mklink /J）穿透
           const stat = await fs.lstat(fullPath)
           if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_UNTRACKED_BYTES) continue
-          const content = await fs.readFile(fullPath, 'utf-8')
+          const canonicalFull = canonicalizePath(fullPath)
+          if (!canonicalFull || !isPathInsideRoot(canonicalRoot, canonicalFull)) continue
+          const content = await fs.readFile(canonicalFull, 'utf-8')
           push(scanTextForSecrets(unquoted, content))
         } catch {
           // 跳过不可读或已删文件
@@ -732,19 +837,69 @@ function shouldSkipDiffPath(filePath: string): boolean {
   return attention !== undefined && EXCLUDED_DIFF_ATTENTION.has(attention)
 }
 
-function redactDiffLine(line: string, state: { inPrivateKeyBlock: boolean }): string {
-  // diff 文件头（+++ / --- / @@）不含密钥载荷，进入新 hunk 时复位多行私钥状态
-  if (
-    line.startsWith('diff --git ') ||
-    line.startsWith('+++ ') ||
-    line.startsWith('--- ') ||
-    line.startsWith('@@ ') ||
-    line.startsWith('index ')
-  ) {
-    if (line.startsWith('diff --git ') || line.startsWith('@@ ')) {
-      state.inPrivateKeyBlock = false
-    }
+interface RedactDiffState {
+  inPrivateKeyBlock: boolean
+  inHunk: boolean
+  oldRemaining: number
+  newRemaining: number
+}
+
+function redactDiffLine(line: string, state: RedactDiffState): string {
+  if (line.startsWith('diff --git ')) {
+    state.inPrivateKeyBlock = false
+    state.inHunk = false
+    state.oldRemaining = 0
+    state.newRemaining = 0
     return line
+  }
+  const hunk = line.startsWith('@@ ') ? parseHunkHeader(line) : null
+  if (hunk) {
+    state.inPrivateKeyBlock = false
+    state.oldRemaining = hunk.oldCount
+    state.newRemaining = hunk.newCount
+    state.inHunk = hunk.oldCount > 0 || hunk.newCount > 0
+    return line
+  }
+  // 仅在 hunk 之外才把 +++ / --- / index 等视为 diff 元数据头；hunk 内的 `+++ ...` 属于源码新增行必须参与脱敏
+  if (!state.inHunk) {
+    if (
+      line.startsWith('+++ ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('@@ ') ||
+      line.startsWith('index ') ||
+      line.startsWith('new file') ||
+      line.startsWith('deleted file') ||
+      line.startsWith('old mode ') ||
+      line.startsWith('new mode ') ||
+      line.startsWith('similarity index ') ||
+      line.startsWith('rename from ') ||
+      line.startsWith('rename to ')
+    ) {
+      if (line.startsWith('@@ ')) {
+        state.inPrivateKeyBlock = false
+        state.inHunk = true
+        state.oldRemaining = Number.POSITIVE_INFINITY
+        state.newRemaining = Number.POSITIVE_INFINITY
+      }
+      return line
+    }
+  } else {
+    if (line.startsWith('\\')) return line
+    if (line.startsWith('+')) {
+      state.newRemaining = Math.max(0, state.newRemaining - 1)
+    } else if (line.startsWith('-')) {
+      state.oldRemaining = Math.max(0, state.oldRemaining - 1)
+    } else if (line.startsWith(' ')) {
+      state.oldRemaining = Math.max(0, state.oldRemaining - 1)
+      state.newRemaining = Math.max(0, state.newRemaining - 1)
+    } else {
+      state.inHunk = false
+      state.oldRemaining = 0
+      state.newRemaining = 0
+    }
+    if (state.inHunk && state.oldRemaining === 0 && state.newRemaining === 0) {
+      state.inHunk = false
+    }
   }
   const prefix = line.startsWith('+') || line.startsWith('-') || line.startsWith(' ') ? line[0] : ''
   const body = prefix ? line.slice(1) : line
@@ -797,7 +952,12 @@ function createDiffSanitizer(limitBytes?: number) {
   let started = false
   let trailingEmptyLines = 0
   let skippingFile = false
-  const redactState = { inPrivateKeyBlock: false }
+  const redactState: RedactDiffState = {
+    inPrivateKeyBlock: false,
+    inHunk: false,
+    oldRemaining: 0,
+    newRemaining: 0,
+  }
 
   const appendSanitized = (line: string) => {
     if (!started) {
@@ -830,6 +990,9 @@ function createDiffSanitizer(limitBytes?: number) {
   const pushRawLine = (line: string) => {
     if (line.startsWith('diff --git ')) {
       redactState.inPrivateKeyBlock = false
+      redactState.inHunk = false
+      redactState.oldRemaining = 0
+      redactState.newRemaining = 0
       const parsed = parseDiffGitPaths(line)
       const aPath = parsed?.aPath ?? ''
       const bPath = parsed?.bPath ?? ''
@@ -851,10 +1014,13 @@ function createDiffSanitizer(limitBytes?: number) {
       return
     }
     if (skippingFile) return
-    if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+    if (!redactState.inHunk && (line.startsWith('Binary files ') || line === 'GIT binary patch')) {
       appendSanitized(line)
       skippingFile = true
       redactState.inPrivateKeyBlock = false
+      redactState.inHunk = false
+      redactState.oldRemaining = 0
+      redactState.newRemaining = 0
       return
     }
     appendSanitized(redactDiffLine(line, redactState))
@@ -863,6 +1029,9 @@ function createDiffSanitizer(limitBytes?: number) {
   const resetFileState = () => {
     skippingFile = false
     redactState.inPrivateKeyBlock = false
+    redactState.inHunk = false
+    redactState.oldRemaining = 0
+    redactState.newRemaining = 0
   }
 
   const finalize = (streamTruncated = false): NonNullable<CloudTaskResult['diff']> | undefined => {
@@ -946,37 +1115,56 @@ export async function collectTaskDiff(
   }
 
   let diffResolved = false
-  if (base) {
-    diffResolved = await streamDiff(['diff', '--no-color', '-U3', base])
+  if (isSafeGitRef(base)) {
+    diffResolved = await streamDiff([
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '-U3',
+      base.trim(),
+      '--',
+    ])
   }
   if (!diffResolved) {
     // `git diff HEAD` 已包含相对 HEAD 的已暂存 + 未暂存改动，成功后绝不能再追加 `git diff` 否则重复
-    diffResolved = await streamDiff(['diff', '--no-color', '-U3', 'HEAD'])
+    diffResolved = await streamDiff([
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '-U3',
+      'HEAD',
+      '--',
+    ])
   }
   if (!diffResolved) {
     for (const args of [
-      ['diff', '--no-color', '-U3', '--cached'],
-      ['diff', '--no-color', '-U3'],
+      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--cached', '--'],
+      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--'],
     ]) {
       await streamDiff(args)
     }
   }
 
   // 未跟踪新文件：构造标准 unified diff 片段，排除 .env* / lockfile / 二进制 / 超大文件
+  const canonicalRoot = canonicalizePath(worktreePath)
   const untracked: string[] = []
-  const listed = await streamGitLines(
-    worktreePath,
-    ['ls-files', '--others', '--exclude-standard'],
-    {
-      maxBytes: 1024 * 1024,
-      onLine: (line) => {
-        const normalized = normalizePosix(unquoteGitPath(line.trim()))
-        if (normalized) untracked.push(normalized)
-        return untracked.length < MAX_UNTRACKED_FILES
-      },
-    }
-  )
-  if (listed.ok) {
+  const listed = canonicalRoot
+    ? await streamGitLines(
+        worktreePath,
+        ['ls-files', '--others', '--exclude-standard'],
+        {
+          maxBytes: 1024 * 1024,
+          onLine: (line) => {
+            const normalized = normalizePosix(unquoteGitPath(line.trim()))
+            if (normalized) untracked.push(normalized)
+            return untracked.length < MAX_UNTRACKED_FILES
+          },
+        }
+      )
+    : { ok: false, truncated: false }
+  if (listed.ok && canonicalRoot) {
     for (const relPath of untracked) {
       sanitizer.resetFileState()
       if (shouldSkipDiffPath(relPath)) {
@@ -985,10 +1173,12 @@ export async function collectTaskDiff(
       }
       const fullPath = path.join(worktreePath, relPath)
       try {
-        // 必须使用 lstat 拒绝符号链接，防止未跟踪软链将工作树外敏感文件打包进 diff
+        // 必须同时检查 lstat 与规范化真实路径，封堵未跟踪文件软链及 Windows NTFS 目录联接（mklink /J）穿透
         const stat = await fs.lstat(fullPath)
         if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_UNTRACKED_DIFF_BYTES) continue
-        const content = await fs.readFile(fullPath, 'utf-8')
+        const canonicalFull = canonicalizePath(fullPath)
+        if (!canonicalFull || !isPathInsideRoot(canonicalRoot, canonicalFull)) continue
+        const content = await fs.readFile(canonicalFull, 'utf-8')
         if (content.includes('\0')) continue
         const lines = content.split(/\r?\n/)
         sanitizer.pushRawLine(`diff --git a/${relPath} b/${relPath}`)

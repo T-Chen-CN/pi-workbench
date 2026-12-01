@@ -49,7 +49,16 @@ if [ -n "${PI_CLOUD_GITHUB_TOKEN:-}" ]; then
 fi
 
 TMP_DIR="$(mktemp -d /tmp/pi-cloud-update.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"; rm -f "${CURRENT_LINK}.tmp"' EXIT
+PENDING_TARGET_DIR=""
+trap 'rm -rf "$TMP_DIR"; rm -f "${CURRENT_LINK}.tmp"; if [ -n "$PENDING_TARGET_DIR" ] && [ -d "$PENDING_TARGET_DIR" ]; then rm -rf "$PENDING_TARGET_DIR"; fi' EXIT
+
+run_as_service_user() {
+  if [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    runuser -u "$SERVICE_USER" -- "$@"
+  else
+    "$@"
+  fi
+}
 
 atomic_swap_current() {
   local target="$1"
@@ -60,7 +69,8 @@ atomic_swap_current() {
 has_local_cloud_config() {
   local db_file="${DATA_DIR}/cloud.db"
   [ -f "$db_file" ] || return 1
-  node -e '
+  # 必须以服务账号只读打开 WAL 库，禁止以 root 打开以免生成 root 属主的 -shm/-wal 文件导致服务启动失败
+  run_as_service_user node -e '
     const { DatabaseSync } = require("node:sqlite");
     try {
       const db = new DatabaseSync(process.argv[1], { readOnly: true });
@@ -100,7 +110,7 @@ wait_for_health() {
     require_ready=1
   fi
   for attempt in $(seq 1 20); do
-    body="$(curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
+    body="$(curl -fsS --noproxy 127.0.0.1,localhost --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
     if [ -n "$body" ] && node -e '
       const h = JSON.parse(process.argv[1]);
       const requireReady = process.argv[2] === "1";
@@ -157,13 +167,21 @@ if [ "$HTTP_CODE" != "200" ]; then
   exit 1
 fi
 
-# 使用 Node 24 解析并严格校验字段，不依赖 jq，同时防止路径穿越或命令注入
+# 使用 Node 24 解析并严格校验字段，不依赖 jq，同时防止路径穿越（含 . / ..）或命令注入
 PARSED="$(node -e '
   const fs = require("fs");
   const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-  const okId = typeof m.releaseId === "string" && /^[A-Za-z0-9._-]+$/.test(m.releaseId);
+  const okId =
+    typeof m.releaseId === "string" &&
+    /^[A-Za-z0-9._-]+$/.test(m.releaseId) &&
+    m.releaseId !== "." &&
+    m.releaseId !== ".." &&
+    !m.releaseId.includes("..");
   const okSha = typeof m.sha256 === "string" && /^[a-f0-9]{64}$/.test(m.sha256);
-  const okAsset = typeof m.asset === "string" && /^[A-Za-z0-9._-]+\.tar\.gz$/.test(m.asset);
+  const okAsset =
+    typeof m.asset === "string" &&
+    /^[A-Za-z0-9._-]+\.tar\.gz$/.test(m.asset) &&
+    !m.asset.includes("..");
   if (!okId || !okSha || !okAsset) {
     console.error("invalid manifest fields");
     process.exit(1);
@@ -222,24 +240,31 @@ if [ -e "$TARGET_DIR" ]; then
 fi
 
 mkdir -p "$TARGET_DIR"
+PENDING_TARGET_DIR="$TARGET_DIR"
 # 以 root 解压不可信归档时必须禁用保留属主与特权位（setuid/setgid）
 tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_FILE" -C "$TARGET_DIR"
 
 if [ ! -f "${TARGET_DIR}/dist/main.js" ] || [ ! -f "${TARGET_DIR}/web/index.html" ]; then
   echo "[pi-cloud-update] extracted bundle missing dist/main.js or web/index.html" >&2
   rm -rf "$TARGET_DIR"
+  PENDING_TARGET_DIR=""
   exit 1
 fi
 
 cp "$MANIFEST_FILE" "${TARGET_DIR}/.cloud-release.json"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$TARGET_DIR"
 
-# 重启前尽力为 SQLite 数据库留一份更新前快照，便于 schema/数据异常时快速恢复
+# 重启前以服务账号为 SQLite 生成更新前快照（绝不以 root 触碰 WAL 库，避免创建 root 属主 -shm/-wal）
+PRE_UPDATE_BACKUP=""
 if [ -f "${DATA_DIR}/cloud.db" ] && command -v sqlite3 >/dev/null 2>&1; then
-  PRE_UPDATE_BACKUP="${BACKUP_DIR}/pre-update-$(date -u +%Y%m%dT%H%M%SZ).db"
-  if mkdir -p "$BACKUP_DIR" 2>/dev/null && (umask 077 && sqlite3 "${DATA_DIR}/cloud.db" ".timeout 5000" ".backup '${PRE_UPDATE_BACKUP}'"); then
-    chown "${SERVICE_USER}:${SERVICE_USER}" "$PRE_UPDATE_BACKUP" 2>/dev/null || true
-    chmod 600 "$PRE_UPDATE_BACKUP" 2>/dev/null || true
+  PRE_UPDATE_CANDIDATE="${BACKUP_DIR}/pre-update-$(date -u +%Y%m%dT%H%M%SZ).db"
+  DB_SNAP_DIR="${TMP_DIR}/db-snap"
+  mkdir -p "$DB_SNAP_DIR" "$BACKUP_DIR" 2>/dev/null || true
+  chown "${SERVICE_USER}:${SERVICE_USER}" "$DB_SNAP_DIR" 2>/dev/null || true
+  chmod 700 "$DB_SNAP_DIR" 2>/dev/null || true
+  if (umask 077 && run_as_service_user sqlite3 "${DATA_DIR}/cloud.db" ".timeout 5000" ".backup '${DB_SNAP_DIR}/pre-update.db'") && \
+     install -m 600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DB_SNAP_DIR}/pre-update.db" "$PRE_UPDATE_CANDIDATE" 2>/dev/null; then
+    PRE_UPDATE_BACKUP="$PRE_UPDATE_CANDIDATE"
     echo "[pi-cloud-update] pre-update sqlite snapshot written: ${PRE_UPDATE_BACKUP}"
   else
     echo "[pi-cloud-update] warning: pre-update sqlite snapshot failed (continuing update)" >&2
@@ -256,13 +281,21 @@ if ! wait_for_health; then
     atomic_swap_current "$PREV_TARGET"
     if ! systemctl restart "$SERVICE_NAME"; then
       echo "[pi-cloud-update] CRITICAL: rollback restart failed for ${PREV_TARGET}" >&2
+      if [ -n "$PRE_UPDATE_BACKUP" ] && [ -f "$PRE_UPDATE_BACKUP" ]; then
+        echo "[pi-cloud-update] HINT: if schema migration broke backward compatibility, restore ${PRE_UPDATE_BACKUP} to ${DATA_DIR}/cloud.db (remove -wal/-shm) and restart ${SERVICE_NAME}." >&2
+      fi
       rm -rf "$TARGET_DIR"
+      PENDING_TARGET_DIR=""
       exit 1
     fi
     if ! wait_for_health; then
       echo "[pi-cloud-update] CRITICAL: rollback to ${PREV_TARGET} ALSO failed /v1/health check! Service ${SERVICE_NAME} requires immediate manual intervention." >&2
+      if [ -n "$PRE_UPDATE_BACKUP" ] && [ -f "$PRE_UPDATE_BACKUP" ]; then
+        echo "[pi-cloud-update] HINT: pre-update sqlite backup is preserved at ${PRE_UPDATE_BACKUP}; stop ${SERVICE_NAME}, restore it to ${DATA_DIR}/cloud.db (removing -wal/-shm), chown ${SERVICE_USER}:${SERVICE_USER}, then restart." >&2
+      fi
       journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true
       rm -rf "$TARGET_DIR"
+      PENDING_TARGET_DIR=""
       exit 1
     fi
     echo "[pi-cloud-update] rollback to ${PREV_TARGET} succeeded and passed /v1/health" >&2
@@ -270,10 +303,25 @@ if ! wait_for_health; then
     echo "[pi-cloud-update] CRITICAL: no previous release available for rollback!" >&2
   fi
   rm -rf "$TARGET_DIR"
+  PENDING_TARGET_DIR=""
   exit 1
 fi
 
+PENDING_TARGET_DIR=""
 echo "[pi-cloud-update] deployed ${RELEASE_ID} (prev: ${PREV_TARGET:-none})"
+
+# 清理过旧的 pre-update-*.db 快照（保留最近 KEEP_RELEASES 份）
+if [ -d "$BACKUP_DIR" ] && [ "$KEEP_RELEASES" -gt 0 ]; then
+  mapfile -t PRE_SNAPS < <(ls -1t "${BACKUP_DIR}"/pre-update-*.db 2>/dev/null || true)
+  SNAP_COUNT=0
+  for snap in "${PRE_SNAPS[@]}"; do
+    [ -f "$snap" ] || continue
+    SNAP_COUNT=$((SNAP_COUNT + 1))
+    if [ "$SNAP_COUNT" -gt "$KEEP_RELEASES" ]; then
+      rm -f "$snap"
+    fi
+  done
+fi
 
 # 清理过旧版本：按修改时间保留最近 KEEP_RELEASES 个，且绝不删除当前版本和上一回滚点
 if [ -d "$RELEASES_DIR" ] && [ "$KEEP_RELEASES" -gt 0 ]; then

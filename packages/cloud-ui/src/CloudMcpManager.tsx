@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react'
+import React, { useCallback, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -398,8 +398,17 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
 
   const [deleteTarget, setDeleteTarget] = useState<McpServerStatus | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const testFormSeqRef = useRef(0)
+
+  const closeFormModal = () => {
+    testFormSeqRef.current += 1
+    setTestingForm(false)
+    setFormOpen(false)
+  }
 
   const openAddModal = () => {
+    testFormSeqRef.current += 1
+    setTestingForm(false)
     setForm(createEmptyForm())
     setFormError(null)
     setFormTestResult(null)
@@ -407,6 +416,8 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
   }
 
   const openEditModal = (server: McpServerStatus) => {
+    testFormSeqRef.current += 1
+    setTestingForm(false)
     setForm(formFromServer(server))
     setFormError(null)
     setFormTestResult(null)
@@ -431,6 +442,15 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
         return {
           ok: false,
           error: checked.error.issues[0]?.message || t('mcpFieldIdHint'),
+        }
+      }
+      if (existingIds.has(checked.data)) {
+        return {
+          ok: false,
+          error:
+            language === 'zh'
+              ? `服务器 ID「${checked.data}」已存在，请更换其他 ID`
+              : `Server ID "${checked.data}" already exists. Choose a different ID.`,
         }
       }
       resolvedId = checked.data
@@ -514,7 +534,7 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
         return
       }
       setFeedback({ text: t('mcpSaved'), tone: 'info' })
-      setFormOpen(false)
+      closeFormModal()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       setFormError(message)
@@ -530,13 +550,16 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
       setFormError(built.error)
       return
     }
+    const seq = ++testFormSeqRef.current
     setFormError(null)
     setTestingForm(true)
     setFormTestResult(null)
     try {
       const result = await onTest({ config: built.input })
+      if (testFormSeqRef.current !== seq) return
       setFormTestResult(result)
     } catch (error) {
+      if (testFormSeqRef.current !== seq) return
       setFormTestResult({
         ok: false,
         tools: [],
@@ -544,7 +567,9 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
         error: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      setTestingForm(false)
+      if (testFormSeqRef.current === seq) {
+        setTestingForm(false)
+      }
     }
   }
 
@@ -826,7 +851,7 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
       <Modal
         open={formOpen}
         onClose={() => {
-          if (!savingForm) setFormOpen(false)
+          if (!savingForm) closeFormModal()
         }}
         title={form.editingId ? t('mcpEditServer') : t('mcpAddServer')}
         size="md"
@@ -848,7 +873,7 @@ export const CloudMcpManager: React.FC<CloudMcpManagerProps> = ({
                 size="sm"
                 variant="ghost"
                 disabled={savingForm}
-                onClick={() => setFormOpen(false)}
+                onClick={closeFormModal}
               >
                 {t('cancel')}
               </Button>

@@ -90,6 +90,7 @@ import {
 } from '../memory/memory-store.js'
 import {
   buildMaskedCloudMcpStatus,
+  canReuseExistingMcpSecrets,
   decryptCloudMcpRecord,
   listCloudMcpStatuses,
   normalizeCloudMcpSaveInput,
@@ -133,10 +134,14 @@ export interface RouteDeps {
   session: CloudSession
   /** 多角色会话池（缺省时退回单会话 session，兼容仅测单会话 HTTP 的单测） */
   sessionPool?: CloudSessionPool
+  /** Agent 运行时是否已初始化就绪（供 /v1/health 探测，不依赖单会话句柄是否被淘汰） */
+  isAgentReady?: () => boolean
   /** 角色列表汇总回调（含实时状态与单角色未读数） */
   listRoleSummaries?: (includeArchived?: boolean) => CloudRoleSummary[]
   /** 角色增删改后广播 roles_updated 事件 */
   onRolesChanged?: () => void
+  /** 角色被硬删除后清理内存中的单角色未读与已读缓存 */
+  onRoleDeleted?: (roleId: string) => void
   loginLimiter: AttemptLimiter
   pairLimiter: AttemptLimiter
   snapshot: () => Promise<CloudSnapshot>
@@ -148,6 +153,8 @@ export interface RouteDeps {
   onDeviceRevoked?: (deviceId: string) => void
   /** 工作区清单经 HTTP 更新后广播到 WS 客户端 */
   onWorkspacesUpdated?: (deviceId: string) => void
+  /** 授权列表新增/消耗/撤销后广播 authorizations_updated 事件 */
+  onAuthorizationsChanged?: () => void
   /** 管理员登出后立即断开在线 Web 客户端 WS */
   onLogout?: () => void
   /** 客户端上报已读游标（F-52 / C-03c；多角色支持按 roleId 清零） */
@@ -292,7 +299,7 @@ export function buildRouter(deps: RouteDeps): Router {
   }
 
   router.get('/v1/health', () => {
-    const ready = deps.session.currentSessionId !== null
+    const ready = deps.isAgentReady ? deps.isAgentReady() : deps.session.currentSessionId !== null
     if (isProduction) {
       // 生产环境不向未鉴权调用方暴露 hasAccount / hasConfig，防止暴露未初始化窗口
       return {
@@ -401,12 +408,7 @@ export function buildRouter(deps: RouteDeps): Router {
     }
     if (upgradedHash) {
       const upgraded = upgradedHash as { hash: string; salt: string }
-      await deps.store.updateAccount({
-        ...account,
-        passwordHash: upgraded.hash,
-        salt: upgraded.salt,
-        updatedAt: Date.now(),
-      })
+      await deps.store.updateAccountPasswordHash(upgraded.hash, upgraded.salt, Date.now())
       deps.logger.info('[cloud] upgraded legacy admin password hash to PHC scrypt')
     }
     deps.loginLimiter.recordSuccess(source)
@@ -446,6 +448,7 @@ export function buildRouter(deps: RouteDeps): Router {
    * 一台机器一条设备记录、一个 token；`/client/ws` 与 `/device/ws` 共用（D-22）。
    */
   router.post('/v1/pair', async (ctx) => {
+    assertNotCrossSite(ctx)
     const source = ctx.source
     const body = await ctx.json<{
       code?: string
@@ -622,9 +625,7 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/read', async (ctx) => {
     requireUser(ctx)
-    const body = await ctx
-      .json<{ seq?: number; roleId?: string }>()
-      .catch(() => ({}) as { seq?: number; roleId?: string })
+    const body = await ctx.json<{ seq?: number; roleId?: string }>(4 * 1024)
     const seq = typeof body.seq === 'number' && Number.isFinite(body.seq) ? body.seq : undefined
     const roleId = typeof body.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : undefined
     if (deps.onMarkRead) return deps.onMarkRead(seq, roleId)
@@ -684,6 +685,7 @@ export function buildRouter(deps: RouteDeps): Router {
       revokedAt: null,
     }
     await deps.store.saveAuthorization(record)
+    deps.onAuthorizationsChanged?.()
     deps.logger.info(`[cloud] authorization ${record.id} confirmed for ${items.length} target(s)`)
     return { authorization: toView(record) }
   })
@@ -691,6 +693,7 @@ export function buildRouter(deps: RouteDeps): Router {
   router.delete('/v1/authorizations/:id', async (ctx) => {
     requireUser(ctx)
     await deps.store.revokeAuthorization(ctx.params.id)
+    deps.onAuthorizationsChanged?.()
     return { ok: true }
   })
 
@@ -820,9 +823,7 @@ export function buildRouter(deps: RouteDeps): Router {
   router.post('/v1/dreams/run', async (ctx) => {
     requireUser(ctx)
     if (!deps.onRunDream) throw new HttpError(503, 'Dream runner unavailable')
-    const body = await ctx
-      .json<{ roleId?: string | null }>(4 * 1024)
-      .catch(() => ({}) as { roleId?: string | null })
+    const body = await ctx.json<{ roleId?: string | null }>(4 * 1024)
     const roleId =
       body.roleId === undefined
         ? undefined
@@ -885,6 +886,10 @@ export function buildRouter(deps: RouteDeps): Router {
       configCipher,
       updatedAt: Date.now(),
     })
+    if (existingConfig && !canReuseExistingMcpSecrets(normalized.config, existingConfig)) {
+      // 目标地址/命令/传输方式变更后，旧服务器名下的工具审批白名单必须清空以防越权复用
+      deps.store.deleteToolApprovalPoliciesByServer(normalized.config.id)
+    }
     deps.logger.info(
       `[cloud] MCP server saved: ${normalized.config.id} (${normalized.config.transport}, enabled=${normalized.config.enabled})`
     )
@@ -909,6 +914,7 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!deleted) {
       throw new HttpError(404, 'MCP server not found')
     }
+    deps.store.deleteToolApprovalPoliciesByServer(idCheck.data)
     deps.logger.info(`[cloud] MCP server deleted: ${idCheck.data}`)
     deps.onMcpChanged?.()
     return { ok: true }
@@ -1068,11 +1074,17 @@ export function buildRouter(deps: RouteDeps): Router {
     }
   }
 
+  const SAFE_HTTP_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i
+
   router.post('/v1/attachments', async (ctx) => {
     requireUser(ctx)
-    const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    const rawContentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    const contentType = rawContentType.split(';')[0]?.trim() ?? ''
+    const headerFilename = decodeHeaderValue(ctx.req.headers['x-filename'])
+    const hasBinaryFilename = Boolean(headerFilename)
     try {
-      if (contentType.startsWith('application/json')) {
+      // 携带 x-filename 表示二进制文件上传（兼容 .json 附件不被误路由进 JSON Base64 分支）
+      if (contentType === 'application/json' && !hasBinaryFilename) {
         const body = await ctx.json<{
           filename?: string
           mimeType?: string
@@ -1089,13 +1101,19 @@ export function buildRouter(deps: RouteDeps): Router {
       }
       const bytes = await ctx.raw(MAX_CLOUD_DOCUMENT_BYTES + 1024)
       const filename =
-        decodeHeaderValue(ctx.req.headers['x-filename']) ||
+        headerFilename ||
         ctx.url.searchParams.get('filename') ||
         'attachment'
+      const headerMime = decodeHeaderValue(ctx.req.headers['x-mime-type'])
+        .toLowerCase()
+        .split(';')[0]
+        ?.trim()
       return await requireAttachments().saveUpload({
         bytes,
         filename,
-        mimeType: contentType || undefined,
+        mimeType:
+          headerMime ||
+          (contentType && contentType !== 'application/octet-stream' ? contentType : undefined),
       })
     } catch (error) {
       if (error instanceof HttpError) throw error
@@ -1109,15 +1127,22 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!id) throw new HttpError(400, 'Attachment id is required')
     const loaded = await requireAttachments().readBinary(id)
     if (!loaded) throw new HttpError(404, 'Attachment not found')
-    const disposition = loaded.record.kind === 'image' ? 'inline' : 'attachment'
+    const safeMime = SAFE_HTTP_MIME_RE.test(loaded.record.mimeType)
+      ? loaded.record.mimeType
+      : 'application/octet-stream'
+    const disposition =
+      loaded.record.kind === 'image' && safeMime.toLowerCase() !== 'image/svg+xml'
+        ? 'inline'
+        : 'attachment'
     const encodedName = encodeURIComponent(loaded.record.filename)
     ctx.res.writeHead(200, {
-      'Content-Type': loaded.record.mimeType,
+      'Content-Type': safeMime,
       'Content-Length': loaded.bytes.length,
       'Content-Disposition': `${disposition}; filename*=UTF-8''${encodedName}`,
       'Cache-Control': 'private, max-age=3600',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
     })
     ctx.res.end(loaded.bytes)
   })
@@ -1151,9 +1176,12 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/knowledge', async (ctx) => {
     requireUser(ctx)
-    const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    const rawContentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    const contentType = rawContentType.split(';')[0]?.trim() ?? ''
+    const headerFilename = decodeHeaderValue(ctx.req.headers['x-filename'])
+    const hasBinaryFilename = Boolean(headerFilename)
     try {
-      if (contentType.startsWith('application/json')) {
+      if (contentType === 'application/json' && !hasBinaryFilename) {
         const body = await ctx.json<{
           mode?: 'note' | 'upload'
           title?: string
@@ -1182,9 +1210,13 @@ export function buildRouter(deps: RouteDeps): Router {
 
       const bytes = await ctx.raw(MAX_KNOWLEDGE_FILE_BYTES + 1024)
       const filename =
-        decodeHeaderValue(ctx.req.headers['x-filename']) ||
+        headerFilename ||
         ctx.url.searchParams.get('filename') ||
         'document.txt'
+      const headerMime = decodeHeaderValue(ctx.req.headers['x-mime-type'])
+        .toLowerCase()
+        .split(';')[0]
+        ?.trim()
       const title = decodeHeaderValue(ctx.req.headers['x-title']) || undefined
       const rawTags = decodeHeaderValue(ctx.req.headers['x-tags'])
       const tags = rawTags
@@ -1196,7 +1228,9 @@ export function buildRouter(deps: RouteDeps): Router {
       return await requireKnowledge().addFromBuffer({
         bytes,
         filename,
-        mimeType: contentType || undefined,
+        mimeType:
+          headerMime ||
+          (contentType && contentType !== 'application/octet-stream' ? contentType : undefined),
         title,
         tags,
       })
@@ -1223,7 +1257,7 @@ export function buildRouter(deps: RouteDeps): Router {
       title?: string
       tags?: string[]
       content?: string
-    }>(400 * 1024)
+    }>(1200 * 1024)
     try {
       const updated = requireKnowledge().updateDocument(id, body ?? {})
       if (!updated) throw new HttpError(404, 'Knowledge document not found')
@@ -1295,11 +1329,17 @@ export function buildRouter(deps: RouteDeps): Router {
     }
   }
 
-  const resolveRoleSession = (rawRoleId?: string | null): CloudSession => {
+  const resolveRoleSession = (
+    rawRoleId?: string | null,
+    options?: { allowArchived?: boolean }
+  ): CloudSession => {
     const roleId = typeof rawRoleId === 'string' && rawRoleId.trim() ? rawRoleId.trim() : CLOUD_DEFAULT_ROLE_ID
     if (!deps.sessionPool) return deps.session
     const role = deps.store.getRole(roleId)
     if (!role) throw new HttpError(404, `Role not found: ${roleId}`)
+    if (role.archived && !options?.allowArchived) {
+      throw new HttpError(409, `Role "${role.name}" is archived.`, 'role-archived')
+    }
     return deps.sessionPool.getOrCreate(role.id)
   }
 
@@ -1339,10 +1379,15 @@ export function buildRouter(deps: RouteDeps): Router {
     }
 
     const existingAll = deps.store.listRoles({ includeArchived: true })
-    const existingIds = new Set(existingAll.map((item) => item.id))
+    // 将已占用 id 与 slug 一并传入分配器，确保诸如 "chief" 的 slug 碰撞也能分配到全局唯一 ID 与 slug
+    const existingIdsAndSlugs = new Set<string>()
+    for (const item of existingAll) {
+      existingIdsAndSlugs.add(item.id.toLowerCase())
+      existingIdsAndSlugs.add(item.slug.toLowerCase())
+    }
     const rawSlug = typeof body?.slug === 'string' ? body.slug.trim() : ''
     const cleanSlug = rawSlug ? sanitizeRoleSlug(rawSlug) : sanitizeRoleSlug(name)
-    const id = allocateRoleId(cleanSlug, existingIds)
+    const id = allocateRoleId(cleanSlug, existingIdsAndSlugs)
     let slug = cleanSlug || id
     if (deps.store.findRoleBySlug(slug)) {
       slug = id
@@ -1399,9 +1444,8 @@ export function buildRouter(deps: RouteDeps): Router {
     requireUser(ctx)
     const id = (ctx.params.id ?? '').trim()
     if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
-    const existing = deps.store.getRole(id)
-    if (!existing) throw new HttpError(404, 'Role not found')
 
+    // 必须在读完请求体后再取最新 existing，否则并发 open() 写入的 sessionId 会被陈旧快照覆盖
     const body = await ctx.json<{
       name?: unknown
       slug?: unknown
@@ -1416,6 +1460,9 @@ export function buildRouter(deps: RouteDeps): Router {
       archived?: unknown
       sortOrder?: unknown
     }>(CLOUD_DOC_MAX_BYTES + 16 * 1024)
+
+    const existing = deps.store.getRole(id)
+    if (!existing) throw new HttpError(404, 'Role not found')
 
     const nextName =
       body?.name !== undefined
@@ -1505,8 +1552,10 @@ export function buildRouter(deps: RouteDeps): Router {
     }
 
     deps.store.upsertRole(updated)
+    const hasExplicitPrompt = typeof body?.systemPrompt === 'string'
     await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updated, {
-      syncLegacySoulDoc: deps.memoryStore,
+      syncLegacySoulDoc: hasExplicitPrompt ? deps.memoryStore : undefined,
+      writeSoul: hasExplicitPrompt,
     })
     await deps.sessionPool?.applyRoleUpdate(updated.id)
     deps.logger.info(`[cloud] role updated: ${updated.id} (${updated.name})`)
@@ -1527,11 +1576,23 @@ export function buildRouter(deps: RouteDeps): Router {
     if (deps.sessionPool?.isRoleBusy(id)) {
       throw new HttpError(409, 'Role is currently replying; wait for it to finish or stop it first.')
     }
-    await deps.sessionPool?.removeRole(id)
-    if (ctx.url.searchParams.get('deleteMemories') === '1' && deps.memoryStore) {
-      await deps.memoryStore.deleteRoleMemories(id)
+    // 先删库记录并停用关联定时任务，阻断并发 ensureOpen 重开或定时任务静默提权到 default
+    const deleted = deps.store.deleteRole(id)
+    if (!deleted) throw new HttpError(404, 'Role not found')
+    if (deps.scheduler) {
+      deps.scheduler.pauseByRole(id)
+    } else {
+      deps.store.pauseSchedulesByRole(id)
     }
-    deps.store.deleteRole(id)
+    await deps.sessionPool?.removeRole(id)
+    deps.onRoleDeleted?.(id)
+    if (deps.memoryStore) {
+      if (ctx.url.searchParams.get('deleteMemories') === '1') {
+        await deps.memoryStore.deleteRoleMemories(id)
+      } else {
+        await deps.memoryStore.migrateRoleMemoriesToGlobal(id)
+      }
+    }
     await deleteRoleFiles(deps.config.dataDir, id).catch((err) => {
       deps.logger.warn(`[cloud] failed to remove role directory for "${id}":`, err)
     })
@@ -1544,7 +1605,9 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.get('/v1/session/status', async (ctx) => {
     requireUser(ctx)
-    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'))
+    const targetSession = resolveRoleSession(ctx.url.searchParams.get('roleId'), {
+      allowArchived: true,
+    })
     return targetSession.getSessionStatus()
   })
 
@@ -1571,9 +1634,7 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/session/compact', async (ctx) => {
     requireUser(ctx)
-    const body = await ctx
-      .json<{ roleId?: string }>(4 * 1024)
-      .catch(() => ({}) as { roleId?: string })
+    const body = await ctx.json<{ roleId?: string }>(4 * 1024)
     const targetSession = resolveRoleSession(body?.roleId ?? ctx.url.searchParams.get('roleId'))
     const result = await targetSession.compactSession()
     if (!result.ok) {
@@ -1602,7 +1663,7 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!result.ok) {
       throw new HttpError(400, result.error ?? 'Failed to update thinking level')
     }
-    // 同步持久化至角色配置与 role.json，重启后自动保留
+    // 同步持久化至角色配置与 role.json，重启后自动保留（绝不重写磁盘 SOUL.md）
     const role = deps.store.getRole(roleId)
     if (role) {
       const updatedRole: CloudRoleRecord = {
@@ -1611,7 +1672,9 @@ export function buildRouter(deps: RouteDeps): Router {
         updatedAt: Date.now(),
       }
       deps.store.upsertRole(updatedRole)
-      await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updatedRole).catch(() => undefined)
+      await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updatedRole, {
+        writeSoul: false,
+      }).catch(() => undefined)
       deps.onRolesChanged?.()
     }
     return { ok: true, thinkingLevel: result.thinkingLevel ?? level }
@@ -1702,7 +1765,7 @@ export function buildRouter(deps: RouteDeps): Router {
 
   router.post('/v1/notifications/test', async (ctx) => {
     requireUser(ctx)
-    const body = await ctx.json<{ subscriptionId?: unknown }>(4 * 1024).catch(() => ({}) as { subscriptionId?: unknown })
+    const body = await ctx.json<{ subscriptionId?: unknown }>(4 * 1024)
     const subscriptionId =
       typeof body?.subscriptionId === 'string' && body.subscriptionId.trim()
         ? body.subscriptionId.trim()

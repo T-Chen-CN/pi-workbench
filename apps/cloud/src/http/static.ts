@@ -5,6 +5,7 @@
  * 服务器端零构建、固定白名单路由与严格单段 `/assets/<file>` 校验，彻底防路径穿越并强制 CSP。
  */
 
+import { createHash } from 'crypto'
 import { existsSync, promises as fs } from 'fs'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
@@ -67,13 +68,50 @@ interface CachedStaticEntry {
   body: Buffer
   br?: Buffer
   gzip?: Buffer
+  etag: string
   type: string
   immutable?: boolean
   compressible: boolean
   serviceWorker?: boolean
 }
 
+export interface ServeStaticOptions {
+  method?: string
+  ifNoneMatch?: string | string[]
+}
+
+const MAX_STATIC_CACHE_ENTRIES = 256
 const cache = new Map<string, CachedStaticEntry>()
+
+export function clearStaticCache(): void {
+  cache.clear()
+}
+
+function setStaticCache(key: string, entry: CachedStaticEntry): void {
+  if (cache.size >= MAX_STATIC_CACHE_ENTRIES && !cache.has(key)) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey !== undefined) cache.delete(oldestKey)
+  }
+  cache.set(key, entry)
+}
+
+function computeEtag(body: Buffer): string {
+  const hash = createHash('sha256').update(body).digest('base64url').slice(0, 16)
+  return `"${hash}"`
+}
+
+function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false
+  const raw = Array.isArray(header) ? header.join(',') : header
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    if (token === '*') return true
+    const normalized = token.startsWith('W/') ? token.slice(2).trim() : token
+    if (normalized === etag) return true
+  }
+  return false
+}
 
 function buildCachedEntry(
   body: Buffer,
@@ -82,9 +120,10 @@ function buildCachedEntry(
   immutable?: boolean,
   serviceWorker?: boolean
 ): CachedStaticEntry {
+  const etag = computeEtag(body)
   const compressible = COMPRESSIBLE_EXTS.has(ext)
   if (!compressible) {
-    return { body, type, immutable, compressible: false, serviceWorker }
+    return { body, etag, type, immutable, compressible: false, serviceWorker }
   }
   // 首次读取时预压缩并缓存，后续请求按 Accept-Encoding 直接复用，避免重复占用主线程 CPU
   const br = brotliCompressSync(body, {
@@ -95,7 +134,7 @@ function buildCachedEntry(
     },
   })
   const gzip = gzipSync(body, { level: 6 })
-  return { body, br, gzip, type, immutable, compressible: true, serviceWorker }
+  return { body, br, gzip, etag, type, immutable, compressible: true, serviceWorker }
 }
 
 function negotiateEncoding(acceptEncoding?: string | string[]): 'br' | 'gzip' | null {
@@ -129,7 +168,8 @@ function negotiateEncoding(acceptEncoding?: string | string[]): 'br' | 'gzip' | 
 function writeResponse(
   res: ServerResponse,
   cached: CachedStaticEntry,
-  acceptEncoding?: string | string[]
+  acceptEncoding?: string | string[],
+  options: ServeStaticOptions = {}
 ): void {
   let payload = cached.body
   let contentEncoding: 'br' | 'gzip' | undefined
@@ -144,25 +184,40 @@ function writeResponse(
     }
   }
 
-  const headers: Record<string, string> = {
-    'content-type': cached.type,
-    'content-length': String(payload.length),
+  const baseHeaders: Record<string, string> = {
+    etag: cached.etag,
     'cache-control': cached.immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
     'content-security-policy': CSP_HEADER,
   }
   if (cached.serviceWorker) {
-    headers['service-worker-allowed'] = '/'
+    baseHeaders['service-worker-allowed'] = '/'
   }
   if (cached.compressible) {
-    headers['vary'] = 'Accept-Encoding'
+    baseHeaders['vary'] = 'Accept-Encoding'
+  }
+
+  if (matchesIfNoneMatch(options.ifNoneMatch, cached.etag)) {
+    res.writeHead(304, baseHeaders)
+    res.end()
+    return
+  }
+
+  const headers: Record<string, string> = {
+    'content-type': cached.type,
+    'content-length': String(payload.length),
+    ...baseHeaders,
   }
   if (contentEncoding) {
     headers['content-encoding'] = contentEncoding
   }
 
   res.writeHead(200, headers)
+  if ((options.method ?? 'GET').toUpperCase() === 'HEAD') {
+    res.end()
+    return
+  }
   res.end(payload)
 }
 
@@ -170,47 +225,52 @@ export async function serveStatic(
   webDir: string,
   pathname: string,
   res: ServerResponse,
-  acceptEncoding?: string | string[]
+  acceptEncoding?: string | string[],
+  options: ServeStaticOptions = {}
 ): Promise<boolean> {
+  // 统一规范化 webDir 作为缓存隔离前缀，避免多实例或相对路径互相污染缓存
+  const dirKey = path.resolve(webDir)
+  const isHead = (options.method ?? 'GET').toUpperCase() === 'HEAD'
+
   if (pathname.startsWith('/assets/')) {
     const fileName = pathname.slice('/assets/'.length)
     if (!SAFE_ASSET_FILE.test(fileName)) return false
     const ext = path.extname(fileName).toLowerCase()
     const mime = ASSET_MIME[ext]
     if (!mime) return false
-    const key = `${webDir}:asset:${fileName}`
+    const key = `${dirKey}:asset:${fileName}`
     let cached = cache.get(key)
     if (!cached) {
       try {
-        const body = await fs.readFile(path.join(webDir, 'assets', fileName))
+        const body = await fs.readFile(path.join(dirKey, 'assets', fileName))
         cached = buildCachedEntry(body, mime, ext, true)
-        cache.set(key, cached)
+        setStaticCache(key, cached)
       } catch {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end('Not found')
+        res.end(isHead ? undefined : 'Not found')
         return true
       }
     }
-    writeResponse(res, cached, acceptEncoding)
+    writeResponse(res, cached, acceptEncoding, options)
     return true
   }
 
   const entry = ROOT_FILES[pathname]
   if (!entry) return false
-  const key = `${webDir}:${entry.file}`
+  const key = `${dirKey}:${entry.file}`
   let cached = cache.get(key)
   if (!cached) {
     try {
-      const body = await fs.readFile(path.join(webDir, entry.file))
+      const body = await fs.readFile(path.join(dirKey, entry.file))
       const ext = path.extname(entry.file).toLowerCase()
       cached = buildCachedEntry(body, entry.type, ext, false, entry.serviceWorker)
-      cache.set(key, cached)
+      setStaticCache(key, cached)
     } catch {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('Not found')
+      res.end(isHead ? undefined : 'Not found')
       return true
     }
   }
-  writeResponse(res, cached, acceptEncoding)
+  writeResponse(res, cached, acceptEncoding, options)
   return true
 }

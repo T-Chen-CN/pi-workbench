@@ -1,5 +1,19 @@
 /* global self, URL */
 /* Pi Cloud PWA Push Service Worker — 专注系统推送展示与点击唤醒，不拦截业务请求缓存以免污染鉴权或版本升级 */
+function sanitizeNotificationPath(raw) {
+  if (typeof raw !== 'string') return '/'
+  const trimmed = raw.trim()
+  // 必须为单斜杠开头的同源相对路径，拒绝协议相对 URL（//evil.com）或跨源跳转
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/'
+  try {
+    const parsed = new URL(trimmed, self.location.origin)
+    if (parsed.origin !== self.location.origin) return '/'
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return '/'
+  }
+}
+
 self.addEventListener('install', () => {
   self.skipWaiting()
 })
@@ -22,7 +36,7 @@ self.addEventListener('push', (event) => {
         payload = {
           title: typeof parsed.title === 'string' && parsed.title ? parsed.title : payload.title,
           body: typeof parsed.body === 'string' ? parsed.body : payload.body,
-          url: typeof parsed.url === 'string' && parsed.url.startsWith('/') ? parsed.url : '/',
+          url: sanitizeNotificationPath(parsed.url),
           tag: typeof parsed.tag === 'string' && parsed.tag ? parsed.tag : payload.tag,
         }
       }
@@ -46,18 +60,28 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const relativeUrl =
+  const relativeUrl = sanitizeNotificationPath(
     event.notification.data && typeof event.notification.data.url === 'string'
       ? event.notification.data.url
       : '/'
+  )
   const targetUrl = new URL(relativeUrl, self.location.origin).href
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          if ('navigate' in client && relativeUrl !== '/') {
-            return client.navigate(targetUrl).then((navigated) => (navigated ? navigated.focus() : client.focus()))
+        let sameOrigin = false
+        try {
+          sameOrigin = new URL(client.url).origin === self.location.origin
+        } catch {
+          sameOrigin = false
+        }
+        if (sameOrigin && 'focus' in client) {
+          if ('navigate' in client && client.url !== targetUrl) {
+            return client
+              .navigate(targetUrl)
+              .then((navigated) => (navigated ? navigated.focus() : client.focus()))
+              .catch(() => client.focus())
           }
           return client.focus()
         }

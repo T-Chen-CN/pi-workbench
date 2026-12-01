@@ -75,14 +75,25 @@ describe('CloudClientBridge 连接 URL', () => {
     expect(urls[0]).toBe('wss://cloud.example/client/ws')
   })
 
-  it('已有游标时带上 lastAckSeq 走续传', () => {
-    const bridge = makeBridge()
-    bridge.open()
-    // 模拟收到一帧带 seq 的事件后重连
-    ;(bridge as unknown as { lastAckSeq: number }).lastAckSeq = 42
-    bridge.close()
-    bridge.open()
-    expect(urls[urls.length - 1]).toBe('wss://cloud.example/client/ws?lastAckSeq=42')
+  it('已有游标时断线重连带上 lastAckSeq 走续传，显式 close 后重新 open 清零游标重新拉快照', async () => {
+    vi.useFakeTimers()
+    try {
+      const bridge = makeBridge()
+      bridge.open()
+      // 模拟收到一帧带 seq 的事件后网络断线重连
+      ;(bridge as unknown as { lastAckSeq: number }).lastAckSeq = 42
+      sockets[sockets.length - 1].emit('close', 1006)
+      await vi.advanceTimersByTimeAsync(1_200)
+      expect(urls[urls.length - 1]).toBe('wss://cloud.example/client/ws?lastAckSeq=42')
+
+      // 显式 close() 后再 open() 必须清零 lastAckSeq，避免残留旧游标导致新会话缺快照
+      bridge.close()
+      bridge.open()
+      expect(urls[urls.length - 1]).toBe('wss://cloud.example/client/ws')
+      bridge.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('连接已活着时再 open 会主动要快照（渲染层重载后 store 是空的）', () => {

@@ -29,7 +29,7 @@ export interface CloudSessionPoolDeps {
   getDispatcher: () => TaskDispatcher
   attachments: CloudAttachmentStore
   ensureAgent: () => Promise<boolean>
-  getActiveSubagentCount?: () => number
+  getActiveSubagentCount?: (roleId?: string) => number
   subagentEventThrottleMs?: number
   maxHotSessions?: number
   now?: () => number
@@ -44,6 +44,7 @@ export interface CloudSessionPoolDeps {
 export class CloudSessionPool {
   private readonly sessions = new Map<string, CloudSession>()
   private readonly opening = new Map<string, Promise<{ ok: boolean; error?: string }>>()
+  private readonly roleLocks = new Map<string, Promise<void>>()
   private readonly lastUsedAt = new Map<string, number>()
   private readonly sessionIdToRoleId = new Map<string, string>()
 
@@ -62,6 +63,26 @@ export class CloudSessionPool {
 
   private maxHotSessions(): number {
     return Math.max(2, this.deps.maxHotSessions ?? DEFAULT_MAX_HOT_SESSIONS)
+  }
+
+  /** 按 roleId 串行化 open / close / removeRole / applyRoleUpdate，避免跨 await 竞态 */
+  private async withRoleLock<T>(roleId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.roleLocks.get(roleId) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.catch(() => undefined).then(() => current)
+    this.roleLocks.set(roleId, tail)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.roleLocks.get(roleId) === tail) {
+        this.roleLocks.delete(roleId)
+      }
+    }
   }
 
   normalizeRoleId(raw?: string | null): string {
@@ -103,7 +124,9 @@ export class CloudSessionPool {
       attachments: this.deps.attachments,
       logger: this.deps.logger,
       now: this.deps.now,
-      getActiveSubagentCount: this.deps.getActiveSubagentCount,
+      getActiveSubagentCount: this.deps.getActiveSubagentCount
+        ? () => this.deps.getActiveSubagentCount!(id)
+        : undefined,
       ...(this.deps.subagentEventThrottleMs !== undefined
         ? { subagentEventThrottleMs: this.deps.subagentEventThrottleMs }
         : {}),
@@ -117,7 +140,10 @@ export class CloudSessionPool {
         this.deps.store.updateRoleSessionId(id, sessionId, this.now())
         const updated = this.deps.store.getRole(id)
         if (updated) {
-          await writeRoleFiles(this.deps.dataDir, this.deps.agentDir, updated).catch((err) => {
+          // 仅同步 role.json 的 sessionId，绝不重写用户可能磁盘手改过的 SOUL.md
+          await writeRoleFiles(this.deps.dataDir, this.deps.agentDir, updated, {
+            writeSoul: false,
+          }).catch((err) => {
             this.deps.logger.warn(`[cloud] failed to persist role.json sessionId for "${id}":`, err)
           })
         }
@@ -140,12 +166,14 @@ export class CloudSessionPool {
 
   /** 启动时打开默认主管家会话 */
   async openDefault(): Promise<{ ok: boolean; error?: string }> {
-    const session = this.defaultSession
-    const res = await session.open()
-    if (res.ok) {
-      this.lastUsedAt.set(CLOUD_DEFAULT_ROLE_ID, this.now())
-    }
-    return res
+    return this.withRoleLock(CLOUD_DEFAULT_ROLE_ID, async () => {
+      const session = this.defaultSession
+      const res = await session.open()
+      if (res.ok) {
+        this.lastUsedAt.set(CLOUD_DEFAULT_ROLE_ID, this.now())
+      }
+      return res
+    })
   }
 
   /** 确保 AgentManager 与目标角色会话已就绪（并发去重 + LRU 淘汰保护 VPS 内存） */
@@ -166,21 +194,29 @@ export class CloudSessionPool {
     }
 
     const session = this.getOrCreate(id)
-    if (session.currentSessionId) {
+    // 必须先等待同角色在途 opening，否则可能拿到已写 sessionId 但尚未订阅 trace/应用策略的半成品
+    let inflight = this.opening.get(id)
+    if (!inflight && session.currentSessionId) {
       this.lastUsedAt.set(id, this.now())
       return { ok: true, session, role }
     }
 
-    let inflight = this.opening.get(id)
     if (!inflight) {
-      inflight = (async () => {
+      inflight = this.withRoleLock(id, async () => {
+        const latestRole = this.deps.store.getRole(id)
+        if (!latestRole) return { ok: false, error: `Unknown role: ${id}` }
+        if (latestRole.archived) return { ok: false, error: `Role "${latestRole.name}" is archived.` }
+        if (session.currentSessionId) {
+          this.lastUsedAt.set(id, this.now())
+          return { ok: true }
+        }
         await this.evictIdleIfNeeded(id)
         const res = await session.open()
         if (res.ok) {
           this.lastUsedAt.set(id, this.now())
         }
         return res
-      })()
+      })
       this.opening.set(id, inflight)
       const cleanup = () => {
         if (this.opening.get(id) === inflight) this.opening.delete(id)
@@ -192,33 +228,52 @@ export class CloudSessionPool {
     if (!res.ok) {
       return { ok: false, error: res.error ?? `Unable to open session for role "${id}".` }
     }
-    return { ok: true, session, role }
+    const freshRole = this.deps.store.getRole(id) ?? role
+    return { ok: true, session, role: freshRole }
   }
 
-  /** 当内存中打开的角色数达到 LRU 上限时，释放最久未活跃且空闲的角色控制器（保留磁盘 JSONL） */
+  /** 当内存中打开（含正在打开）的角色数达到 LRU 上限时，释放最久未活跃且空闲的非默认角色控制器 */
   private async evictIdleIfNeeded(protectRoleId: string): Promise<void> {
     const limit = this.maxHotSessions()
     const openEntries = [...this.sessions.entries()].filter(
       ([roleId, session]) => roleId !== protectRoleId && session.currentSessionId !== null
     )
-    if (openEntries.length + 1 <= limit) return
+    const otherOpeningCount = [...this.opening.keys()].filter(
+      (roleId) => roleId !== protectRoleId && !openEntries.some(([id]) => id === roleId)
+    ).length
+    const projectedCount = openEntries.length + otherOpeningCount + 1
+    if (projectedCount <= limit) return
 
-    // 优先淘汰最久未用且空闲的非默认角色；必要时也允许淘汰空闲的 default
+    // 保护 default、正在打开、忙碌中或有挂起待投递事件的角色不被淘汰
     const candidates = openEntries
-      .filter(([, session]) => !session.isBusy())
-      .sort(([idA], [idB]) => {
-        if (idA === CLOUD_DEFAULT_ROLE_ID && idB !== CLOUD_DEFAULT_ROLE_ID) return 1
-        if (idB === CLOUD_DEFAULT_ROLE_ID && idA !== CLOUD_DEFAULT_ROLE_ID) return -1
-        return (this.lastUsedAt.get(idA) ?? 0) - (this.lastUsedAt.get(idB) ?? 0)
-      })
+      .filter(
+        ([roleId, session]) =>
+          roleId !== CLOUD_DEFAULT_ROLE_ID &&
+          !this.opening.has(roleId) &&
+          !session.isBusy() &&
+          !session.hasPendingEvents()
+      )
+      .sort(([idA], [idB]) => (this.lastUsedAt.get(idA) ?? 0) - (this.lastUsedAt.get(idB) ?? 0))
 
-    let toEvict = openEntries.length + 1 - limit
+    let toEvict = projectedCount - limit
     for (const [evictRoleId, session] of candidates) {
       if (toEvict <= 0) break
-      if (session.isBusy()) continue
-      await session.close()
-      this.deps.logger.info(`[cloud] evicted idle session from LRU cache (role=${evictRoleId})`)
-      toEvict -= 1
+      const evicted = await this.withRoleLock(evictRoleId, async () => {
+        if (
+          this.opening.has(evictRoleId) ||
+          session.currentSessionId === null ||
+          session.isBusy() ||
+          session.hasPendingEvents()
+        ) {
+          return false
+        }
+        await session.close()
+        return true
+      })
+      if (evicted) {
+        this.deps.logger.info(`[cloud] evicted idle session from LRU cache (role=${evictRoleId})`)
+        toEvict -= 1
+      }
     }
   }
 
@@ -240,6 +295,27 @@ export class CloudSessionPool {
     return this.sessions.get(id)?.isInteractiveTurn() ?? false
   }
 
+  setInteractiveTurn(roleId: string | undefined, interactive: boolean): void {
+    const id = this.normalizeRoleId(roleId)
+    this.sessions.get(id)?.setInteractiveTurn(interactive)
+  }
+
+  pauseWatchdogForApproval(roleId?: string): void {
+    const id = this.normalizeRoleId(roleId)
+    const sid = this.sessions.get(id)?.currentSessionId
+    if (sid && typeof this.deps.agent.pauseWatchdogForApproval === 'function') {
+      this.deps.agent.pauseWatchdogForApproval(sid)
+    }
+  }
+
+  resumeWatchdogForApproval(roleId?: string): void {
+    const id = this.normalizeRoleId(roleId)
+    const sid = this.sessions.get(id)?.currentSessionId
+    if (sid && typeof this.deps.agent.resumeWatchdogForApproval === 'function') {
+      this.deps.agent.resumeWatchdogForApproval(sid)
+    }
+  }
+
   /** 将 AgentManager 的 `onAgentSettled(sessionId)` 精准路由到所属角色 */
   onAgentSettled(sessionId: string): void {
     const roleId = this.resolveRoleIdForSession(sessionId)
@@ -253,30 +329,45 @@ export class CloudSessionPool {
     }
   }
 
+  /** 优雅停机时并发中止所有活跃角色会话的在途回复 */
+  async stopAllReplies(): Promise<void> {
+    await Promise.allSettled(
+      [...this.sessions.values()].map((session) => session.stopReply())
+    )
+  }
+
   /** 角色配置变更后在轮次边界刷新该角色的模型、思考档位与工具白名单 */
   async applyRoleUpdate(roleId: string): Promise<void> {
-    const session = this.sessions.get(roleId)
-    if (!session) return
-    const role = this.deps.store.getRole(roleId)
-    if (!role || role.archived) {
-      if (!session.isBusy()) await session.close()
-      return
-    }
-    await session.applyRoleSettings()
+    await this.withRoleLock(roleId, async () => {
+      const session = this.sessions.get(roleId)
+      if (!session) return
+      const role = this.deps.store.getRole(roleId)
+      if (!role || role.archived) {
+        if (session.isBusy()) {
+          session.scheduleCloseAfterTurn()
+        } else {
+          await session.close()
+        }
+        return
+      }
+      await session.applyRoleSettings()
+    })
   }
 
   /** 角色被硬删除前关闭并移出内存池 */
   async removeRole(roleId: string): Promise<void> {
-    const session = this.sessions.get(roleId)
-    if (session) {
-      session.dispose()
-      await session.close()
-      this.sessions.delete(roleId)
-    }
-    this.lastUsedAt.delete(roleId)
-    for (const [sid, rid] of [...this.sessionIdToRoleId.entries()]) {
-      if (rid === roleId) this.sessionIdToRoleId.delete(sid)
-    }
+    await this.withRoleLock(roleId, async () => {
+      const session = this.sessions.get(roleId)
+      if (session) {
+        session.dispose()
+        await session.close()
+        this.sessions.delete(roleId)
+      }
+      this.lastUsedAt.delete(roleId)
+      for (const [sid, rid] of [...this.sessionIdToRoleId.entries()]) {
+        if (rid === roleId) this.sessionIdToRoleId.delete(sid)
+      }
+    })
   }
 
   /** 汇总所有角色的 WS 通讯录摘要（含实时状态、未读数与最近消息预览） */

@@ -215,6 +215,8 @@ export const CLOUD_TASK_HEARTBEAT_MS = 60 * 1000
 export const CLOUD_CONNECT_TIMEOUT_MS = 8_000
 /** 单帧最大字节上限（UTF-8）：在 JSON.parse 之前硬截断，防超大载荷 DoS */
 export const MAX_CLOUD_FRAME_BYTES = 512 * 1024
+/** 服务端下发完整快照帧的最大字节上限（UTF-8，4 MiB），避免合法长会话历史快照被客户端误拒 */
+export const MAX_CLOUD_SNAPSHOT_FRAME_BYTES = 4 * 1024 * 1024
 
 // ---------------------------------------------------------------------------
 // 错误与连接分级
@@ -334,7 +336,9 @@ export const SERVER_TO_DEVICE_TYPES: ReadonlySet<string> = new Set([
 
 const nonEmptyStr = z.string().min(1)
 const idStr = nonEmptyStr.max(256)
+const roleIdStr = z.string().regex(CLOUD_ROLE_ID_RE, 'Invalid role id')
 const finiteNum = z.number().finite()
+const nonNegInt = z.number().int().min(0)
 const versionField = z.number().int().min(CLOUD_PROTOCOL_MIN_VERSION).max(CLOUD_PROTOCOL_VERSION)
 
 const cloudErrorCodeSchema = z.enum([
@@ -467,7 +471,7 @@ const cloudTaskSpecSchema = z
 const cloudTaskSnapshotSchema = z
   .object({
     id: idStr,
-    roleId: idStr.optional(),
+    roleId: roleIdStr.optional(),
     spec: cloudTaskSpecSchema,
     status: cloudTaskStatusSchema,
     idempotencyKey: z.string().max(512),
@@ -526,11 +530,21 @@ const cloudAuthorizationViewSchema = z
         })
       )
       .max(200),
-    quota: finiteNum.min(0),
-    used: finiteNum.min(0),
+    quota: nonNegInt,
+    used: nonNegInt,
     confirmedAt: finiteNum,
     confirmedSummary: z.string().max(2_000),
     expiresAt: finiteNum,
+  })
+  .loose()
+
+const cloudAttachmentMetaSchema = z
+  .object({
+    id: idStr,
+    filename: nonEmptyStr.max(256),
+    mimeType: nonEmptyStr.max(128),
+    kind: z.enum(['image', 'document']),
+    sizeBytes: nonNegInt,
   })
   .loose()
 
@@ -557,6 +571,7 @@ const cloudChatMessageSchema = z
     thinkingRedacted: z.boolean().optional(),
     thinkingDurationMs: finiteNum.optional(),
     traces: z.array(cloudChatTraceItemSchema).max(200).optional(),
+    attachments: z.array(cloudAttachmentMetaSchema).max(16).optional(),
     taskEvent: z
       .object({
         taskId: z.string().max(256).optional(),
@@ -615,7 +630,7 @@ const cloudToolApprovalActionSchema = z.enum(['allow-once', 'allow-tool', 'deny'
 const cloudPendingApprovalSchema = z
   .object({
     requestId: idStr,
-    roleId: idStr.optional(),
+    roleId: roleIdStr.optional(),
     toolCallId: z.string().max(256),
     toolName: nonEmptyStr.max(256),
     serverId: z.string().max(128).optional(),
@@ -653,13 +668,13 @@ const cloudSubagentRunSchema = z
   .object({
     id: idStr,
     title: z.string().max(512),
-    callerRoleId: idStr.optional(),
-    targetRoleId: idStr.optional(),
+    callerRoleId: roleIdStr.optional(),
+    targetRoleId: roleIdStr.optional(),
     targetRoleName: z.string().max(128).optional(),
     status: cloudSubagentStatusSchema,
     currentTool: z.string().max(256).optional(),
-    turnsCount: finiteNum.optional(),
-    toolCallsCount: finiteNum,
+    turnsCount: nonNegInt.optional(),
+    toolCallsCount: nonNegInt,
     steps: z.array(cloudSubagentStepSchema).max(80).optional(),
     summary: z.string().max(16_000).optional(),
     report: z.string().max(200_000).optional(),
@@ -691,7 +706,7 @@ export const cloudRoleCapabilitiesSchema = z
 
 export const cloudRoleSummarySchema = z
   .object({
-    id: idStr,
+    id: roleIdStr,
     slug: nonEmptyStr.max(64),
     name: nonEmptyStr.max(128),
     avatar: cloudRoleAvatarSchema,
@@ -706,7 +721,7 @@ export const cloudRoleSummarySchema = z
     knowledgeTags: z.array(z.string().max(64)).max(24),
     status: cloudAgentStatusSchema,
     canStopReply: z.boolean(),
-    unreadCount: finiteNum,
+    unreadCount: nonNegInt,
     lastMessagePreview: z.string().max(400).optional(),
     lastMessageAt: finiteNum.optional(),
     createdAt: finiteNum,
@@ -718,10 +733,11 @@ const cloudSnapshotSchema = z
   .object({
     serverVersion: z.string().max(128),
     protocol: versionField,
-    lastSeq: finiteNum,
-    lastReadSeq: finiteNum.optional(),
-    unreadCount: finiteNum.optional(),
-    activeRoleId: idStr.optional(),
+    bootId: idStr.optional(),
+    lastSeq: nonNegInt,
+    lastReadSeq: nonNegInt.optional(),
+    unreadCount: nonNegInt.optional(),
+    activeRoleId: roleIdStr.optional(),
     roles: z.array(cloudRoleSummarySchema).max(200).optional(),
     cloud: cloudRuntimeStateSchema,
     messages: z.array(cloudChatMessageSchema).max(500),
@@ -740,7 +756,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('message_start'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       messageId: nonEmptyStr.max(256),
       role: cloudChatRoleSchema,
       at: finiteNum,
@@ -749,7 +765,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('text_delta'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       messageId: nonEmptyStr.max(256),
       delta: z.string().max(200_000),
     })
@@ -757,17 +773,18 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('message_end'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       messageId: nonEmptyStr.max(256),
       text: z.string().max(200_000),
       at: finiteNum,
       error: z.string().max(8_000).optional(),
+      attachments: z.array(cloudAttachmentMetaSchema).max(16).optional(),
     })
     .loose(),
   z
     .object({
       type: z.literal('trace'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       messageId: z.string().max(256).optional(),
       trace: z.object({ type: nonEmptyStr.max(64) }).loose(),
     })
@@ -775,7 +792,7 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('cloud_status'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       status: cloudAgentStatusSchema,
       error: z.string().max(8_000).optional(),
     })
@@ -795,10 +812,10 @@ const cloudEventSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('read_state'),
-      roleId: idStr.optional(),
-      lastReadSeq: finiteNum,
-      unreadCount: finiteNum,
-      roleUnreadCount: finiteNum.optional(),
+      roleId: roleIdStr.optional(),
+      lastReadSeq: nonNegInt,
+      unreadCount: nonNegInt,
+      roleUnreadCount: nonNegInt.optional(),
       at: finiteNum,
     })
     .loose(),
@@ -831,6 +848,21 @@ const cloudEventSchema = z.discriminatedUnion('type', [
       at: finiteNum,
     })
     .loose(),
+  z
+    .object({
+      type: z.literal('role_rewound'),
+      roleId: roleIdStr,
+      messages: z.array(cloudChatMessageSchema).max(500),
+      at: finiteNum,
+    })
+    .loose(),
+  z
+    .object({
+      type: z.literal('authorizations_updated'),
+      authorizations: z.array(cloudAuthorizationViewSchema).max(500),
+      at: finiteNum,
+    })
+    .loose(),
 ])
 
 /** 客户端上行帧运行时 Zod Schema（保留未知可选字段以支持前向能力扩展） */
@@ -839,16 +871,17 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('resume'),
-      lastAckSeq: finiteNum,
+      lastAckSeq: nonNegInt,
+      bootId: idStr.optional(),
       capabilities: z.array(z.string().max(64)).max(64).optional(),
     })
     .loose(),
-  z.object({ v: versionField, type: z.literal('ack'), seq: finiteNum }).loose(),
+  z.object({ v: versionField, type: z.literal('ack'), seq: nonNegInt }).loose(),
   z
     .object({
       v: versionField,
       type: z.literal('say'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       text: z.string().max(200_000),
       clientMessageId: z.string().max(256),
       attachmentIds: z.array(idStr).max(6).optional(),
@@ -858,7 +891,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('retry'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       clientMessageId: z.string().max(256).optional(),
     })
     .loose(),
@@ -866,7 +899,7 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('edit_resend'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       text: z.string().min(1).max(200_000),
       clientMessageId: z.string().max(256).optional(),
     })
@@ -875,23 +908,23 @@ export const clientToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('confirm_plan'),
-      roleId: idStr.optional(),
+      roleId: roleIdStr.optional(),
       planText: z.string().max(200_000),
       items: z
         .array(z.object({ deviceId: idStr, workspacePath: nonEmptyStr.max(1_024) }).loose())
         .max(100),
-      quota: finiteNum.min(0).max(10_000),
+      quota: nonNegInt.max(10_000),
     })
     .loose(),
-  z.object({ v: versionField, type: z.literal('stop_reply'), roleId: idStr.optional() }).loose(),
+  z.object({ v: versionField, type: z.literal('stop_reply'), roleId: roleIdStr.optional() }).loose(),
   z.object({ v: versionField, type: z.literal('stop_task'), taskId: idStr }).loose(),
   z.object({ v: versionField, type: z.literal('close_unit'), unitId: idStr }).loose(),
   z
     .object({
       v: versionField,
       type: z.literal('mark_read'),
-      roleId: idStr.optional(),
-      seq: finiteNum.optional(),
+      roleId: roleIdStr.optional(),
+      seq: nonNegInt.optional(),
       at: finiteNum.optional(),
     })
     .loose(),
@@ -932,6 +965,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       deviceId: idStr,
       workspaces: z.array(cloudWorkspaceInfoSchema).max(500),
       runningTasks: z.array(idStr).max(200).optional(),
+      bootId: idStr.optional(),
       capabilities: z.array(z.string().max(64)).max(64).optional(),
     })
     .loose(),
@@ -939,11 +973,12 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('resume'),
-      lastAckSeq: finiteNum,
+      lastAckSeq: nonNegInt,
+      bootId: idStr.optional(),
       capabilities: z.array(z.string().max(64)).max(64).optional(),
     })
     .loose(),
-  z.object({ v: versionField, type: z.literal('ack'), seq: finiteNum }).loose(),
+  z.object({ v: versionField, type: z.literal('ack'), seq: nonNegInt }).loose(),
   z
     .object({
       v: versionField,
@@ -1001,7 +1036,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       type: z.literal('task_stalled'),
       taskId: idStr,
       toolName: z.string().max(256).optional(),
-      idleMs: finiteNum,
+      idleMs: nonNegInt,
       at: finiteNum,
     })
     .loose(),
@@ -1076,7 +1111,7 @@ export const serverToClientFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('snapshot'),
-      seq: finiteNum,
+      seq: nonNegInt,
       snapshot: cloudSnapshotSchema,
     })
     .loose(),
@@ -1084,11 +1119,11 @@ export const serverToClientFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('event'),
-      seq: finiteNum,
+      seq: nonNegInt,
       event: cloudEventSchema,
     })
     .loose(),
-  z.object({ v: versionField, type: z.literal('ack'), seq: finiteNum }).loose(),
+  z.object({ v: versionField, type: z.literal('ack'), seq: nonNegInt }).loose(),
   z.object({ v: versionField, type: z.literal('pong'), at: finiteNum }).loose(),
   z
     .object({
@@ -1103,12 +1138,12 @@ export const serverToClientFrameSchema = z.discriminatedUnion('type', [
 
 /** 服务端 → 设备端下行帧运行时 Zod Schema */
 export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
-  z.object({ v: versionField, type: z.literal('ack'), seq: finiteNum }).loose(),
+  z.object({ v: versionField, type: z.literal('ack'), seq: nonNegInt }).loose(),
   z
     .object({
       v: versionField,
       type: z.literal('task'),
-      seq: finiteNum,
+      seq: nonNegInt,
       task: cloudTaskSnapshotSchema,
     })
     .loose(),
@@ -1116,7 +1151,7 @@ export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('task_cancel'),
-      seq: finiteNum,
+      seq: nonNegInt,
       taskId: idStr,
       reason: z.string().max(2_000),
     })
@@ -1125,6 +1160,7 @@ export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('task_answer'),
+      seq: nonNegInt.optional(),
       taskId: idStr,
       questionId: idStr,
       text: z.string().max(200_000),
@@ -1135,7 +1171,7 @@ export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('task_message'),
-      seq: finiteNum,
+      seq: nonNegInt,
       taskId: idStr,
       text: z.string().max(200_000),
       at: finiteNum,
@@ -1145,7 +1181,7 @@ export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
     .object({
       v: versionField,
       type: z.literal('close_unit'),
-      seq: finiteNum,
+      seq: nonNegInt,
       unitId: idStr,
       reason: z.enum(['converged', 'user-close', 'sweep']),
     })
@@ -1193,6 +1229,38 @@ function utf8ByteLength(text: string): number {
   return bytes
 }
 
+function setsMatch(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  for (const item of a) {
+    if (!b.has(item)) return false
+  }
+  return true
+}
+
+function isSubset(sub: ReadonlySet<string>, sup: ReadonlySet<string>): boolean {
+  if (sub.size === 0 || sub.size > sup.size) return false
+  for (const item of sub) {
+    if (!sup.has(item)) return false
+  }
+  return true
+}
+
+function resolveSchemaForKnownTypes(knownTypes?: ReadonlySet<string>): z.ZodTypeAny | null {
+  if (!knownTypes) return null
+  if (setsMatch(knownTypes, CLIENT_TO_SERVER_TYPES)) return clientToServerFrameSchema
+  if (setsMatch(knownTypes, DEVICE_TO_SERVER_TYPES)) return deviceToServerFrameSchema
+  if (setsMatch(knownTypes, SERVER_TO_CLIENT_TYPES)) return serverToClientFrameSchema
+  if (setsMatch(knownTypes, SERVER_TO_DEVICE_TYPES)) return serverToDeviceFrameSchema
+  // 允许调用方传入单向帧集合的子集（如只解特定类型），唯一匹配时同样执行对应方向 Zod 校验
+  const candidates: z.ZodTypeAny[] = []
+  if (isSubset(knownTypes, CLIENT_TO_SERVER_TYPES)) candidates.push(clientToServerFrameSchema)
+  if (isSubset(knownTypes, DEVICE_TO_SERVER_TYPES)) candidates.push(deviceToServerFrameSchema)
+  if (isSubset(knownTypes, SERVER_TO_CLIENT_TYPES)) candidates.push(serverToClientFrameSchema)
+  if (isSubset(knownTypes, SERVER_TO_DEVICE_TYPES)) candidates.push(serverToDeviceFrameSchema)
+  return candidates.length === 1 ? candidates[0] : null
+}
+
 /**
  * 解帧：先硬校验 UTF-8 字节上限再 JSON.parse（防超大载荷 DoS），
  * 随后校验对象形态、`v` 兼容范围、`type` 登记表，并对四条方向自动执行 Zod 运行时字段校验。
@@ -1200,15 +1268,23 @@ function utf8ByteLength(text: string): number {
 export function decodeFrame<T extends FrameBase>(
   raw: unknown,
   knownTypes?: ReadonlySet<string>,
-  maxBytes = MAX_CLOUD_FRAME_BYTES
+  maxBytes?: number
 ): CloudFrameResult<T> {
   if (typeof raw !== 'string') return { ok: false, code: 'invalid-frame', message: 'Frame must be text.' }
+  const effectiveMaxBytes =
+    maxBytes ??
+    (knownTypes && setsMatch(knownTypes, SERVER_TO_CLIENT_TYPES)
+      ? MAX_CLOUD_SNAPSHOT_FRAME_BYTES
+      : MAX_CLOUD_FRAME_BYTES)
   // O(1) 快速路径：字符数 > 上限时 UTF-8 字节数必然超限；字符数 * 3 <= 上限时必然不超限
-  if (raw.length > maxBytes || (raw.length * 3 > maxBytes && utf8ByteLength(raw) > maxBytes)) {
+  if (
+    raw.length > effectiveMaxBytes ||
+    (raw.length * 3 > effectiveMaxBytes && utf8ByteLength(raw) > effectiveMaxBytes)
+  ) {
     return {
       ok: false,
       code: 'invalid-frame',
-      message: `Frame exceeds maximum size of ${maxBytes} bytes.`,
+      message: `Frame exceeds maximum size of ${effectiveMaxBytes} bytes.`,
     }
   }
   let parsed: unknown
@@ -1240,29 +1316,9 @@ export function decodeFrame<T extends FrameBase>(
   if (knownTypes && !knownTypes.has(type)) {
     return { ok: false, code: 'invalid-frame', message: `Unknown frame type "${type}".` }
   }
-  if (knownTypes === CLIENT_TO_SERVER_TYPES) {
-    const validated = clientToServerFrameSchema.safeParse(parsed)
-    if (!validated.success) {
-      return { ok: false, code: 'invalid-frame', message: formatZodIssues(validated.error) }
-    }
-    return { ok: true, frame: validated.data as unknown as T }
-  }
-  if (knownTypes === DEVICE_TO_SERVER_TYPES) {
-    const validated = deviceToServerFrameSchema.safeParse(parsed)
-    if (!validated.success) {
-      return { ok: false, code: 'invalid-frame', message: formatZodIssues(validated.error) }
-    }
-    return { ok: true, frame: validated.data as unknown as T }
-  }
-  if (knownTypes === SERVER_TO_CLIENT_TYPES) {
-    const validated = serverToClientFrameSchema.safeParse(parsed)
-    if (!validated.success) {
-      return { ok: false, code: 'invalid-frame', message: formatZodIssues(validated.error) }
-    }
-    return { ok: true, frame: validated.data as unknown as T }
-  }
-  if (knownTypes === SERVER_TO_DEVICE_TYPES) {
-    const validated = serverToDeviceFrameSchema.safeParse(parsed)
+  const schema = resolveSchemaForKnownTypes(knownTypes)
+  if (schema) {
+    const validated = schema.safeParse(parsed)
     if (!validated.success) {
       return { ok: false, code: 'invalid-frame', message: formatZodIssues(validated.error) }
     }
@@ -1272,19 +1328,23 @@ export function decodeFrame<T extends FrameBase>(
 }
 
 export function parseClientToServerFrame(raw: unknown): CloudFrameResult<ClientToServerFrame> {
-  return decodeFrame<ClientToServerFrame>(raw, CLIENT_TO_SERVER_TYPES)
+  return decodeFrame<ClientToServerFrame>(raw, CLIENT_TO_SERVER_TYPES, MAX_CLOUD_FRAME_BYTES)
 }
 
 export function parseDeviceToServerFrame(raw: unknown): CloudFrameResult<DeviceToServerFrame> {
-  return decodeFrame<DeviceToServerFrame>(raw, DEVICE_TO_SERVER_TYPES)
+  return decodeFrame<DeviceToServerFrame>(raw, DEVICE_TO_SERVER_TYPES, MAX_CLOUD_FRAME_BYTES)
 }
 
 export function parseServerToClientFrame(raw: unknown): CloudFrameResult<ServerToClientFrame> {
-  return decodeFrame<ServerToClientFrame>(raw, SERVER_TO_CLIENT_TYPES)
+  return decodeFrame<ServerToClientFrame>(
+    raw,
+    SERVER_TO_CLIENT_TYPES,
+    MAX_CLOUD_SNAPSHOT_FRAME_BYTES
+  )
 }
 
 export function parseServerToDeviceFrame(raw: unknown): CloudFrameResult<ServerToDeviceFrame> {
-  return decodeFrame<ServerToDeviceFrame>(raw, SERVER_TO_DEVICE_TYPES)
+  return decodeFrame<ServerToDeviceFrame>(raw, SERVER_TO_DEVICE_TYPES, MAX_CLOUD_FRAME_BYTES)
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,6 +1674,8 @@ export interface CloudRoleSummary {
 export interface CloudSnapshot {
   serverVersion: string
   protocol: typeof CLOUD_PROTOCOL_VERSION
+  /** 服务端进程本次启动的唯一标识；重连续传时若不匹配必须回发全量快照 */
+  bootId?: string
   lastSeq: number
   /** 服务端持久化的最后已读游标（F-52 / C-03c） */
   lastReadSeq?: number
@@ -1733,13 +1795,26 @@ export type CloudEvent =
       roles: CloudRoleSummary[]
       at: number
     }
+  /** 指定角色分支回退（retry / edit_resend）后的完整消息列表同步 */
+  | {
+      type: 'role_rewound'
+      roleId: string
+      messages: CloudChatMessage[]
+      at: number
+    }
+  /** 授权列表变更同步（创建 / 消耗额度 / 撤销后实时刷新 UI） */
+  | {
+      type: 'authorizations_updated'
+      authorizations: CloudAuthorizationView[]
+      at: number
+    }
 
 // ---------------------------------------------------------------------------
 // 客户端通道（桌面端 / Web）
 // ---------------------------------------------------------------------------
 
 export type ClientToServerFrame =
-  | ({ type: 'resume'; lastAckSeq: number; capabilities?: string[] } & FrameBase)
+  | ({ type: 'resume'; lastAckSeq: number; bootId?: string; capabilities?: string[] } & FrameBase)
   | ({ type: 'ack'; seq: number } & FrameBase)
   | ({
       type: 'say'
@@ -1814,10 +1889,12 @@ export type DeviceToServerFrame =
        * 在终端掉线期间，终端不知道工单已经结束，不纠正会把“已取消”的活干完。
        */
       runningTasks?: string[]
+      /** 终端上次收到的服务端 bootId（用于检测服务端重启游标失效） */
+      bootId?: string
       /** 终端上报的可协商协议能力（缺失按基础 v1 兼容） */
       capabilities?: string[]
     } & FrameBase)
-  | ({ type: 'resume'; lastAckSeq: number; capabilities?: string[] } & FrameBase)
+  | ({ type: 'resume'; lastAckSeq: number; bootId?: string; capabilities?: string[] } & FrameBase)
   | ({ type: 'ack'; seq: number } & FrameBase)
   | ({ type: 'workspaces'; workspaces: CloudWorkspaceInfo[] } & FrameBase)
   | ({ type: 'heartbeat'; at: number } & FrameBase)
@@ -1885,7 +1962,7 @@ export type ServerToDeviceFrame =
   | ({ type: 'ack'; seq: number } & FrameBase)
   | ({ type: 'task'; seq: number; task: CloudTaskSnapshot } & FrameBase)
   | ({ type: 'task_cancel'; seq: number; taskId: string; reason: string } & FrameBase)
-  | ({ type: 'task_answer'; taskId: string; questionId: string; text: string; at: number } & FrameBase)
+  | ({ type: 'task_answer'; seq?: number; taskId: string; questionId: string; text: string; at: number } & FrameBase)
   | ({ type: 'task_message'; seq: number; taskId: string; text: string; at: number } & FrameBase)
   | ({
       type: 'close_unit'

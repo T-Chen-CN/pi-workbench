@@ -17,6 +17,7 @@ import { promisify } from 'node:util'
 import {
   CLOUD_TASK_HEARTBEAT_MS,
   CLOUD_TOOL_STALL_MS,
+  MAX_CLOUD_FRAME_BYTES,
   computeMcpServerFingerprint,
   type CloudChangedFile,
   type CloudSecretHit,
@@ -40,6 +41,7 @@ import {
   collectTaskDiff,
   redactSecrets,
   scanWorktreeSecrets,
+  sliceUtf8ByBytes,
 } from './task-report.js'
 import { createDesktopCredentialStore } from '../credentials-store.js'
 import { getModelsStore } from '../models-store.js'
@@ -265,6 +267,7 @@ interface TaskAgentManager {
   abort?: (sessionId: string) => Promise<unknown>
   isSessionBusy?: (sessionId: string) => boolean
   steer?: (sessionId: string, text: string) => Promise<unknown>
+  isMcpReadOnlyTool?: (qualifiedName: string) => boolean
   dispose?: () => Promise<unknown>
 }
 
@@ -277,8 +280,10 @@ interface ActiveTask {
   sessionId: string
   /** 创建该工单会话时的 AgentManager 实例，避免热切配置时提前销毁仍在使用的旧 manager */
   manager?: TaskAgentManager
-  /** 同一工单的轮次串行链（初轮与 ask_cloud 回答续轮），防止并发调用 manager.chat */
+  /** 同一工单的轮次串行链（初轮与 ask_cloud 回答/追加指令续轮），防止并发调用 manager.chat */
   turnChain?: Promise<void>
+  /** 单次终态锁：finishDone / finishFailed / cancel / dispose 至多发出一条终态帧 */
+  terminalSent: boolean
   status: CloudTaskStatus
   startedAt: number
   /** 最近一次进度上报时间（节流用） */
@@ -316,7 +321,9 @@ export class CloudTaskRunner {
   private starting = new Map<string, string>()
   /** 按工作单元串行化 worktree 创建与回收，避免并发 start 建重复 worktree */
   private unitLocks = new Map<string, Promise<unknown>>()
-  /** 单设备串行启动锁：确保同一设备并发收到多条 task 帧时严格 FIFO 执行 */
+  /** 按工作单元串行化首轮 chat()，防止同工作树并发写文件，同时不阻塞不同工作单元的启动与 assigned ACK */
+  private unitTurnChains = new Map<string, Promise<void>>()
+  /** 单设备准备阶段串行锁：仅覆盖 worktree 准备、manager 初始化、建会话与首帧 assigned */
   private startChain: Promise<void> = Promise.resolve()
   private units = new Map<string, UnitRecord>()
   private persistedTasks = new Map<string, PersistedTask>()
@@ -394,10 +401,18 @@ export class CloudTaskRunner {
     await writeJsonAtomic(this.unitsFile(), data)
   }
 
+  private persistTasksChain: Promise<void> = Promise.resolve()
+
   private async persistTasks(): Promise<void> {
-    const data: Record<string, PersistedTask> = {}
-    for (const [taskId, record] of this.persistedTasks) data[taskId] = record
-    await writeJsonAtomic(this.tasksFile(), data)
+    const run = this.persistTasksChain
+      .catch(() => undefined)
+      .then(async () => {
+        const data: Record<string, PersistedTask> = {}
+        for (const [taskId, record] of this.persistedTasks) data[taskId] = record
+        await writeJsonAtomic(this.tasksFile(), data)
+      })
+    this.persistTasksChain = run.catch(() => undefined)
+    return run
   }
 
   /** 应用退出前已成功上报 `task_interrupted` 的工单须从台账移除，避免下次启动重复上报 */
@@ -534,6 +549,9 @@ export class CloudTaskRunner {
     const key = `${config.providerId}|${config.modelId}|${config.fingerprint}|${serializeApiOverrides(config.overrides)}|${mcpKey}|${webAccessKey}`
     if (this.manager && this.managerKey === key) return this.manager
 
+    if (this.disposed) {
+      throw new Error('Task runner is disposed')
+    }
     const manager = this.deps.createAgentManager
       ? await this.deps.createAgentManager()
       : await (async () => {
@@ -542,6 +560,10 @@ export class CloudTaskRunner {
           }
           return new AgentManager()
         })()
+    if (this.disposed) {
+      await manager.dispose?.().catch(() => undefined)
+      throw new Error('Task runner is disposed')
+    }
     const agentDir = path.join(this.deps.dataDir, 'agent')
     await fs.mkdir(agentDir, { recursive: true })
     await ensureTaskAgentSettings(agentDir)
@@ -572,6 +594,7 @@ export class CloudTaskRunner {
         createTaskGuardExtension({
           logger: this.deps.logger,
           onBlocked: (info) => this.reportBlocked(info),
+          isReadOnlyMcpTool: (toolName) => manager.isMcpReadOnlyTool?.(toolName) === true,
         }),
         this.createAskCloudExtension(),
       ],
@@ -580,9 +603,17 @@ export class CloudTaskRunner {
       await manager.dispose?.().catch(() => undefined)
       throw new Error(result.error ?? 'failed to initialize the task agent')
     }
+    if (this.disposed) {
+      await manager.dispose?.().catch(() => undefined)
+      throw new Error('Task runner was disposed during initialization')
+    }
     // initialize() 会把默认 16k/20k 的 modelOverrides 写进 settings.json；
     // 必须在初始化后再落一次工单专属 8k/12k 压缩配置并清掉 modelOverrides，确保后续 createSession 生效。
     await ensureTaskAgentSettings(agentDir)
+    if (this.disposed) {
+      await manager.dispose?.().catch(() => undefined)
+      throw new Error('Task runner was disposed during initialization')
+    }
     const previous = this.manager
     this.manager = manager
     this.managerKey = key
@@ -682,7 +713,7 @@ export class CloudTaskRunner {
     const persisted = this.persistedTasks.get(taskId)
     if (persisted) {
       persisted.status = status
-      void this.persistTasks()
+      void this.persistTasks().catch(() => undefined)
     }
     this.deps.onStatus(taskId, status)
   }
@@ -712,24 +743,51 @@ export class CloudTaskRunner {
       this.deps.logger.warn(`[Cloud Task] task ${taskId} is already running`)
       return
     }
-    // 立即登记启动占位并强制走 startChain 串行化（无论 attempt 取何值都不得绕过）
+    // 立即登记启动占位并仅在 startChain 内串行化准备阶段（建 worktree / 初始化 manager / 建会话 / assigned），
+    // 绝不让首轮整场 chat() 阻塞后续工单的 assigned ACK 触发 60s ack-timeout。
     this.starting.set(taskId, spec.workUnitId)
-    const run = this.startChain
+    const prep = this.startChain
       .catch(() => undefined)
-      .then(() => this.runStart(taskId, spec, attempt))
-    this.startChain = run.catch(() => undefined)
-    return run
+      .then(() => this.prepareStart(taskId, spec, attempt))
+    this.startChain = prep.then(
+      () => undefined,
+      () => undefined
+    )
+    const prepared = await prep
+    if (!prepared) return
+    const { task, unit } = prepared
+    // 同一工作单元内的工单必须按 FIFO 串行执行首轮，避免并发写入同一 worktree；不同单元互不阻塞
+    const prevUnitTurn = this.unitTurnChains.get(spec.workUnitId) ?? Promise.resolve()
+    const firstTurn = prevUnitTurn
+      .catch(() => undefined)
+      .then(() => this.runInitialTurn(task, spec, unit.worktreePath))
+    const unitTail = firstTurn.then(
+      () => undefined,
+      () => undefined
+    )
+    this.unitTurnChains.set(spec.workUnitId, unitTail)
+    void unitTail.then(() => {
+      if (this.unitTurnChains.get(spec.workUnitId) === unitTail) {
+        this.unitTurnChains.delete(spec.workUnitId)
+      }
+    })
+    task.turnChain = unitTail
+    await firstTurn
   }
 
-  private async runStart(taskId: string, spec: CloudTaskSpec, attempt: number): Promise<void> {
+  private async prepareStart(
+    taskId: string,
+    spec: CloudTaskSpec,
+    attempt: number
+  ): Promise<{ task: ActiveTask; unit: UnitRecord } | null> {
     if (this.disposed) {
       this.starting.delete(taskId)
-      return
+      return null
     }
     if (this.cancelRequested.has(taskId)) {
       this.starting.delete(taskId)
       this.cancelRequested.delete(taskId)
-      return
+      return null
     }
     try {
       // 先回一张 `assigned`：云端 `queued` 表示“已生成、终端未 ack”，而下面建工作树、建会话都可能失败。
@@ -743,7 +801,7 @@ export class CloudTaskRunner {
         // 必须先释放 starting 占位再发终态帧，否则云端立刻回发的 close_unit 会被误判为 task-running（P-09）
         this.starting.delete(taskId)
         this.deps.onInterrupted(taskId, 'user-cancel', clean)
-        return
+        return null
       }
       if (!worktree.ok || !worktree.record) {
         if (worktree.record) {
@@ -752,12 +810,12 @@ export class CloudTaskRunner {
             worktree.error ?? 'Unable to prepare the worktree',
             worktree.record.worktreePath
           )
-          return
+          return null
         }
         // 树都没建起来（或守卫安装失败已即时释放）：云端那个单元没有 worktree 可收，按「干净」报一次让它能收口
         this.starting.delete(taskId)
-        this.deps.onFailed(taskId, worktree.error ?? 'Unable to prepare the worktree', undefined, true)
-        return
+        this.emitFailed(taskId, worktree.error ?? 'Unable to prepare the worktree', undefined, true)
+        return null
       }
       const unit = worktree.record
       this.deps.onWorktree(taskId, spec.workUnitId, unit.worktreePath, unit.branch ?? undefined)
@@ -768,14 +826,14 @@ export class CloudTaskRunner {
       } catch (error) {
         if (this.disposed) {
           this.starting.delete(taskId)
-          return
+          return null
         }
         if (this.cancelRequested.has(taskId)) {
           this.cancelRequested.delete(taskId)
           const clean = await this.isWorktreeClean(unit.worktreePath)
           this.starting.delete(taskId)
           this.deps.onInterrupted(taskId, 'user-cancel', clean)
-          return
+          return null
         }
         // 在 startChain 内部原地重试一次（例如用户刚在设置里填好 Key），既持有 starting 占位也不绕过串行链
         const refreshed =
@@ -784,19 +842,19 @@ export class CloudTaskRunner {
             : null
         if (this.disposed) {
           this.starting.delete(taskId)
-          return
+          return null
         }
         if (this.cancelRequested.has(taskId)) {
           this.cancelRequested.delete(taskId)
           const clean = await this.isWorktreeClean(unit.worktreePath)
           this.starting.delete(taskId)
           this.deps.onInterrupted(taskId, 'user-cancel', clean)
-          return
+          return null
         }
         if (!refreshed) {
           // 准备阶段就失败（未配 Key 最常见）：必须带上 worktreeClean，否则云端不会回收这棵树
           await this.failWithWorktree(taskId, error instanceof Error ? error.message : String(error), unit.worktreePath)
-          return
+          return null
         }
         manager = refreshed
       }
@@ -805,7 +863,7 @@ export class CloudTaskRunner {
         const clean = await this.isWorktreeClean(unit.worktreePath)
         this.starting.delete(taskId)
         this.deps.onInterrupted(taskId, 'user-cancel', clean)
-        return
+        return null
       }
 
       let sessionId = ''
@@ -820,16 +878,16 @@ export class CloudTaskRunner {
             String(created.error ?? 'Unable to create a task session'),
             unit.worktreePath
           )
-          return
+          return null
         }
         sessionId = String(created?.session?.id ?? created?.sessionId ?? created?.id ?? '')
       } catch (error) {
         await this.failWithWorktree(taskId, error instanceof Error ? error.message : String(error), unit.worktreePath)
-        return
+        return null
       }
       if (!sessionId) {
         await this.failWithWorktree(taskId, 'Unable to create a task session', unit.worktreePath)
-        return
+        return null
       }
 
       if (this.cancelRequested.has(taskId)) {
@@ -838,7 +896,7 @@ export class CloudTaskRunner {
         const clean = await this.isWorktreeClean(unit.worktreePath)
         this.starting.delete(taskId)
         this.deps.onInterrupted(taskId, 'user-cancel', clean)
-        return
+        return null
       }
 
       const task: ActiveTask = {
@@ -849,6 +907,7 @@ export class CloudTaskRunner {
         worktreePath: unit.worktreePath,
         sessionId,
         manager,
+        terminalSent: false,
         status: 'assigned',
         startedAt: this.now(),
         lastMilestoneAt: 0,
@@ -878,16 +937,24 @@ export class CloudTaskRunner {
         this.deps.logger.warn('[Cloud Task] failed to subscribe trace:', error)
       }
 
-      this.setStatus(taskId, 'running')
-      this.startTaskWatchdogs(task)
-      this.emitMilestone(taskId, { kind: 'accepted', text: '已接单，开始执行', at: this.now() })
-
-      const firstTurn = this.runTurn(task, spec, buildTaskPrompt(spec, unit.worktreePath))
-      task.turnChain = firstTurn.catch(() => undefined)
-      await firstTurn
+      return { task, unit }
     } finally {
       this.starting.delete(taskId)
     }
+  }
+
+  private async runInitialTurn(
+    task: ActiveTask,
+    spec: CloudTaskSpec,
+    worktreePath: string
+  ): Promise<void> {
+    if (this.disposed || task.terminalSent || !this.active.has(task.id) || this.cancelRequested.has(task.id)) {
+      return
+    }
+    this.setStatus(task.id, 'running')
+    this.startTaskWatchdogs(task)
+    this.emitMilestone(task.id, { kind: 'accepted', text: '已接单，开始执行', at: this.now() })
+    await this.runTurn(task, spec, buildTaskPrompt(spec, worktreePath))
   }
 
   /**
@@ -902,7 +969,7 @@ export class CloudTaskRunner {
     let changedFiles: CloudChangedFile[] = []
     let clean = true
     try {
-      const output = await this.git(worktreePath, ['status', '--porcelain'])
+      const output = await this.git(worktreePath, ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'])
       changedFiles = annotateChangedFiles(parsePorcelainChangedFiles(output))
       clean = changedFiles.length === 0
     } catch {
@@ -912,12 +979,34 @@ export class CloudTaskRunner {
     const secretHits = clean ? [] : await scanWorktreeSecrets(undefined, worktreePath).catch(() => [])
     // 必须先释放 starting 占位再发 task_failed，否则云端立刻回发 close_unit 会被 closeUnit 误判为 task-running（P-09）
     this.starting.delete(taskId)
-    this.deps.onFailed(
+    this.emitFailed(
       taskId,
-      error,
+      redactSecrets(error),
       changedFiles,
       clean,
       secretHits.length > 0 ? secretHits : undefined
+    )
+  }
+
+  private emitFailed(
+    taskId: string,
+    error: string,
+    changedFiles?: CloudChangedFile[],
+    worktreeClean?: boolean,
+    secretHits?: CloudSecretHit[]
+  ): void {
+    const trimmed = trimTaskFailedToFrameBudget(taskId, {
+      error,
+      changedFiles,
+      worktreeClean,
+      secretHits,
+    })
+    this.deps.onFailed(
+      taskId,
+      trimmed.error,
+      trimmed.changedFiles,
+      trimmed.worktreeClean,
+      trimmed.secretHits
     )
   }
 
@@ -1089,6 +1178,9 @@ export class CloudTaskRunner {
     spec: CloudTaskSpec,
     outcome: TaskChatOutcome | undefined
   ): Promise<void> {
+    if (task.terminalSent || !this.active.has(task.id)) return
+    task.terminalSent = true
+    this.stopTaskWatchdogs(task)
     const changedFiles = await this.collectChangedFiles(task)
     // F-19a：干净 = 什么都没留下来，服务端可以自动回收（脏树则保留等用户）
     const worktreeClean = await this.isWorktreeClean(task.worktreePath)
@@ -1127,17 +1219,18 @@ export class CloudTaskRunner {
     } else if (spec.commit && !commit) {
       result.notes = '本单要求提交，但工作树里没有新提交'
     }
-    this.stopTaskWatchdogs(task)
     this.releaseTaskSession(task)
     this.active.delete(task.id)
     this.disposeUnusedRetiredManagers()
     this.cancelRequested.delete(task.id)
     this.persistedTasks.delete(task.id)
     await this.persistTasks()
-    this.deps.onResult(task.id, result)
+    this.deps.onResult(task.id, trimTaskResultToFrameBudget(task.id, result))
   }
 
   private async finishFailed(task: ActiveTask, error: string): Promise<void> {
+    if (task.terminalSent || !this.active.has(task.id)) return
+    task.terminalSent = true
     this.stopTaskWatchdogs(task)
     this.releaseTaskSession(task)
     const changedFiles = await this.collectChangedFiles(task).catch(() => [] as CloudChangedFile[])
@@ -1151,7 +1244,7 @@ export class CloudTaskRunner {
     this.cancelRequested.delete(task.id)
     this.persistedTasks.delete(task.id)
     await this.persistTasks().catch(() => undefined)
-    this.deps.onFailed(
+    this.emitFailed(
       task.id,
       redactSecrets(error),
       changedFiles,
@@ -1193,11 +1286,29 @@ export class CloudTaskRunner {
     return this.withUnitLock(unitId, async () => {
       const record = this.units.get(unitId)
       for (const task of this.active.values()) {
-        // 云端已拦过；终端再兜一次，绝不在工单还在写文件时回收
-        if (task.unitId === unitId) return { ok: false, error: 'task-running' }
+        // 云端已拦过；终端再兜一次，同时必须回发 unit_closed(error: 'task-running') 解除云端 closeRequestedAt 挂起
+        if (task.unitId === unitId) {
+          this.deps.onUnitClosed(unitId, {
+            removed: false,
+            dirty: false,
+            worktreePath: record?.worktreePath,
+            branch: record?.branch ?? undefined,
+            error: 'task-running',
+          })
+          return { ok: false, error: 'task-running' }
+        }
       }
       for (const startingUnitId of this.starting.values()) {
-        if (startingUnitId === unitId) return { ok: false, error: 'task-running' }
+        if (startingUnitId === unitId) {
+          this.deps.onUnitClosed(unitId, {
+            removed: false,
+            dirty: false,
+            worktreePath: record?.worktreePath,
+            branch: record?.branch ?? undefined,
+            error: 'task-running',
+          })
+          return { ok: false, error: 'task-running' }
+        }
       }
       if (!record) {
         // 没有台账（已回收 / 从未建树）：告知云端可以收口
@@ -1222,8 +1333,20 @@ export class CloudTaskRunner {
       try {
         // 脏树那一次 `release()` 已经把绑定删了（但树留着）：不重挂的话第二次 `release()`
         // 只会看到“没有绑定”直接返回成功，我们会错报“已回收”而磁盘上树还在。
+        // 必须校验 bind() 返回值与 hasBinding()，否则重挂失败时继续 release 会误删台账遗留孤儿 worktree。
         if (!coordinator.hasBinding(binding) && existsSync(record.worktreePath)) {
-          await coordinator.bind(binding, record.worktreePath)
+          const rebound = await coordinator.bind(binding, record.worktreePath)
+          if (!rebound.success || !coordinator.hasBinding(binding)) {
+            const message = rebound.error ?? 'Unable to rebind worktree before release'
+            this.deps.onUnitClosed(unitId, {
+              removed: false,
+              dirty: false,
+              worktreePath: record.worktreePath,
+              branch: record.branch ?? undefined,
+              error: message,
+            })
+            return { ok: false, error: message }
+          }
         }
         released = await coordinator.release(binding)
       } catch (error) {
@@ -1240,9 +1363,15 @@ export class CloudTaskRunner {
 
       const dirty = released.dirty === true
       const removed = released.removed === true
-      const settled = released.success !== false
-      // 只有“真处理掉了”（已删 / 目录本就不在 / 本来就脏）才删台账：
-      // 删树失败时保留台账，否则下次同 unitId 会再建一棵、旧树变孤儿
+      const targetPath = released.worktreePath ?? record.worktreePath
+      // 若协调器返回 success 但既未删树、也不脏且目录仍在磁盘上（例如 managed=false 或仍被其它会话占用），
+      // 绝不能删除台账，否则会丢失跟踪并遗留孤儿目录。
+      const retainedUnmanaged =
+        released.success !== false && !dirty && !removed && existsSync(targetPath)
+      const settled = released.success !== false && !retainedUnmanaged
+      const errorMessage = settled
+        ? undefined
+        : released.error ?? 'Worktree could not be removed (unmanaged or still in use)'
       if (settled && !dirty) {
         this.units.delete(unitId)
         await this.persistUnits().catch(() => undefined)
@@ -1250,11 +1379,11 @@ export class CloudTaskRunner {
       this.deps.onUnitClosed(unitId, {
         removed,
         dirty,
-        worktreePath: released.worktreePath ?? record.worktreePath,
+        worktreePath: targetPath,
         branch: record.branch ?? undefined,
-        error: settled ? undefined : released.error,
+        error: errorMessage,
       })
-      return { ok: settled, error: released.error }
+      return { ok: settled, error: errorMessage }
     })
   }
 
@@ -1263,22 +1392,39 @@ export class CloudTaskRunner {
    * 覆盖“设备离线被取消 / 进程被杀，没来得及报 worktreeClean”的单元。
    */
   async sweepUnits(): Promise<void> {
-    for (const [unitId, record] of [...this.units]) {
-      if (!existsSync(record.worktreePath)) {
-        // 工作树已经不在了：丢台账，让云端能收口
-        this.units.delete(unitId)
-        this.deps.onUnitClosed(unitId, {
-          removed: false,
-          dirty: false,
-          worktreePath: record.worktreePath,
-          branch: record.branch ?? undefined,
-        })
-        continue
-      }
-      const clean = await this.isWorktreeClean(record.worktreePath)
-      this.deps.onUnitState(unitId, { clean, worktreePath: record.worktreePath })
+    let unitsMutated = false
+    for (const unitId of [...this.units.keys()]) {
+      if (this.disposed) break
+      await this.withUnitLock(unitId, async () => {
+        if (this.disposed) return
+        const record = this.units.get(unitId)
+        if (!record) return
+        // 正在启动或执行中的单元跳过巡检，避免把活跃中的工作树错报给云端触发回收竞态
+        for (const task of this.active.values()) {
+          if (task.unitId === unitId) return
+        }
+        for (const startingUnitId of this.starting.values()) {
+          if (startingUnitId === unitId) return
+        }
+        if (!existsSync(record.worktreePath)) {
+          // 工作树已经不在了：丢台账，让云端能收口
+          this.units.delete(unitId)
+          unitsMutated = true
+          this.deps.onUnitClosed(unitId, {
+            removed: false,
+            dirty: false,
+            worktreePath: record.worktreePath,
+            branch: record.branch ?? undefined,
+          })
+          return
+        }
+        const clean = await this.isWorktreeClean(record.worktreePath)
+        this.deps.onUnitState(unitId, { clean, worktreePath: record.worktreePath })
+      })
     }
-    await this.persistUnits().catch(() => undefined)
+    if (unitsMutated) {
+      await this.persistUnits().catch(() => undefined)
+    }
   }
 
   private async collectChangedFiles(task: ActiveTask): Promise<CloudChangedFile[]> {
@@ -1301,13 +1447,15 @@ export class CloudTaskRunner {
   async cancel(taskId: string, reason = 'user-cancel'): Promise<boolean> {
     const task = this.active.get(taskId)
     if (!task) {
-      // 工单尚在准备阶段（建 worktree / 建会话）：登记取消标记，由 runStart 在下一个检查点结算
+      // 工单尚在准备阶段（建 worktree / 建会话）：登记取消标记，由 prepareStart 在下一个检查点结算
       if (this.starting.has(taskId)) {
         this.cancelRequested.add(taskId)
         return true
       }
       return false
     }
+    if (task.terminalSent) return false
+    task.terminalSent = true
     this.cancelRequested.add(taskId)
     try {
       await this.taskManager(task)?.abort?.(task.sessionId)
@@ -1329,7 +1477,7 @@ export class CloudTaskRunner {
   /** 用户回答 `ask_cloud` 的问题：校验等待状态并按工单串行链续跑，防止重放帧并发调 chat */
   async answer(taskId: string, text: string, questionId?: string): Promise<boolean> {
     const task = this.active.get(taskId)
-    if (!task) return false
+    if (!task || task.terminalSent) return false
     if (!task.awaitingAnswer) return false
     if (task.questionId && questionId && task.questionId !== questionId) return false
     // 必须在任何 await 之前同步消费 awaitingAnswer，阻止重复到达的 task_answer 并发调用 manager.chat()
@@ -1346,7 +1494,7 @@ export class CloudTaskRunner {
   }
 
   private async runAnswerTurn(task: ActiveTask, text: string): Promise<boolean> {
-    if (this.disposed || !this.active.has(task.id) || this.cancelRequested.has(task.id)) {
+    if (this.disposed || task.terminalSent || !this.active.has(task.id) || this.cancelRequested.has(task.id)) {
       return false
     }
     this.setStatus(task.id, 'running')
@@ -1361,7 +1509,7 @@ export class CloudTaskRunner {
         task.sessionId,
         `用户的回答（针对上一个问题）：\n\n${text.trim()}\n\n请继续执行工单。`
       )
-      if (this.cancelRequested.has(task.id)) {
+      if (task.terminalSent || this.cancelRequested.has(task.id)) {
         this.cancelRequested.delete(task.id)
         return false
       }
@@ -1374,7 +1522,7 @@ export class CloudTaskRunner {
       await this.finishDone(task, task.spec, outcome)
       return true
     } catch (error) {
-      if (this.cancelRequested.has(task.id)) {
+      if (task.terminalSent || this.cancelRequested.has(task.id)) {
         this.cancelRequested.delete(task.id)
         return false
       }
@@ -1383,12 +1531,15 @@ export class CloudTaskRunner {
     }
   }
 
-  /** 插话：不结束本轮，按 steer 注入，并回送一条确认里程碑（C-03d） */
+  /** 插话：运行中按 steer 注入；等待回答态委托 answer() 避免 awaitingAnswer 卡死；空闲或 steer 失败则串行到 turnChain */
   async message(taskId: string, text: string): Promise<boolean> {
     const task = this.active.get(taskId)
-    if (!task) return false
+    if (!task || task.terminalSent) return false
     const manager = this.taskManager(task)
     if (!manager) return false
+    if (task.awaitingAnswer) {
+      return this.answer(taskId, text)
+    }
     const preview = redactSecrets(text).trim().replace(/\s+/g, ' ').slice(0, 80)
     if (preview) {
       this.emitMilestone(task.id, {
@@ -1397,29 +1548,61 @@ export class CloudTaskRunner {
         at: this.now(),
       })
     }
-    const busy = Boolean(manager?.isSessionBusy?.(task.sessionId))
-    try {
-      if (busy) {
-        await manager.steer?.(task.sessionId, text)
-      } else {
-        const outcome = await manager.chat(task.sessionId, text)
-        if (this.cancelRequested.has(task.id)) {
-          this.cancelRequested.delete(task.id)
-          return false
-        }
-        if (task.awaitingAnswer) return true
-        if (outcome && outcome.success === false) {
-          await this.finishFailed(task, outcome.error ?? 'task turn failed')
-          return false
-        }
-        await this.finishDone(task, task.spec, outcome)
+    const busy = Boolean(manager.isSessionBusy?.(task.sessionId))
+    if (busy && typeof manager.steer === 'function') {
+      try {
+        await manager.steer(task.sessionId, text)
+        return true
+      } catch (error) {
+        this.deps.logger.warn('[Cloud Task] steer failed, falling back to queued turn:', error)
+        if (this.disposed || task.terminalSent || !this.active.has(task.id)) return false
       }
+    }
+    const run = (task.turnChain ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => this.runFollowUpTurn(task, text))
+    task.turnChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
+  private async runFollowUpTurn(task: ActiveTask, text: string): Promise<boolean> {
+    if (this.disposed || task.terminalSent || !this.active.has(task.id) || this.cancelRequested.has(task.id)) {
+      return false
+    }
+    // 排队期间若前轮刚进入 waiting_human，追加消息必须消费 awaitingAnswer 并切回 running
+    if (task.awaitingAnswer) {
+      task.awaitingAnswer = false
+      task.questionId = undefined
+      this.setStatus(task.id, 'running')
+      this.startTaskWatchdogs(task)
+    }
+    const manager = this.taskManager(task)
+    if (!manager) {
+      await this.finishFailed(task, 'Task agent manager is not initialized')
+      return false
+    }
+    try {
+      const outcome = await manager.chat(task.sessionId, text)
+      if (task.terminalSent || this.cancelRequested.has(task.id)) {
+        this.cancelRequested.delete(task.id)
+        return false
+      }
+      if (task.awaitingAnswer) return true
+      if (outcome && outcome.success === false) {
+        await this.finishFailed(task, outcome.error ?? 'task turn failed')
+        return false
+      }
+      await this.finishDone(task, task.spec, outcome)
       return true
     } catch (error) {
-      this.deps.logger.warn('[Cloud Task] steer/message failed:', error)
-      if (!busy && this.active.has(task.id)) {
-        await this.finishFailed(task, error instanceof Error ? error.message : String(error))
+      if (task.terminalSent || this.cancelRequested.has(task.id)) {
+        this.cancelRequested.delete(task.id)
+        return false
       }
+      await this.finishFailed(task, error instanceof Error ? error.message : String(error))
       return false
     }
   }
@@ -1428,10 +1611,20 @@ export class CloudTaskRunner {
     return this.active.has(taskId)
   }
 
+  hasActiveTasks(): boolean {
+    return this.active.size > 0 || this.starting.size > 0
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
-    for (const task of [...this.active.values()]) {
+    const snapshot = [...this.active.values()]
+    for (const task of snapshot) {
+      task.terminalSent = true
       this.stopTaskWatchdogs(task)
+    }
+    this.active.clear()
+    this.cancelRequested.clear()
+    for (const task of snapshot) {
       // 必须先 abort 再 closeSession：先关闭会话会导致 abort 找不到会话而无法终止在途请求
       try {
         await this.taskManager(task)?.abort?.(task.sessionId)
@@ -1440,15 +1633,11 @@ export class CloudTaskRunner {
       }
       this.releaseTaskSession(task)
     }
-    this.active.clear()
-    this.cancelRequested.clear()
     const managersToDispose = new Set<TaskAgentManager>(this.retiredManagers)
     if (this.manager) managersToDispose.add(this.manager)
     this.retiredManagers.clear()
     this.manager = null
-    for (const mgr of managersToDispose) {
-      await mgr?.dispose?.().catch(() => undefined)
-    }
+    await Promise.allSettled([...managersToDispose].map((mgr) => mgr?.dispose?.()))
   }
 }
 
@@ -1517,13 +1706,25 @@ function serializeMcpServersKey(
   return JSON.stringify({ cwd: worktreePath ?? '', entries })
 }
 
+/** 解析 porcelain 路径（兼容重命名/复制 `old -> new` 与带引号路径），并归一化去除前导 `./` */
+function parsePorcelainPath(status: string, rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return ''
+  let target = trimmed
+  if ((status.includes('R') || status.includes('C')) && trimmed.includes(' -> ')) {
+    const idx = trimmed.lastIndexOf(' -> ')
+    if (idx >= 0) target = trimmed.slice(idx + 4).trim()
+  }
+  return normalizeCloudPath(target)
+}
+
 /** 仅按 porcelain 前两位状态码判定文件改动类型，绝不对文件名本身做 includes('D') */
 function parsePorcelainChangedFiles(output: string): CloudChangedFile[] {
   const result: CloudChangedFile[] = []
   for (const line of output.split(/\r?\n/)) {
     if (!line.trim()) continue
     const status = line.slice(0, 2)
-    const filePath = line.slice(3).trim().replace(/^"|"$/g, '').replace(/\\/g, '/')
+    const filePath = parsePorcelainPath(status, line.slice(3))
     if (!filePath) continue
     const kind: CloudChangedFile['kind'] =
       status.trim() === '??'
@@ -1583,6 +1784,113 @@ function extractWriteOrEditPath(event: TaskTraceEvent | null | undefined): strin
   return unquoted
 }
 
+const TASK_FRAME_SAFE_BUDGET_BYTES = MAX_CLOUD_FRAME_BYTES - 16 * 1024
+
+/** 按 512 KiB WS 帧预算裁剪 `task_result` 载荷（优先缩 diff → 裁剪列表 → 截断总结），防止超大结果被云端断链丢弃 */
+export function trimTaskResultToFrameBudget(
+  taskId: string,
+  input: CloudTaskResult,
+  maxBytes = TASK_FRAME_SAFE_BUDGET_BYTES
+): CloudTaskResult {
+  const result: CloudTaskResult = {
+    ...input,
+    changedFiles: [...input.changedFiles],
+    ...(input.secretHits ? { secretHits: [...input.secretHits] } : {}),
+    ...(input.diff ? { diff: { ...input.diff } } : {}),
+  }
+  const measure = (): number =>
+    Buffer.byteLength(
+      JSON.stringify({ v: 1, type: 'task_result', taskId, result, at: Date.now() }),
+      'utf8'
+    )
+  if (measure() <= maxBytes) return result
+
+  if (result.diff) {
+    const excess = measure() - maxBytes
+    const currentExcerptBytes = Buffer.byteLength(result.diff.excerpt, 'utf8')
+    const notice = '\n... [trimmed to fit cloud frame limit]'
+    const targetBytes = currentExcerptBytes - excess - Buffer.byteLength(notice, 'utf8') - 512
+    if (targetBytes >= 512) {
+      result.diff = {
+        ...result.diff,
+        excerpt: sliceUtf8ByBytes(result.diff.excerpt, targetBytes) + notice,
+        truncated: true,
+      }
+    } else {
+      delete result.diff
+    }
+  }
+  if (measure() <= maxBytes) return result
+
+  if (result.changedFiles.length > 50) {
+    result.changedFiles = result.changedFiles.slice(0, 50)
+  }
+  if (result.secretHits && result.secretHits.length > 20) {
+    result.secretHits = result.secretHits.slice(0, 20)
+  }
+  if (measure() <= maxBytes) return result
+
+  if (result.changedFiles.length > 20) {
+    result.changedFiles = result.changedFiles.slice(0, 20)
+  }
+  if (measure() <= maxBytes) return result
+
+  const excess = measure() - maxBytes
+  const suffix = '\n… [truncated to fit cloud frame limit]'
+  const summaryBytes = Buffer.byteLength(result.summary, 'utf8')
+  const allowedSummaryBytes = Math.max(
+    128,
+    summaryBytes - excess - Buffer.byteLength(suffix, 'utf8') - 256
+  )
+  result.summary = sliceUtf8ByBytes(result.summary, allowedSummaryBytes) + suffix
+  return result
+}
+
+/** 按 512 KiB WS 帧预算裁剪 `task_failed` 载荷 */
+export function trimTaskFailedToFrameBudget(
+  taskId: string,
+  input: {
+    error: string
+    changedFiles?: CloudChangedFile[]
+    worktreeClean?: boolean
+    secretHits?: CloudSecretHit[]
+  },
+  maxBytes = TASK_FRAME_SAFE_BUDGET_BYTES
+): {
+  error: string
+  changedFiles?: CloudChangedFile[]
+  worktreeClean?: boolean
+  secretHits?: CloudSecretHit[]
+} {
+  const payload = {
+    error: input.error,
+    ...(input.changedFiles ? { changedFiles: [...input.changedFiles] } : {}),
+    ...(input.worktreeClean !== undefined ? { worktreeClean: input.worktreeClean } : {}),
+    ...(input.secretHits ? { secretHits: [...input.secretHits] } : {}),
+  }
+  const measure = (): number =>
+    Buffer.byteLength(
+      JSON.stringify({ v: 1, type: 'task_failed', taskId, ...payload, at: Date.now() }),
+      'utf8'
+    )
+  if (measure() <= maxBytes) return payload
+  if (payload.changedFiles && payload.changedFiles.length > 20) {
+    payload.changedFiles = payload.changedFiles.slice(0, 20)
+  }
+  if (payload.secretHits && payload.secretHits.length > 20) {
+    payload.secretHits = payload.secretHits.slice(0, 20)
+  }
+  if (measure() <= maxBytes) return payload
+  const suffix = '… [truncated]'
+  const excess = measure() - maxBytes
+  const allowed = Math.max(
+    256,
+    Buffer.byteLength(payload.error, 'utf8') - excess - Buffer.byteLength(suffix, 'utf8') - 256
+  )
+  payload.error = sliceUtf8ByBytes(payload.error, allowed) + suffix
+  return payload
+}
+
 /** 给测试用的纯函数版本（压缩参数写入、porcelain 解析与工具路径提取） */
 export const taskRunnerInternals = {
   ensureTaskAgentSettings,
@@ -1590,10 +1898,12 @@ export const taskRunnerInternals = {
   parsePorcelainChangedFiles,
   extractWriteOrEditPath,
   serializeApiOverrides,
+  trimTaskResultToFrameBudget,
+  trimTaskFailedToFrameBudget,
 }
 
 function normalizeCloudPath(value: string): string {
-  return value.replace(/\\/g, '/').replace(/^"|"$/g, '')
+  return value.replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 }
 
 const WINDOWS_DRIVE_PATH = /^([A-Za-z]):[\\/]/
@@ -1644,23 +1954,24 @@ export async function collectTaskChangedFiles(
     }).then((result) => result.stdout)
 
   try {
-    const output = await run(['status', '--porcelain'])
-    for (const line of output.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const status = line.slice(0, 2).trim()
-      const filePath = normalizeCloudPath(line.slice(3).trim())
-      if (!filePath) continue
-      const kind: CloudChangedFile['kind'] =
-        status === '??' ? 'added' : status.includes('D') ? 'deleted' : status.includes('R') ? 'renamed' : 'modified'
-      files.set(filePath, { path: filePath, kind })
+    // 禁用八进制路径转义并展开未跟踪目录，避免中文路径乱码或新目录漏列文件
+    const output = await run(['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'])
+    for (const item of parsePorcelainChangedFiles(output)) {
+      files.set(item.path, item)
     }
   } catch {
     // git 不可用：退回工具轨迹里记到的路径
   }
 
-  if (base) {
+  if (base && !base.trim().startsWith('-')) {
     try {
-      const output = await run(['diff', '--name-status', `${base}...HEAD`])
+      const output = await run([
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--name-status',
+        `${base.trim()}...HEAD`,
+      ])
       for (const line of output.split(/\r?\n/)) {
         const [code, ...rest] = line.split('\t')
         if (!code || rest.length === 0) continue

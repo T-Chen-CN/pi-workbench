@@ -27,7 +27,6 @@ export interface BrowserPushController {
   permission: 'default' | 'granted' | 'denied' | 'unsupported'
   subscribed: boolean
   busy: boolean
-  isIosBrowserNotStandalone?: boolean
   error?: string
   onSubscribe: () => Promise<void>
   onUnsubscribe: () => Promise<void>
@@ -363,7 +362,12 @@ export const CloudNotificationSettings: React.FC<CloudNotificationSettingsProps>
         )}
 
         <div className="flex items-center gap-3 pt-1">
-          <Button variant="primary" size="sm" disabled={saving} onClick={() => void save()}>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={saving || loading || !config}
+            onClick={() => void save()}
+          >
             {saving ? <Spinner size={13} /> : null}
             {t('cloudNotificationsSave')}
           </Button>

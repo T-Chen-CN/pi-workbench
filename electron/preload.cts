@@ -154,11 +154,12 @@ const electronAPI: ElectronAPIContract = {
     content?: string
     tags?: string[]
     pinned?: boolean
+    roleId?: string | null
   }) => invoke('cloud:updateMemory', input),
   cloudDeleteMemory: (id: string) => invoke('cloud:deleteMemory', id),
   cloudSaveDoc: (input: { name: 'AGENTS.md' | 'SOUL.md'; content: string }) =>
     invoke('cloud:saveDoc', input),
-  cloudRunDream: (roleId?: string) => invoke('cloud:runDream', roleId),
+  cloudRunDream: (roleId?: string | null) => invoke('cloud:runDream', roleId),
   cloudMcpList: () => invoke('cloud:mcp:list'),
   cloudMcpSave: (input: McpServerSaveInput) => invoke('cloud:mcp:save', input),
   cloudMcpDelete: (id: string) => invoke('cloud:mcp:delete', id),
@@ -218,7 +219,7 @@ const electronAPI: ElectronAPIContract = {
   cloudRolesList: (options?: { includeArchived?: boolean }) =>
     invoke('cloud:roles:list', options),
   cloudRolesCreate: (input: CloudRoleSaveInputContract) => invoke('cloud:roles:create', input),
-  cloudRolesUpdate: (input: CloudRoleSaveInputContract & { id: string }) =>
+  cloudRolesUpdate: (input: Partial<CloudRoleSaveInputContract> & { id: string }) =>
     invoke('cloud:roles:update', input),
   cloudRolesDelete: (input: { id: string; deleteMemories?: boolean }) =>
     invoke('cloud:roles:delete', input),

@@ -31,10 +31,10 @@ export const SENSITIVE_ENV_EXACT_KEYS = new Set<string>([
   'AWS_SESSION_TOKEN',
 ])
 
-export const SENSITIVE_ENV_PREFIXES = ['PI_WORKBENCH_', 'PI_CODING_AGENT_'] as const
+export const SENSITIVE_ENV_PREFIXES = ['PI_WORKBENCH_', 'PI_CODING_AGENT_', 'PI_CLOUD_'] as const
 
 export const SENSITIVE_ENV_PATTERN =
-  /^(?:.*_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY))$/i
+  /^(?:.*_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|ENC_KEY|COOKIE_SECRET|SETUP_TOKEN|SIGNING_KEY))$/i
 
 export function isSensitiveEnvKey(key: string): boolean {
   const upper = key.toUpperCase()

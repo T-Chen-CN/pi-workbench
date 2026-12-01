@@ -11,6 +11,7 @@ import {
   CLOUD_PROTOCOL_CAPABILITIES,
   CLOUD_PROTOCOL_VERSION,
   CLOUD_WS_PATHS,
+  MAX_CLOUD_FRAME_BYTES,
   type CloudChangedFile,
   type CloudTaskSpec,
   type DeviceToServerFrame,
@@ -100,6 +101,7 @@ export class DeviceAgent {
   private handshaking = false
   private stopped = false
   private durableStop = false
+  private connectEpoch = 0
   private state: DeviceLinkState = { status: 'unlinked', pending: 0 }
   /** 未完成的工单：断线重连后要重新对齐状态 */
   private running = new Set<string>()
@@ -182,6 +184,10 @@ export class DeviceAgent {
     return { ...this.state, pending: this.outbox.length }
   }
 
+  hasActiveTasks(): boolean {
+    return this.running.size > 0 || this.runner.hasActiveTasks()
+  }
+
   /** 启动：先清理旧连接/定时器 → 读回凭据 → 恢复上次未完成工单 → 连接 */
   async start(): Promise<void> {
     this.stopped = false
@@ -189,6 +195,7 @@ export class DeviceAgent {
     this.clearTimers()
     this.closeCurrentSocket()
     this.reconnectDelay = RECONNECT_MIN_MS
+    this.running.clear()
 
     const nextLink = readCloudLink()
     // 切换云端或重新配对为新设备时，清空旧连接的未发队列与游标，避免串发给新云端
@@ -223,20 +230,37 @@ export class DeviceAgent {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.connectEpoch += 1
     this.clearTimers()
     this.closeCurrentSocket()
+    this.running.clear()
     await this.runner.dispose()
+  }
+
+  /**
+   * 退出收尾：先冻结重连/心跳，再并发执行“发送 task_interrupted + flush 队列”与“中止在途会话并释放执行器”，
+   * 最后关闭 socket，确保在主进程 1.7s 退出预算内不因串行 flush 饿死 runner.dispose()。
+   */
+  async shutdown(flushBudgetMs = 1_000): Promise<void> {
+    this.stopped = true
+    this.connectEpoch += 1
+    this.clearTimers()
+    await Promise.allSettled([this.interruptRunning(flushBudgetMs), this.runner.dispose()])
+    this.running.clear()
+    this.closeCurrentSocket()
   }
 
   /** 换了云端 / 重新配对：丢掉旧连接与凭据 */
   async unlink(): Promise<void> {
     this.durableStop = true
+    this.connectEpoch += 1
     this.clearTimers()
     this.closeCurrentSocket()
     this.link = null
     this.token = ''
     this.outbox = []
     this.lastAckSeq = 0
+    this.running.clear()
     this.updateState({ status: 'unlinked' })
     await this.runner.dispose()
   }
@@ -269,7 +293,7 @@ export class DeviceAgent {
   }
 
   /** 用户点了「停止工单」之外的中断：app 退出前把在跑的工单标 interrupted 并等待实际 flush */
-  async interruptRunning(): Promise<void> {
+  async interruptRunning(flushBudgetMs = 1_500): Promise<void> {
     const taskIds = [...this.running]
     this.running.clear()
     const confirmed = new Set<string>()
@@ -287,7 +311,7 @@ export class DeviceAgent {
         at: Date.now(),
       }
       if (canSendNow && socket) {
-        const payload = JSON.stringify({ v: CLOUD_PROTOCOL_VERSION, ...frame })
+        const payload = JSON.stringify({ ...frame, v: CLOUD_PROTOCOL_VERSION })
         let resolveSend!: () => void
         const p = new Promise<void>((resolve) => {
           resolveSend = resolve
@@ -313,11 +337,11 @@ export class DeviceAgent {
       this.enqueueOutbox(frame)
     }
 
-    // 尽量把本次中断帧及此前已入队/在途的帧全部刷出内核缓冲；shutdown 有超时，最多等 1.5s
+    // 尽量把本次中断帧及此前已入队/在途的帧全部刷出内核缓冲
     await Promise.race([
-      Promise.all([...sendWaiters, this.flush(1_500)]),
+      Promise.all([...sendWaiters, this.flush(flushBudgetMs)]),
       new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1_500)
+        const timer = setTimeout(resolve, flushBudgetMs)
         timer.unref?.()
       }),
     ])
@@ -336,6 +360,7 @@ export class DeviceAgent {
     const previous = this.socket
     this.socket = null
     this.handshaking = false
+    this.stopHeartbeat()
     if (!previous) return
     try {
       previous.close()
@@ -346,18 +371,31 @@ export class DeviceAgent {
 
   private async connect(): Promise<void> {
     if (this.stopped || this.durableStop || !this.link || !this.token) return
+    const epoch = ++this.connectEpoch
     this.updateState({ status: 'connecting', revoked: false })
-    const url = `${wsUrl(this.link.baseUrl, CLOUD_WS_PATHS.device)}?lastAckSeq=${this.lastAckSeq}`
+    let url: string
+    try {
+      url = `${wsUrl(this.link.baseUrl, CLOUD_WS_PATHS.device)}?lastAckSeq=${this.lastAckSeq}`
+    } catch (error) {
+      this.updateState({
+        status: 'error',
+        lastError: error instanceof Error ? error.message : 'Invalid cloud base URL',
+      })
+      return
+    }
     const agent = isSystemProxyActive()
       ? await resolveWebSocketProxyAgent(url).catch(() => undefined)
       : undefined
-    if (this.stopped || this.durableStop || !this.link || !this.token) return
+    if (epoch !== this.connectEpoch || this.stopped || this.durableStop || !this.link || !this.token) {
+      return
+    }
     // await 代理探测后再次清理旧 socket，杜绝并发 connect/start 泄漏旧连接
     this.closeCurrentSocket()
     let socket: WebSocket
     try {
       socket = new WebSocket(url, {
         headers: { authorization: `Bearer ${this.token}` },
+        maxPayload: MAX_CLOUD_FRAME_BYTES,
         ...(agent ? { agent } : {}),
       })
     } catch (error) {
@@ -425,7 +463,11 @@ export class DeviceAgent {
       revoked: false,
       lastConnectedAt: Date.now(),
     })
-    if (this.link) void touchCloudLink(this.link)
+    if (this.link) {
+      void touchCloudLink(this.link).catch((error) =>
+        this.deps.logger.warn('[Cloud Device] touchCloudLink failed:', error)
+      )
+    }
     const workspaces = await this.deps.getWorkspaces().catch(() => [])
     // await 期间连接可能已断开或被替换，必须复检当前 socket
     if (this.socket !== socket || socket.readyState !== WebSocket.OPEN || this.stopped || this.durableStop) {
@@ -550,16 +592,17 @@ export class DeviceAgent {
       for (let i = 0; i < pending.length; i += 1) {
         const frame = pending[i]
         try {
-          const payload = JSON.stringify({ v: CLOUD_PROTOCOL_VERSION, ...frame })
-          if (timeoutMs > 0) {
-            sendPromises.push(
-              new Promise<void>((resolve) => {
-                socket.send(payload, () => resolve())
-              })
-            )
-          } else {
-            socket.send(payload)
-          }
+          const payload = JSON.stringify({ ...frame, v: CLOUD_PROTOCOL_VERSION })
+          const sendPromise = new Promise<void>((resolve) => {
+            socket.send(payload, (error) => {
+              if (error) {
+                this.deps.logger.warn('[Cloud Device] flush send failed, re-queueing:', error)
+                this.enqueueOutbox(frame)
+              }
+              resolve()
+            })
+          })
+          if (timeoutMs > 0) sendPromises.push(sendPromise)
         } catch {
           // 第 i 帧发送失败时必须把剩余未发帧全部放回队列，不能丢弃 i+1..n
           this.outbox.unshift(...pending.slice(i))
@@ -632,7 +675,9 @@ export class DeviceAgent {
           }
           ackIfSequenced()
           this.running.add(task.id)
-          void this.runner.start(task.id, task.spec as CloudTaskSpec)
+          void this.runner.start(task.id, task.spec as CloudTaskSpec).catch((error) => {
+            this.deps.logger.error('[Cloud Device] task start failed:', error)
+          })
           return
         }
         case 'task_cancel': {
@@ -643,7 +688,9 @@ export class DeviceAgent {
           ackIfSequenced()
           this.running.delete(frame.taskId)
           const reason = typeof frame.reason === 'string' ? frame.reason : undefined
-          void this.runner.cancel(frame.taskId, reason)
+          void this.runner.cancel(frame.taskId, reason).catch((error) => {
+            this.deps.logger.warn('[Cloud Device] task cancel failed:', error)
+          })
           return
         }
         case 'task_answer': {
@@ -657,7 +704,9 @@ export class DeviceAgent {
           }
           ackIfSequenced()
           const questionId = typeof frame.questionId === 'string' ? frame.questionId : undefined
-          void this.runner.answer(frame.taskId, frame.text, questionId)
+          void this.runner.answer(frame.taskId, frame.text, questionId).catch((error) => {
+            this.deps.logger.warn('[Cloud Device] task answer failed:', error)
+          })
           return
         }
         case 'task_message': {
@@ -670,7 +719,9 @@ export class DeviceAgent {
             return
           }
           ackIfSequenced()
-          void this.runner.message(frame.taskId, frame.text)
+          void this.runner.message(frame.taskId, frame.text).catch((error) => {
+            this.deps.logger.warn('[Cloud Device] task message failed:', error)
+          })
           return
         }
         case 'close_unit': {
@@ -694,6 +745,8 @@ export class DeviceAgent {
           if ((frame as { fatal?: unknown }).fatal === true) {
             this.updateState({ status: 'error', lastError: message })
             this.durableStop = true
+            this.connectEpoch += 1
+            this.clearTimers()
             this.closeCurrentSocket()
           }
           return

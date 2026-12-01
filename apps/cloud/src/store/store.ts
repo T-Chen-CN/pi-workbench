@@ -371,7 +371,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 9
+export const CLOUD_DB_SCHEMA_VERSION = 10
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -774,17 +774,37 @@ function rowToKnowledgeChunkRecord(row: KnowledgeChunkDbRow): CloudKnowledgeChun
   }
 }
 
-/** 构造安全的 FTS5 trigram 查询表达式；短于 3 字符返回 null 交给 LIKE 回退 */
-function buildFts5TrigramQuery(raw: string): string | null {
+/** 构造 FTS5 trigram 查询与短词（<3 码点）补充过滤词，支持长短词混合查询 */
+function parseKnowledgeSearchQuery(raw: string): {
+  ftsQuery: string | null
+  shortTerms: string[]
+  allTerms: string[]
+} {
   const cleaned = raw.trim().replace(/\s+/g, ' ')
-  if (!cleaned) return null
+  if (!cleaned) return { ftsQuery: null, shortTerms: [], allTerms: [] }
   const tokens = cleaned.split(' ').filter(Boolean)
   const quoteTerm = (term: string) => `"${term.replace(/"/g, '""')}"`
-  if (tokens.length > 1 && tokens.every((t) => [...t].length >= 3)) {
-    return tokens.map(quoteTerm).join(' AND ')
+  const longTerms: string[] = []
+  const shortTerms: string[] = []
+  for (const token of tokens) {
+    if ([...token].length >= 3) longTerms.push(token)
+    else shortTerms.push(token.toLowerCase())
   }
-  if ([...cleaned].length < 3) return null
-  return quoteTerm(cleaned)
+  if (longTerms.length > 0) {
+    return {
+      ftsQuery: longTerms.map(quoteTerm).join(' AND '),
+      shortTerms: shortTerms.slice(0, 6),
+      allTerms: tokens.map((t) => t.toLowerCase()).slice(0, 8),
+    }
+  }
+  if ([...cleaned].length >= 3 && tokens.length === 1) {
+    return { ftsQuery: quoteTerm(cleaned), shortTerms: [], allTerms: [cleaned.toLowerCase()] }
+  }
+  return {
+    ftsQuery: null,
+    shortTerms: shortTerms.slice(0, 6),
+    allTerms: tokens.map((t) => t.toLowerCase()).slice(0, 8),
+  }
 }
 
 function escapeSqlLike(raw: string): string {
@@ -841,7 +861,15 @@ interface PreparedStatements {
   listTasks: SqliteStatementSync
   getTask: SqliteStatementSync
   findTaskByIdempotencyKey: SqliteStatementSync
+  findOpenTaskByIdempotencyKey: SqliteStatementSync
   listQueuedTasksForDevice: SqliteStatementSync
+  listQueuedTasksAll: SqliteStatementSync
+  listNonTerminalTasks: SqliteStatementSync
+  listOpenTasksForDevice: SqliteStatementSync
+  listActiveTaskIds: SqliteStatementSync
+  listRunningTaskIdsForDevice: SqliteStatementSync
+  countTasksInUnit: SqliteStatementSync
+  hasOpenTaskInUnit: SqliteStatementSync
   countTasks: SqliteStatementSync
   selectEvictableTerminalTasks: SqliteStatementSync
   upsertTask: SqliteStatementSync
@@ -869,6 +897,7 @@ interface PreparedStatements {
   upsertMemory: SqliteStatementSync
   deleteMemory: SqliteStatementSync
   deleteMemoriesByRole: SqliteStatementSync
+  migrateMemoriesByRoleToGlobal: SqliteStatementSync
   clearMemories: SqliteStatementSync
 
   listDreams: SqliteStatementSync
@@ -887,6 +916,7 @@ interface PreparedStatements {
   countEnabledSchedules: SqliteStatementSync
   upsertSchedule: SqliteStatementSync
   deleteSchedule: SqliteStatementSync
+  pauseSchedulesByRole: SqliteStatementSync
 
   listScheduleRunsBySchedule: SqliteStatementSync
   listRecentScheduleRuns: SqliteStatementSync
@@ -898,18 +928,23 @@ interface PreparedStatements {
   getAttachment: SqliteStatementSync
   markAttachmentUsed: SqliteStatementSync
   deleteAttachment: SqliteStatementSync
+  deleteAttachmentIfUnused: SqliteStatementSync
   listStaleUnusedAttachments: SqliteStatementSync
 
   listKnowledgeDocs: SqliteStatementSync
   getKnowledgeDoc: SqliteStatementSync
+  getKnowledgeDocRawContent: SqliteStatementSync
   findKnowledgeDocByHash: SqliteStatementSync
   upsertKnowledgeDoc: SqliteStatementSync
+  updateKnowledgeDocMetadata: SqliteStatementSync
   deleteKnowledgeDoc: SqliteStatementSync
   insertKnowledgeChunk: SqliteStatementSync
   insertKnowledgeFts: SqliteStatementSync
+  rebuildKnowledgeFtsTitleByDoc: SqliteStatementSync
   deleteKnowledgeFtsByDoc: SqliteStatementSync
   deleteKnowledgeChunksByDoc: SqliteStatementSync
   listKnowledgeChunksRange: SqliteStatementSync
+  listAllKnowledgeChunks: SqliteStatementSync
   searchKnowledgeFts: SqliteStatementSync
   searchKnowledgeLike: SqliteStatementSync
 
@@ -917,6 +952,7 @@ interface PreparedStatements {
   getToolApprovalPolicy: SqliteStatementSync
   upsertToolApprovalPolicy: SqliteStatementSync
   deleteToolApprovalPolicy: SqliteStatementSync
+  deleteToolApprovalPoliciesByPrefix: SqliteStatementSync
 
   listSubagentRuns: SqliteStatementSync
   getSubagentRun: SqliteStatementSync
@@ -995,10 +1031,34 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     listTasks: db.prepare('SELECT data_json FROM tasks ORDER BY created_at ASC'),
     getTask: db.prepare('SELECT data_json FROM tasks WHERE id = ?'),
     findTaskByIdempotencyKey: db.prepare(
-      'SELECT data_json FROM tasks WHERE idempotency_key = ? LIMIT 1'
+      'SELECT data_json FROM tasks WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1'
+    ),
+    findOpenTaskByIdempotencyKey: db.prepare(
+      "SELECT data_json FROM tasks WHERE idempotency_key = ? AND status IN ('queued', 'assigned', 'running', 'waiting_human') ORDER BY created_at DESC LIMIT 1"
     ),
     listQueuedTasksForDevice: db.prepare(
       "SELECT data_json FROM tasks WHERE device_id = ? AND status = 'queued' ORDER BY created_at ASC"
+    ),
+    listQueuedTasksAll: db.prepare(
+      "SELECT data_json FROM tasks WHERE status = 'queued' ORDER BY created_at ASC"
+    ),
+    listNonTerminalTasks: db.prepare(
+      "SELECT data_json FROM tasks WHERE status IN ('queued', 'assigned', 'running', 'waiting_human') ORDER BY created_at ASC"
+    ),
+    listOpenTasksForDevice: db.prepare(
+      "SELECT data_json FROM tasks WHERE device_id = ? AND status IN ('queued', 'assigned', 'running', 'waiting_human') ORDER BY created_at ASC"
+    ),
+    listActiveTaskIds: db.prepare(
+      "SELECT id FROM tasks WHERE status IN ('assigned', 'running', 'waiting_human') OR (status = 'queued' AND json_extract(data_json, '$.dispatchedAt') IS NOT NULL)"
+    ),
+    listRunningTaskIdsForDevice: db.prepare(
+      "SELECT id FROM tasks WHERE device_id = ? AND status IN ('assigned', 'running', 'waiting_human') ORDER BY created_at ASC"
+    ),
+    countTasksInUnit: db.prepare(
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE json_extract(data_json, '$.spec.workUnitId') = ?"
+    ),
+    hasOpenTaskInUnit: db.prepare(
+      "SELECT 1 AS found FROM tasks WHERE status IN ('queued', 'assigned', 'running', 'waiting_human') AND json_extract(data_json, '$.spec.workUnitId') = ? LIMIT 1"
     ),
     countTasks: db.prepare('SELECT COUNT(*) AS cnt FROM tasks'),
     selectEvictableTerminalTasks: db.prepare(
@@ -1053,6 +1113,7 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     ),
     deleteMemory: db.prepare('DELETE FROM memories WHERE id = ?'),
     deleteMemoriesByRole: db.prepare('DELETE FROM memories WHERE role_id = ?'),
+    migrateMemoriesByRoleToGlobal: db.prepare('UPDATE memories SET role_id = NULL WHERE role_id = ?'),
     clearMemories: db.prepare('DELETE FROM memories'),
 
     listDreams: db.prepare(
@@ -1089,6 +1150,9 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'INSERT INTO schedules (id, role_id, title, kind, cron_expr, run_at, timezone, prompt, execution_mode, enabled, last_run_at, next_run_at, last_status, last_error, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role_id = excluded.role_id, title = excluded.title, kind = excluded.kind, cron_expr = excluded.cron_expr, run_at = excluded.run_at, timezone = excluded.timezone, prompt = excluded.prompt, execution_mode = excluded.execution_mode, enabled = excluded.enabled, last_run_at = excluded.last_run_at, next_run_at = excluded.next_run_at, last_status = excluded.last_status, last_error = excluded.last_error, updated_at = excluded.updated_at'
     ),
     deleteSchedule: db.prepare('DELETE FROM schedules WHERE id = ?'),
+    pauseSchedulesByRole: db.prepare(
+      'UPDATE schedules SET enabled = 0, next_run_at = NULL, updated_at = ? WHERE role_id = ?'
+    ),
 
     listScheduleRunsBySchedule: db.prepare(
       'SELECT id, schedule_id, schedule_title, fired_at, completed_at, status, summary, error FROM schedule_runs WHERE schedule_id = ? ORDER BY fired_at DESC LIMIT ?'
@@ -1114,6 +1178,7 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     ),
     markAttachmentUsed: db.prepare('UPDATE attachments SET used_at = ? WHERE id = ?'),
     deleteAttachment: db.prepare('DELETE FROM attachments WHERE id = ?'),
+    deleteAttachmentIfUnused: db.prepare('DELETE FROM attachments WHERE id = ? AND used_at IS NULL'),
     listStaleUnusedAttachments: db.prepare(
       'SELECT id, filename, mime_type, kind, size_bytes, sha256, storage_name, extracted_text, created_at, used_at FROM attachments WHERE used_at IS NULL AND created_at < ?'
     ),
@@ -1124,11 +1189,15 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     getKnowledgeDoc: db.prepare(
       'SELECT id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at FROM knowledge_docs WHERE id = ?'
     ),
+    getKnowledgeDocRawContent: db.prepare('SELECT raw_content FROM knowledge_docs WHERE id = ?'),
     findKnowledgeDocByHash: db.prepare(
       'SELECT id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at FROM knowledge_docs WHERE content_hash = ? LIMIT 1'
     ),
     upsertKnowledgeDoc: db.prepare(
-      'INSERT INTO knowledge_docs (id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, filename = excluded.filename, mime_type = excluded.mime_type, size_bytes = excluded.size_bytes, tags_json = excluded.tags_json, chunk_count = excluded.chunk_count, char_count = excluded.char_count, content_hash = excluded.content_hash, updated_at = excluded.updated_at'
+      'INSERT INTO knowledge_docs (id, title, filename, mime_type, size_bytes, tags_json, chunk_count, char_count, content_hash, source, created_at, updated_at, raw_content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, filename = excluded.filename, mime_type = excluded.mime_type, size_bytes = excluded.size_bytes, tags_json = excluded.tags_json, chunk_count = excluded.chunk_count, char_count = excluded.char_count, content_hash = excluded.content_hash, updated_at = excluded.updated_at, raw_content = COALESCE(excluded.raw_content, knowledge_docs.raw_content)'
+    ),
+    updateKnowledgeDocMetadata: db.prepare(
+      'UPDATE knowledge_docs SET title = ?, tags_json = ?, updated_at = ? WHERE id = ?'
     ),
     deleteKnowledgeDoc: db.prepare('DELETE FROM knowledge_docs WHERE id = ?'),
     insertKnowledgeChunk: db.prepare(
@@ -1137,12 +1206,18 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     insertKnowledgeFts: db.prepare(
       'INSERT INTO knowledge_chunks_fts (rowid, title, heading, content) VALUES (?, ?, ?, ?)'
     ),
+    rebuildKnowledgeFtsTitleByDoc: db.prepare(
+      'INSERT INTO knowledge_chunks_fts (rowid, title, heading, content) SELECT id, ?, heading, content FROM knowledge_chunks WHERE doc_id = ?'
+    ),
     deleteKnowledgeFtsByDoc: db.prepare(
       'DELETE FROM knowledge_chunks_fts WHERE rowid IN (SELECT id FROM knowledge_chunks WHERE doc_id = ?)'
     ),
     deleteKnowledgeChunksByDoc: db.prepare('DELETE FROM knowledge_chunks WHERE doc_id = ?'),
     listKnowledgeChunksRange: db.prepare(
       'SELECT id, doc_id, chunk_index, heading, content, char_count FROM knowledge_chunks WHERE doc_id = ? AND chunk_index >= ? ORDER BY chunk_index ASC LIMIT ?'
+    ),
+    listAllKnowledgeChunks: db.prepare(
+      'SELECT id, doc_id, chunk_index, heading, content, char_count FROM knowledge_chunks WHERE doc_id = ? ORDER BY chunk_index ASC'
     ),
     searchKnowledgeFts: db.prepare(
       `SELECT d.id AS doc_id, d.title, d.filename, d.tags_json, c.chunk_index, c.heading, c.content,
@@ -1176,6 +1251,9 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'INSERT INTO tool_approval_policies (tool_name, policy, updated_at) VALUES (?, ?, ?) ON CONFLICT(tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at'
     ),
     deleteToolApprovalPolicy: db.prepare('DELETE FROM tool_approval_policies WHERE tool_name = ?'),
+    deleteToolApprovalPoliciesByPrefix: db.prepare(
+      "DELETE FROM tool_approval_policies WHERE tool_name LIKE ? ESCAPE '\\'"
+    ),
 
     listSubagentRuns: db.prepare(
       'SELECT id, title, prompt, caller_role_id, target_role_id, status, summary, report, error, turns_count, tool_calls_count, steps_json, knowledge_doc_id, schedule_id, save_to_knowledge, created_at, started_at, finished_at FROM subagent_runs ORDER BY created_at DESC LIMIT ?'
@@ -1263,6 +1341,11 @@ export class CloudStore {
       `)
 
       const versionBefore = readSchemaVersion(db)
+      if (versionBefore > CLOUD_DB_SCHEMA_VERSION) {
+        throw new Error(
+          `Unsupported cloud.db schema version ${versionBefore} (supported <= ${CLOUD_DB_SCHEMA_VERSION}); upgrade Pi Cloud before opening this database.`
+        )
+      }
       if (versionBefore < 1) {
         CloudStore.applyMigrationV1(db)
       }
@@ -1299,6 +1382,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 9) {
         CloudStore.applyMigrationV9(db)
+      }
+
+      if (readSchemaVersion(db) < 10) {
+        CloudStore.applyMigrationV10(db)
       }
 
       return new CloudStore(db)
@@ -1886,6 +1973,27 @@ export class CloudStore {
     }
   }
 
+  /** v9 → v10：知识库新增 `raw_content` 无损原文列，消除长文档阅读/编辑的分块截断与标题丢失 */
+  private static applyMigrationV10(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const cols = db.prepare('PRAGMA table_info(knowledge_docs)').all() as Array<{ name: string }>
+      if (!cols.some((c) => c.name === 'raw_content')) {
+        db.exec('ALTER TABLE knowledge_docs ADD COLUMN raw_content TEXT')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);')
+      db.exec('PRAGMA user_version = 10;')
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
   /**
    * 首次升级自动把旧 `*.json` 与 `task-diffs/*.json` 一次性导入 SQLite，保留原文件作回滚备份。
    * 必须用 INSERT OR IGNORE，确保不覆盖库内已存在的新数据。
@@ -2069,7 +2177,11 @@ export class CloudStore {
       )
       db.exec('COMMIT')
     } catch (error) {
-      db.exec('ROLLBACK')
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore rollback error
+      }
       throw error
     }
   }
@@ -2154,6 +2266,27 @@ export class CloudStore {
   async updateAccount(record: AccountRecord): Promise<void> {
     this.runTransaction(() => {
       this.upsertKv(KV_ACCOUNT, record)
+    })
+  }
+
+  /**
+   * 仅升级管理员密码哈希（在事务内重读最新 account，保留期间可能递增的 sessionVersion）。
+   */
+  async updateAccountPasswordHash(
+    passwordHash: string,
+    salt: string,
+    updatedAt = Date.now()
+  ): Promise<boolean> {
+    return this.runTransaction(() => {
+      const current = this.getAccount()
+      if (!current) return false
+      this.upsertKv(KV_ACCOUNT, {
+        ...current,
+        passwordHash,
+        salt,
+        updatedAt,
+      })
+      return true
     })
   }
 
@@ -2413,6 +2546,15 @@ export class CloudStore {
     return parseJsonSafe<CloudTaskSnapshot | null>(row?.data_json, null) ?? undefined
   }
 
+  /** 仅返回同幂等键的非终态工单（允许对已失败/已取消的工单用相同参数重新派发） */
+  findOpenTaskByIdempotencyKey(key: string): CloudTaskSnapshot | undefined {
+    if (this.closed || !key) return undefined
+    const row = this.stmts.findOpenTaskByIdempotencyKey.get(key) as
+      | { data_json?: string }
+      | undefined
+    return parseJsonSafe<CloudTaskSnapshot | null>(row?.data_json, null) ?? undefined
+  }
+
   /** 将脱敏 diff 单独存盘到 task_diffs 表，避免把大体积 diff 塞进 tasks 行与前端快照 */
   async saveTaskDiff(
     taskId: string,
@@ -2498,6 +2640,65 @@ export class CloudStore {
     return rows
       .map((row) => parseJsonSafe<CloudTaskSnapshot | null>(row.data_json, null))
       .filter((item): item is CloudTaskSnapshot => item !== null)
+  }
+
+  /** 全局所有 queued 工单按创建时间正序 */
+  listQueuedTasks(): CloudTaskSnapshot[] {
+    if (this.closed) return []
+    const rows = this.stmts.listQueuedTasksAll.all() as Array<{ data_json: string }>
+    return rows
+      .map((row) => parseJsonSafe<CloudTaskSnapshot | null>(row.data_json, null))
+      .filter((item): item is CloudTaskSnapshot => item !== null)
+  }
+
+  /** 全局所有非终态工单（用于超时巡检等热路径，避免反序列化全部历史终态工单） */
+  listNonTerminalTasks(): CloudTaskSnapshot[] {
+    if (this.closed) return []
+    const rows = this.stmts.listNonTerminalTasks.all() as Array<{ data_json: string }>
+    return rows
+      .map((row) => parseJsonSafe<CloudTaskSnapshot | null>(row.data_json, null))
+      .filter((item): item is CloudTaskSnapshot => item !== null)
+  }
+
+  /** 指定设备的全部非终态工单 */
+  listOpenTasksForDevice(deviceId: string): CloudTaskSnapshot[] {
+    if (this.closed) return []
+    const rows = this.stmts.listOpenTasksForDevice.all(deviceId) as Array<{ data_json: string }>
+    return rows
+      .map((row) => parseJsonSafe<CloudTaskSnapshot | null>(row.data_json, null))
+      .filter((item): item is CloudTaskSnapshot => item !== null)
+  }
+
+  /** 全局所有占槽活跃工单 ID（含 assigned / running / waiting_human 与已下发待 ACK 的 queued） */
+  listActiveTaskIds(): string[] {
+    if (this.closed) return []
+    const rows = this.stmts.listActiveTaskIds.all() as Array<{ id: string }>
+    return rows.map((row) => row.id)
+  }
+
+  /** 全局活跃工单计数 */
+  countActiveTasks(): number {
+    return this.listActiveTaskIds().length
+  }
+
+  /** 指定设备当前执行中的工单 ID（assigned / running / waiting_human） */
+  listRunningTaskIdsForDevice(deviceId: string): string[] {
+    if (this.closed) return []
+    const rows = this.stmts.listRunningTaskIdsForDevice.all(deviceId) as Array<{ id: string }>
+    return rows.map((row) => row.id)
+  }
+
+  /** 指定工作单元历史累计工单数（含终态） */
+  countTasksInUnit(unitId: string): number {
+    if (this.closed) return 0
+    const row = this.stmts.countTasksInUnit.get(unitId) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
+  /** 指定工作单元是否存在任意非终态工单 */
+  hasOpenTaskInUnit(unitId: string): boolean {
+    if (this.closed) return false
+    return Boolean(this.stmts.hasOpenTaskInUnit.get(unitId))
   }
 
   // ------------------------------ 工作单元 ------------------------------
@@ -2786,6 +2987,13 @@ export class CloudStore {
     })
   }
 
+  migrateMemoriesByRoleToGlobal(roleId: string): number {
+    return this.runTransaction(() => {
+      const info = this.stmts.migrateMemoriesByRoleToGlobal.run(roleId)
+      return Number(info.changes)
+    })
+  }
+
   listDreams(): CloudDreamRecord[] {
     if (this.closed) return []
     const rows = this.stmts.listDreams.all() as unknown as DreamDbRow[]
@@ -2921,6 +3129,13 @@ export class CloudStore {
     })
   }
 
+  pauseSchedulesByRole(roleId: string, now = Date.now()): number {
+    return this.runTransaction(() => {
+      const info = this.stmts.pauseSchedulesByRole.run(now, roleId)
+      return Number(info.changes)
+    })
+  }
+
   listScheduleRuns(scheduleId?: string, limit = 30): CloudScheduleRunRecord[] {
     if (this.closed) return []
     const capped = Math.min(200, Math.max(1, Math.floor(limit)))
@@ -3006,6 +3221,14 @@ export class CloudStore {
     })
   }
 
+  /** 原子删除仍未被消息引用的孤儿附件，消除 pruneUnused 与 resolveForChat 的 TOCTOU */
+  deleteAttachmentIfUnused(id: string): boolean {
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteAttachmentIfUnused.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
   listStaleUnusedAttachments(olderThanMs: number): CloudAttachmentRecord[] {
     if (this.closed) return []
     const rows = this.stmts.listStaleUnusedAttachments.all(olderThanMs) as unknown as AttachmentDbRow[]
@@ -3026,6 +3249,15 @@ export class CloudStore {
     return row ? rowToKnowledgeDocRecord(row) : null
   }
 
+  /** 按需读取知识库文档完整原文（不随 listKnowledgeDocs 批量加载，避免内存放大） */
+  getKnowledgeDocRawContent(id: string): string | null {
+    if (this.closed) return null
+    const row = this.stmts.getKnowledgeDocRawContent.get(id) as
+      | { raw_content?: string | null }
+      | undefined
+    return typeof row?.raw_content === 'string' ? row.raw_content : null
+  }
+
   findKnowledgeDocByHash(contentHash: string): CloudKnowledgeDocRecord | null {
     if (this.closed) return null
     const row = this.stmts.findKnowledgeDocByHash.get(contentHash) as unknown as KnowledgeDocDbRow | undefined
@@ -3034,7 +3266,8 @@ export class CloudStore {
 
   saveKnowledgeDocWithChunks(
     doc: CloudKnowledgeDocRecord,
-    chunks: ReadonlyArray<{ chunkIndex: number; heading: string; content: string; charCount: number }>
+    chunks: ReadonlyArray<{ chunkIndex: number; heading: string; content: string; charCount: number }>,
+    rawContent?: string | null
   ): void {
     this.runTransaction(() => {
       // 若为覆盖更新，先清旧 FTS 索引与分块再写入新分块
@@ -3052,7 +3285,8 @@ export class CloudStore {
         doc.contentHash,
         doc.source,
         doc.createdAt,
-        doc.updatedAt
+        doc.updatedAt,
+        rawContent ?? null
       )
       for (const chunk of chunks) {
         const info = this.stmts.insertKnowledgeChunk.run(
@@ -3065,6 +3299,28 @@ export class CloudStore {
         const rowId = Number(info.lastInsertRowid)
         this.stmts.insertKnowledgeFts.run(rowId, doc.title, chunk.heading, chunk.content)
       }
+    })
+  }
+
+  /** 仅更新标题/标签元数据并同步刷新 FTS 标题列，绝不触碰或删写 `knowledge_chunks` 分块表 */
+  updateKnowledgeDocMetadata(
+    id: string,
+    patch: { title: string; tags: string[]; updatedAt: number }
+  ): boolean {
+    return this.runTransaction(() => {
+      const existing = this.getKnowledgeDoc(id)
+      if (!existing) return false
+      this.stmts.updateKnowledgeDocMetadata.run(
+        patch.title,
+        JSON.stringify(patch.tags),
+        patch.updatedAt,
+        id
+      )
+      if (existing.title !== patch.title) {
+        this.stmts.deleteKnowledgeFtsByDoc.run(id)
+        this.stmts.rebuildKnowledgeFtsTitleByDoc.run(patch.title, id)
+      }
+      return true
     })
   }
 
@@ -3088,6 +3344,13 @@ export class CloudStore {
     return rows.map(rowToKnowledgeChunkRecord)
   }
 
+  /** 读取文档全部分块（不受 30 块单页上限限制，用于旧记录无 raw_content 时的完整阅读回退） */
+  readAllKnowledgeChunks(docId: string): CloudKnowledgeChunkRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listAllKnowledgeChunks.all(docId) as unknown as KnowledgeChunkDbRow[]
+    return rows.map(rowToKnowledgeChunkRecord)
+  }
+
   searchKnowledge(
     rawQuery: string,
     options?: { tag?: string; limit?: number }
@@ -3097,14 +3360,38 @@ export class CloudStore {
     if (!query) return []
     const limit = Math.min(30, Math.max(1, Math.floor(options?.limit ?? 8)))
     const tagFilter = options?.tag?.trim().toLowerCase() || null
-    const fetchLimit = tagFilter ? limit * 4 : limit
 
-    const ftsQuery = buildFts5TrigramQuery(query)
+    const parsed = parseKnowledgeSearchQuery(query)
     let rawHits: CloudKnowledgeSearchHit[] = []
 
-    if (ftsQuery) {
+    const tagSqlClause = tagFilter
+      ? ' AND EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE LOWER(value) = ?)'
+      : ''
+
+    if (parsed.ftsQuery) {
       try {
-        const rows = this.stmts.searchKnowledgeFts.all(ftsQuery, fetchLimit) as Array<{
+        const extraLikeClauses: string[] = []
+        const params: Array<string | number> = [parsed.ftsQuery]
+        if (tagFilter) params.push(tagFilter)
+        for (const shortTerm of parsed.shortTerms) {
+          const pattern = `%${escapeSqlLike(shortTerm)}%`
+          extraLikeClauses.push(
+            "(LOWER(c.content) LIKE ? ESCAPE '\\' OR LOWER(c.heading) LIKE ? ESCAPE '\\' OR LOWER(d.title) LIKE ? ESCAPE '\\')"
+          )
+          params.push(pattern, pattern, pattern)
+        }
+        params.push(limit)
+        const extraWhere = extraLikeClauses.length > 0 ? ` AND ${extraLikeClauses.join(' AND ')}` : ''
+        const sql = `SELECT d.id AS doc_id, d.title, d.filename, d.tags_json, c.chunk_index, c.heading, c.content,
+              snippet(knowledge_chunks_fts, 2, '【', '】', '…', 24) AS snippet,
+              bm25(knowledge_chunks_fts) AS score
+         FROM knowledge_chunks_fts
+         JOIN knowledge_chunks c ON c.id = knowledge_chunks_fts.rowid
+         JOIN knowledge_docs d ON d.id = c.doc_id
+        WHERE knowledge_chunks_fts MATCH ?${tagSqlClause}${extraWhere}
+        ORDER BY score ASC, d.updated_at DESC
+        LIMIT ?`
+        const rows = this.db.prepare(sql).all(...params) as Array<{
           doc_id: string
           title: string
           filename: string
@@ -3131,15 +3418,27 @@ export class CloudStore {
       }
     }
 
-    // 长度 < 3（中文双字词/单字词）或 FTS5 无命中时降级 LIKE 子串检索
+    // 长度 < 3（中文双字词/单字词）或 FTS5 无命中时降级 LIKE 多词 AND 子串检索（tag 过滤同样下推至 SQL）
     if (rawHits.length === 0) {
-      const pattern = `%${escapeSqlLike(query.toLowerCase())}%`
-      const rows = this.stmts.searchKnowledgeLike.all(
-        pattern,
-        pattern,
-        pattern,
-        fetchLimit
-      ) as Array<{
+      const terms = parsed.allTerms.length > 0 ? parsed.allTerms : [query.toLowerCase()]
+      const termClauses: string[] = []
+      const params: Array<string | number> = []
+      for (const term of terms) {
+        const pattern = `%${escapeSqlLike(term)}%`
+        termClauses.push(
+          "(LOWER(c.content) LIKE ? ESCAPE '\\' OR LOWER(c.heading) LIKE ? ESCAPE '\\' OR LOWER(d.title) LIKE ? ESCAPE '\\')"
+        )
+        params.push(pattern, pattern, pattern)
+      }
+      if (tagFilter) params.push(tagFilter)
+      params.push(limit)
+      const sql = `SELECT d.id AS doc_id, d.title, d.filename, d.tags_json, c.chunk_index, c.heading, c.content
+         FROM knowledge_chunks c
+         JOIN knowledge_docs d ON d.id = c.doc_id
+        WHERE ${termClauses.join(' AND ')}${tagSqlClause}
+        ORDER BY d.updated_at DESC, c.chunk_index ASC
+        LIMIT ?`
+      const rows = this.db.prepare(sql).all(...params) as Array<{
         doc_id: string
         title: string
         filename: string
@@ -3161,11 +3460,7 @@ export class CloudStore {
       }))
     }
 
-    const filtered = tagFilter
-      ? rawHits.filter((hit) => hit.tags.some((t) => t.toLowerCase() === tagFilter))
-      : rawHits
-
-    return filtered.slice(0, limit)
+    return rawHits.slice(0, limit)
   }
 
   // ------------------------------ 云端工具审批策略（Schema v6） ------------------------------
@@ -3199,6 +3494,21 @@ export class CloudStore {
     return this.runTransaction(() => {
       const info = this.stmts.deleteToolApprovalPolicy.run(toolName)
       return Number(info.changes) > 0
+    })
+  }
+
+  /** 清理指定 MCP 服务器名下的全部持久化审批策略（防删服重名复用旧 allow 策略） */
+  deleteToolApprovalPoliciesByServer(serverId: string): number {
+    const cleaned = serverId
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+    if (!cleaned) return 0
+    const prefix = `mcp__${cleaned}__`
+    const escaped = prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteToolApprovalPoliciesByPrefix.run(`${escaped}%`)
+      return Number(info.changes)
     })
   }
 

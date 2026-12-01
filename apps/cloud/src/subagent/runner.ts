@@ -18,7 +18,7 @@ import {
 } from 'pi-bridge'
 import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
 import type { CloudKnowledgeService } from '../knowledge/knowledge-service.js'
-import { compileRoleSubagentPolicy } from '../roles/role-policy.js'
+import { intersectRoleSubagentPolicies } from '../roles/role-policy.js'
 import type { CloudRoleRecord, CloudStore, CloudSubagentRunRecord } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 
@@ -76,8 +76,11 @@ export interface CloudSubagentRunnerDeps {
   ensureReady: () => Promise<boolean>
   /** 执行一次纯内存隔离会话（默认委托给 `agent.runEphemeralPrompt`） */
   runPrompt: (options: EphemeralPromptOptions) => Promise<EphemeralPromptResult>
-  /** 构造子任务允许挂载的只读工具与守卫扩展（支持按目标角色传入记忆与知识标签策略） */
-  buildExtensionFactories: (targetRole?: CloudRoleRecord | null) => ExtensionFactory[]
+  /** 构造子任务允许挂载的只读工具与守卫扩展（支持按调用方与目标角色交集传入记忆与知识标签策略） */
+  buildExtensionFactories: (
+    targetRole?: CloudRoleRecord | null,
+    callerRole?: CloudRoleRecord | null
+  ) => ExtensionFactory[]
   /** 可选：读取目标角色磁盘上的最新 SOUL.md 人设 */
   readRoleSoul?: (role: CloudRoleRecord) => Promise<string>
   /** 子任务结束（完成或失败）后异步唤醒调用方角色会话汇报 */
@@ -94,11 +97,13 @@ export interface CloudSubagentRunnerDeps {
 
 interface ActiveSubagentEntry {
   record: CloudSubagentRunRecord
+  callerRole: CloudRoleRecord | null
   targetRole: CloudRoleRecord | null
   targetRoleSoul: string
   controller: AbortController
   currentTool?: string
   cancelledByUser: boolean
+  donePromise?: Promise<void>
 }
 
 function buildSubagentSummary(report: string): string {
@@ -176,6 +181,18 @@ export class CloudSubagentRunner {
     return this.active.size
   }
 
+  /** 按调用方角色统计仍在运行中的兄弟子任务数量（防其他角色的并发任务阻断本角色最终汇总） */
+  activeCountForRole(roleId?: string): number {
+    const id = roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
+    let count = 0
+    for (const entry of this.active.values()) {
+      if ((entry.record.callerRoleId || CLOUD_DEFAULT_ROLE_ID) === id) {
+        count += 1
+      }
+    }
+    return count
+  }
+
   private resolveRoleDisplayName(roleId?: string | null): string | undefined {
     if (!roleId) return undefined
     return this.deps.store.getRole(roleId)?.name ?? roleId
@@ -220,6 +237,7 @@ export class CloudSubagentRunner {
       typeof input.callerRoleId === 'string' && input.callerRoleId.trim()
         ? input.callerRoleId.trim()
         : CLOUD_DEFAULT_ROLE_ID
+    const callerRole = this.deps.store.getRole(callerRoleId)
 
     let targetRole: CloudRoleRecord | null = null
     let targetRoleSoul = ''
@@ -239,6 +257,9 @@ export class CloudSubagentRunner {
       targetRoleSoul = this.deps.readRoleSoul
         ? await this.deps.readRoleSoul(found)
         : found.systemPrompt
+      if (this.disposed) {
+        return { ok: false, error: 'Cloud subagent runner is shutting down.' }
+      }
     }
 
     if (this.active.size >= this.maxConcurrent()) {
@@ -249,6 +270,9 @@ export class CloudSubagentRunner {
     }
 
     const ready = await this.deps.ensureReady()
+    if (this.disposed) {
+      return { ok: false, error: 'Cloud subagent runner is shutting down.' }
+    }
     if (!ready) {
       return { ok: false, error: 'Cloud agent is not ready (check model configuration).' }
     }
@@ -287,6 +311,7 @@ export class CloudSubagentRunner {
     const controller = new AbortController()
     const entry: ActiveSubagentEntry = {
       record,
+      callerRole,
       targetRole,
       targetRoleSoul,
       controller,
@@ -300,7 +325,7 @@ export class CloudSubagentRunner {
     )
     this.deps.hub.publish({ type: 'subagent_run', run: snapshot })
 
-    void this.execute(entry)
+    entry.donePromise = this.execute(entry)
     return { ok: true, run: snapshot }
   }
 
@@ -320,11 +345,27 @@ export class CloudSubagentRunner {
     }
   }
 
+  /** 等待所有已触发中止或运行中的后台子任务落库收尾（带超时防停机卡死） */
+  async awaitIdle(timeoutMs = 5_000): Promise<void> {
+    const inflight = [...this.active.values()]
+      .map((entry) => entry.donePromise)
+      .filter((p): p is Promise<void> => Boolean(p))
+    if (inflight.length === 0) return
+    await Promise.race([
+      Promise.allSettled(inflight),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  }
+
   private async execute(entry: ActiveSubagentEntry): Promise<void> {
-    const { record, targetRole, targetRoleSoul, controller } = entry
+    const { record, callerRole, targetRole, targetRoleSoul, controller } = entry
     const targetRoleName = targetRole?.name
     try {
-      const rolePolicy = targetRole ? compileRoleSubagentPolicy(targetRole) : null
+      // 强制计算 callerRole ∩ targetRole ∩ 严格只读白名单交集，防止受限角色通过无角色或点名委派提权
+      const rolePolicy = intersectRoleSubagentPolicies(callerRole, targetRole)
       const roleHeaderParts = targetRole
         ? [
             `You are acting as the configured specialist role "${targetRole.name}" (slug: ${targetRole.slug}).`,
@@ -347,7 +388,7 @@ export class CloudSubagentRunner {
         ...(rolePolicy?.allowedMcpServerIds
           ? { allowedMcpServerIds: rolePolicy.allowedMcpServerIds }
           : {}),
-        extensionFactories: this.deps.buildExtensionFactories(targetRole),
+        extensionFactories: this.deps.buildExtensionFactories(targetRole, callerRole),
         maxTurns: this.deps.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS,
         maxToolCalls: this.deps.maxToolCalls ?? DEFAULT_SUBAGENT_MAX_TOOL_CALLS,
         timeoutMs: this.deps.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
@@ -424,7 +465,12 @@ export class CloudSubagentRunner {
               const archived = this.deps.knowledge.addNote({
                 title: `[部分调研结果] ${record.title}`,
                 content: partial,
-                tags: record.scheduleId ? ['subagent', 'schedule', 'partial'] : ['subagent', 'partial'],
+                tags: [
+                  'subagent',
+                  'partial',
+                  ...(record.scheduleId ? ['schedule'] : []),
+                  ...(targetRole ? [targetRole.slug] : []),
+                ],
               })
               record.knowledgeDocId = archived.doc.id
             } catch (error) {

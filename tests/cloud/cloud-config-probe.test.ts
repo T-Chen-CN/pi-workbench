@@ -100,7 +100,29 @@ describe('Key 探测', () => {
     if (result.ok) expect(result.warning).toContain('404')
   })
 
-  it('400 等非 2xx 错误 → 透出供应商返回的 error.message 且脱敏原始 Key', async () => {
+  it('400 无效 Key 错误 → 透出供应商返回的 error.message 且脱敏原始 Key', async () => {
+    stubFetch(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'API key not valid. Please pass a valid API key. key=AIza-secret-123',
+            },
+          }),
+          { status: 400 }
+        )
+    )
+    const result = await probeProviderKey({ providerId: 'google', apiKey: 'AIza-secret-123' })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toContain('HTTP 400')
+      expect(result.reason).toContain('API key not valid')
+      expect(result.reason).not.toContain('AIza-secret-123')
+    }
+  })
+
+  it('Google 400 地区受限提示 → 按可用放行并带脱敏警告（复用 isInvalidKeyProbeResponse）', async () => {
     stubFetch(
       () =>
         new Response(
@@ -114,11 +136,11 @@ describe('Key 探测', () => {
         )
     )
     const result = await probeProviderKey({ providerId: 'google', apiKey: 'AIza-secret-123' })
-    expect(result.ok).toBe(false)
-    if (!result.ok) {
-      expect(result.reason).toContain('HTTP 400')
-      expect(result.reason).toContain('User location is not supported')
-      expect(result.reason).not.toContain('AIza-secret-123')
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.warning).toContain('HTTP 400')
+      expect(result.warning).toContain('User location is not supported')
+      expect(result.warning).not.toContain('AIza-secret-123')
     }
   })
 

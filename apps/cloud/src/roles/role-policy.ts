@@ -71,15 +71,17 @@ export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy 
   return { toolAllowlist: allowlist, allowMcpTools: true }
 }
 
+export interface CompiledSubagentPolicy {
+  allowedToolNames: string[]
+  includeReadOnlyMcp: boolean
+  allowedMcpServerIds?: string[]
+}
+
 /**
  * 编译角色作为后台 Sub-Agent 执行时的严格只读工具集：
  * 永远取「角色能力 ∩ 只读边界」的交集，杜绝写操作、本地派活与递归 `spawn_subtask`。
  */
-export function compileRoleSubagentPolicy(role: CloudRoleRecord): {
-  allowedToolNames: string[]
-  includeReadOnlyMcp: boolean
-  allowedMcpServerIds?: string[]
-} {
+export function compileRoleSubagentPolicy(role: CloudRoleRecord): CompiledSubagentPolicy {
   const caps = normalizeCloudRoleCapabilities(role.capabilities)
   const allowedToolNames: string[] = []
   if (caps.desktopDispatch) allowedToolNames.push(...DESKTOP_READONLY_TOOLS)
@@ -98,6 +100,78 @@ export function compileRoleSubagentPolicy(role: CloudRoleRecord): {
     }
   }
   return { allowedToolNames, includeReadOnlyMcp: true }
+}
+
+/**
+ * 跨角色委派时的严格最小权限交集（callerRole ∩ targetRole ∩ 只读边界）：
+ * 受限角色绝不能通过无角色或点名委派专家角色突破自身能力边界或 MCP 白名单。
+ */
+export function intersectRoleSubagentPolicies(
+  callerRole: CloudRoleRecord | null,
+  targetRole: CloudRoleRecord | null
+): CompiledSubagentPolicy | null {
+  if (!callerRole && !targetRole) return null
+  if (!callerRole) return compileRoleSubagentPolicy(targetRole!)
+  if (!targetRole) return compileRoleSubagentPolicy(callerRole)
+  const a = compileRoleSubagentPolicy(callerRole)
+  const b = compileRoleSubagentPolicy(targetRole)
+  const bSet = new Set(b.allowedToolNames)
+  const allowedToolNames = a.allowedToolNames.filter((name) => bSet.has(name))
+  const includeReadOnlyMcp = a.includeReadOnlyMcp && b.includeReadOnlyMcp
+  if (!includeReadOnlyMcp) {
+    return { allowedToolNames, includeReadOnlyMcp: false }
+  }
+  if (a.allowedMcpServerIds && b.allowedMcpServerIds) {
+    const bServers = new Set(b.allowedMcpServerIds)
+    return {
+      allowedToolNames,
+      includeReadOnlyMcp: true,
+      allowedMcpServerIds: a.allowedMcpServerIds.filter((id) => bServers.has(id)),
+    }
+  }
+  const narrowedServers = a.allowedMcpServerIds ?? b.allowedMcpServerIds
+  return {
+    allowedToolNames,
+    includeReadOnlyMcp: true,
+    ...(narrowedServers ? { allowedMcpServerIds: [...narrowedServers] } : {}),
+  }
+}
+
+/** 计算子任务有效记忆隔离策略，防止 `role_only` / `global_only` 调用方借由委派越界读取记忆 */
+export function resolveEffectiveSubagentMemoryContext(
+  callerRole: CloudRoleRecord | null,
+  targetRole: CloudRoleRecord | null
+): { roleId: string; isDefault: boolean; memoryPolicy: CloudRoleMemoryPolicy } | null {
+  const effectiveRole = targetRole ?? callerRole
+  if (!effectiveRole) return null
+  if (!callerRole || !targetRole || callerRole.id === targetRole.id) {
+    return {
+      roleId: effectiveRole.id,
+      isDefault: effectiveRole.isDefault,
+      memoryPolicy: effectiveRole.memoryPolicy,
+    }
+  }
+  // 调用方仅可见自身私有记忆时，委派专家也只能读专家自身私有记忆，绝不读全局记忆
+  if (callerRole.memoryPolicy === 'role_only') {
+    return {
+      roleId: targetRole.id,
+      isDefault: targetRole.isDefault,
+      memoryPolicy: 'role_only',
+    }
+  }
+  // 调用方仅可见全局记忆时，委派专家仅可读全局记忆（不可越界读专家私有记忆）
+  if (callerRole.memoryPolicy === 'global_only') {
+    return {
+      roleId: targetRole.id,
+      isDefault: targetRole.isDefault,
+      memoryPolicy: 'global_only',
+    }
+  }
+  return {
+    roleId: targetRole.id,
+    isDefault: targetRole.isDefault,
+    memoryPolicy: targetRole.memoryPolicy,
+  }
 }
 
 /** 规范化角色 slug / 目录 ID：仅保留小写字母、数字、连字符与下划线 */

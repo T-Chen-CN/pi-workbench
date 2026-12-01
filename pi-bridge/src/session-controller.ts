@@ -642,6 +642,21 @@ export class SessionController {
     this.applyModeTools(mode)
   }
 
+  /** 外部审批等待（如云端分级审批）期间挂起空闲看门狗，避免审批窗口被 180s 看门狗误杀 */
+  pauseWatchdogForApproval(): void {
+    this.runtime.watchdog?.beginApproval()
+    if (this.runtime.bgWatchdog && this.runtime.bgWatchdog !== this.runtime.watchdog) {
+      this.runtime.bgWatchdog.beginApproval()
+    }
+  }
+
+  resumeWatchdogForApproval(): void {
+    this.runtime.watchdog?.endApproval()
+    if (this.runtime.bgWatchdog && this.runtime.bgWatchdog !== this.runtime.watchdog) {
+      this.runtime.bgWatchdog.endApproval()
+    }
+  }
+
   /** 向宿主请求审批；没有审批通道或超时都按拒绝处理（fail-closed） */
   async requestToolApproval(request: ApprovalRequestPayload): Promise<ApprovalDecision> {
     const handler = this.deps.getConfig()?.requestApproval

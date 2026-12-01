@@ -18,6 +18,8 @@ export interface StreamingTranscriptHandle {
 export interface StreamingTranscriptProps {
   /** 消息条目数量：离开底部时收到新消息用于累计「N 条新消息」提示 */
   messageCount: number
+  /** 末尾最新消息的标识；传入后向前翻页加载更早历史（末尾未变）不会误触发「N 条新消息」或抢滚动 */
+  tailKey?: string | null
   scrollToBottomLabel: string
   newMessagesLabel: (count: number) => string
   className?: string
@@ -31,6 +33,7 @@ const StickToBottomTranscript = React.forwardRef<
 >(function StickToBottomTranscript(
   {
     messageCount,
+    tailKey,
     scrollToBottomLabel,
     newMessagesLabel,
     className = 'min-h-0 flex-1 overflow-y-auto px-5 py-4',
@@ -46,6 +49,7 @@ const StickToBottomTranscript = React.forwardRef<
   const [showButton, setShowButton] = useState(false)
   const [newCount, setNewCount] = useState(0)
   const lastCountRef = useRef(messageCount)
+  const lastTailKeyRef = useRef(tailKey)
 
   const pinToBottom = useCallback(() => {
     setShowButton(false)
@@ -77,13 +81,16 @@ const StickToBottomTranscript = React.forwardRef<
 
   useEffect(() => {
     const previous = lastCountRef.current
+    const prevTail = lastTailKeyRef.current
     lastCountRef.current = messageCount
-    if (messageCount > previous && !isAtBottom) {
+    lastTailKeyRef.current = tailKey
+    const tailChanged = tailKey === undefined || tailKey !== prevTail
+    if (messageCount > previous && tailChanged && !isAtBottom) {
       setNewCount((count) => count + (messageCount - previous))
-    } else if (messageCount <= previous) {
+    } else if (messageCount < previous || (messageCount === previous && tailKey !== undefined && tailChanged)) {
       setNewCount(0)
     }
-  }, [messageCount, isAtBottom])
+  }, [messageCount, tailKey, isAtBottom])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -121,6 +128,7 @@ const FallbackTranscript = React.forwardRef<StreamingTranscriptHandle, Streaming
   function FallbackTranscript(
     {
       messageCount,
+      tailKey,
       scrollToBottomLabel,
       newMessagesLabel,
       className = 'min-h-0 flex-1 overflow-y-auto px-5 py-4',
@@ -132,6 +140,7 @@ const FallbackTranscript = React.forwardRef<StreamingTranscriptHandle, Streaming
     const scrollRef = useRef<HTMLDivElement | null>(null)
     const stickRef = useRef(true)
     const lastCountRef = useRef(messageCount)
+    const lastTailKeyRef = useRef(tailKey)
     const [showButton, setShowButton] = useState(false)
     const [newCount, setNewCount] = useState(0)
 
@@ -148,13 +157,18 @@ const FallbackTranscript = React.forwardRef<StreamingTranscriptHandle, Streaming
 
     useEffect(() => {
       const previous = lastCountRef.current
+      const prevTail = lastTailKeyRef.current
       lastCountRef.current = messageCount
-      if (stickRef.current && scrollRef.current) {
+      lastTailKeyRef.current = tailKey
+      const tailChanged = tailKey === undefined || tailKey !== prevTail
+      if (tailChanged && stickRef.current && scrollRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-      } else if (messageCount > previous) {
+      } else if (messageCount > previous && tailChanged) {
         setNewCount((count) => count + (messageCount - previous))
+      } else if (messageCount < previous) {
+        setNewCount(0)
       }
-    }, [messageCount])
+    }, [messageCount, tailKey])
 
     return (
       <div className="relative flex min-h-0 flex-1 flex-col">

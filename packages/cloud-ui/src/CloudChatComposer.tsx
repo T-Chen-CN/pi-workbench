@@ -20,7 +20,7 @@ export interface CloudChatComposerProps {
   /** 待发送的已上传附件列表 */
   attachments?: CloudAttachmentRow[]
   uploadingAttachments?: boolean
-  onSelectFiles?: (files: File[]) => void
+  onSelectFiles?: (files: File[]) => void | Promise<void>
   onRemoveAttachment?: (attachmentId: string) => void
   extraActions?: React.ReactNode
   showIcons?: boolean
@@ -64,6 +64,16 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
 }) => {
   const composingRef = useRef(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const pasteUploadLockRef = useRef(false)
+
+  const handleSelectFilesLocked = (files: File[]) => {
+    if (!onSelectFiles || files.length === 0) return
+    if (uploadingAttachments || pasteUploadLockRef.current) return
+    pasteUploadLockRef.current = true
+    void Promise.resolve(onSelectFiles(files)).finally(() => {
+      pasteUploadLockRef.current = false
+    })
+  }
 
   const resolvedStatus =
     agentStatusText !== undefined
@@ -128,7 +138,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
             const picked = Array.from(items)
             if (picked.length > 0) {
               event.preventDefault()
-              onSelectFiles(picked)
+              handleSelectFilesLocked(picked)
             }
           }}
           onKeyDown={(event) => {
@@ -169,7 +179,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
                 onChange={(event) => {
                   const files = event.target.files ? Array.from(event.target.files) : []
                   event.target.value = ''
-                  if (files.length > 0) onSelectFiles(files)
+                  if (files.length > 0) handleSelectFilesLocked(files)
                 }}
               />
               <Button

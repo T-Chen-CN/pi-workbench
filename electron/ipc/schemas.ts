@@ -195,14 +195,13 @@ export const cloudPairSchema = z.object({
   deviceName: z.string().max(128).optional(),
 })
 
-export const cloudSaveConfigSchema = z
-  .object({
-    providerId: z.string().min(1).max(64).optional(),
-    modelId: z.string().min(1).max(256).optional(),
-    apiKey: z.string().max(4096).optional(),
-    thinkingLevel: z.string().max(32).optional(),
-  })
-  .loose()
+export const cloudSaveConfigSchema = z.object({
+  providerId: z.string().min(1).max(64).optional(),
+  modelId: z.string().min(1).max(256).optional(),
+  model: z.string().min(1).max(256).optional(),
+  apiKey: z.string().max(4096).optional(),
+  thinkingLevel: z.string().max(32).optional(),
+})
 
 export const mcpServerIdInputSchema = z
   .string()

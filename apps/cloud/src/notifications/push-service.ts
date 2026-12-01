@@ -9,8 +9,9 @@
  */
 
 import { randomBytes, webcrypto } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { buildPushPayload, type PushSubscription as WebPushTarget, type VapidKeys } from '@block65/webcrypto-web-push'
-import { isAllowedCloudFetchUrl } from 'pi-bridge/web-search'
+import { isAllowedCloudFetchUrl, isPublicIpAddress } from 'pi-bridge/web-search'
 import { decryptSecret, encryptSecret } from '../secure/config-crypto.js'
 import type {
   CloudNotificationPrefsRecord,
@@ -89,9 +90,11 @@ export interface NotificationDeliveryResult {
 export interface CloudPushServiceDeps {
   store: CloudStore
   encryptionKey: Buffer
-  /** VAPID `sub` 标识（如 `https://tchen-xiaoxiao.com` 或 `mailto:...`） */
+  /** VAPID `sub` 标识（如 `https://cloud.example.com` 或 `mailto:admin@example.com`） */
   vapidSubject?: string
   fetchImpl?: typeof fetch
+  /** 可选 DNS 解析注入（供单测验证 DNS SSRF 拦截；生产缺省走 `dns.promises.lookup`） */
+  lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>
   now?: () => number
   logger: {
     info: (...args: unknown[]) => void
@@ -112,21 +115,26 @@ export const DEFAULT_NOTIFICATION_PREFS: Omit<CloudNotificationPrefsRecord, 'upd
   approvalBypassQuiet: true,
 }
 
-const DEFAULT_VAPID_SUBJECT = 'mailto:pi-cloud@pi-workbench.local'
+const DEFAULT_VAPID_SUBJECT = 'https://cloud.example.com'
 const PUSH_REQUEST_TIMEOUT_MS = 10_000
 const MAX_BODY_CHARS = 120
 const MAX_TITLE_CHARS = 80
+const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
+const MAX_CONSECUTIVE_AUTH_FAILURES = 2
 
-/** 锁屏安全短摘要：移除控制字符与换行，防止完整命令或密钥暴露在锁屏弹窗 */
+/** 锁屏安全短摘要：移除控制字符与换行，按 Unicode 码点安全截断至上限（不劈断代理对） */
 export function sanitizeNotificationText(raw: string, maxChars = MAX_BODY_CHARS): string {
   // eslint-disable-next-line no-control-regex
   const clean = String(raw ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
-  if (clean.length <= maxChars) return clean
-  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+  const codePoints = Array.from(clean)
+  if (codePoints.length <= maxChars) return clean
+  return `${codePoints.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`
 }
 
 function clampHour(raw: unknown, fallback: number): number {
-  const n = Number(raw)
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return fallback
+  if (typeof raw === 'string' && raw.trim() === '') return fallback
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN
   if (!Number.isFinite(n)) return fallback
   return Math.min(23, Math.max(0, Math.floor(n)))
 }
@@ -234,26 +242,40 @@ export function isAllowedWebPushEndpoint(raw: string): boolean {
   if (!isAllowedCloudFetchUrl(raw)) return false
   try {
     const parsed = new URL(raw)
-    if (parsed.protocol !== 'https:') return false
-    // 额外封堵私网 IPv4 字面量，避免把推送服务当内网探测代理
-    const host = parsed.hostname.toLowerCase()
-    if (
-      /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(host) ||
-      host.startsWith('[fc') ||
-      host.startsWith('[fd') ||
-      host.startsWith('[fe80')
-    ) {
-      return false
-    }
-    return true
+    return parsed.protocol === 'https:'
   } catch {
     return false
   }
 }
 
+/** 校验 Web Push 订阅密钥格式：p256dh 必须为 65 字节未压缩 P-256 公钥点（首字节 0x04），auth 必须为 16 字节 */
+function isValidWebPushKeys(p256dh: string, auth: string): boolean {
+  if (!p256dh || !auth || p256dh.length > 256 || auth.length > 128) return false
+  if (!BASE64URL_RE.test(p256dh) || !BASE64URL_RE.test(auth)) return false
+  const pubBytes = Buffer.from(p256dh, 'base64url')
+  const authBytes = Buffer.from(auth, 'base64url')
+  if (pubBytes.length !== 65 || pubBytes[0] !== 0x04) return false
+  if (authBytes.length !== 16) return false
+  return true
+}
+
+function isStandardWebPushErrorStatus(status: number): boolean {
+  return (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    status === 410 ||
+    status === 413 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  )
+}
+
 export class CloudPushService {
   private cachedVapid: VapidKeys | null = null
   private initVapidPromise: Promise<VapidKeys> | null = null
+  private readonly authFailuresBySubId = new Map<string, number>()
 
   constructor(private readonly deps: CloudPushServiceDeps) {}
 
@@ -263,6 +285,34 @@ export class CloudPushService {
 
   private get fetchFn(): typeof fetch {
     return this.deps.fetchImpl ?? fetch
+  }
+
+  /**
+   * 投递前解析端点主机名的全部 A/AAAA 记录并逐一核验公网属性，阻断 DNS 重绑定 / 内网域名 SSRF。
+   * 仅在生产直连（未注入 fetchImpl）或显式注入 lookupImpl 时执行，避免离线单测依赖外网 DNS。
+   */
+  private async verifyEndpointPublicIps(endpoint: string): Promise<boolean> {
+    if (!this.deps.lookupImpl && this.deps.fetchImpl) return true
+    let parsed: URL
+    try {
+      parsed = new URL(endpoint)
+    } catch {
+      return false
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
+    if (!host) return false
+    if (host.startsWith('[') || host.includes(':') || /^\d+(?:\.\d+){3}$/.test(host)) {
+      return isPublicIpAddress(host)
+    }
+    try {
+      const records = this.deps.lookupImpl
+        ? await this.deps.lookupImpl(host)
+        : await dnsLookup(host, { all: true })
+      if (!Array.isArray(records) || records.length === 0) return false
+      return records.every((entry) => isPublicIpAddress(entry.address))
+    } catch {
+      return false
+    }
   }
 
   getPrefs(): CloudNotificationPrefsRecord {
@@ -289,6 +339,7 @@ export class CloudPushService {
     if (this.initVapidPromise) return this.initVapidPromise
     this.initVapidPromise = (async () => {
       const stored = this.deps.store.getVapidKeys()
+      let regeneratedAfterFailure = false
       if (stored?.publicKey && stored?.privateKeyCipher) {
         try {
           const privateKey = decryptSecret(stored.privateKeyCipher, this.deps.encryptionKey)
@@ -300,6 +351,7 @@ export class CloudPushService {
           this.cachedVapid = resolved
           return resolved
         } catch (error) {
+          regeneratedAfterFailure = true
           this.deps.logger.warn('[cloud] failed to decrypt stored VAPID key; regenerating:', error)
         }
       }
@@ -323,6 +375,21 @@ export class CloudPushService {
         privateKeyCipher: encryptSecret(privateKey, this.deps.encryptionKey),
         createdAt: this.now(),
       })
+      if (regeneratedAfterFailure) {
+        // 旧 Web Push 订阅与原 VAPID 公钥强绑定，重生成密钥后必须清理失效订阅
+        const staleWebSubs = this.deps.store
+          .listPushSubscriptions()
+          .filter((sub) => sub.kind === 'web_push')
+        for (const sub of staleWebSubs) {
+          this.deps.store.deletePushSubscription(sub.id)
+          this.authFailuresBySubId.delete(sub.id)
+        }
+        if (staleWebSubs.length > 0) {
+          this.deps.logger.info(
+            `[cloud] pruned ${staleWebSubs.length} stale Web Push subscription(s) after VAPID regeneration`
+          )
+        }
+      }
       const generated: VapidKeys = { subject, publicKey, privateKey }
       this.cachedVapid = generated
       this.deps.logger.info('[cloud] generated encrypted ES256 VAPID keypair for Web Push')
@@ -360,8 +427,8 @@ export class CloudPushService {
       if (!endpoint || !isAllowedWebPushEndpoint(endpoint)) {
         throw new Error('Web Push subscription requires a valid public HTTPS endpoint.')
       }
-      if (!p256dh || !auth || p256dh.length > 256 || auth.length > 128) {
-        throw new Error('Web Push subscription keys (p256dh and auth) are required.')
+      if (!isValidWebPushKeys(p256dh, auth)) {
+        throw new Error('Web Push subscription keys (p256dh and auth) are invalid.')
       }
       const saved = this.deps.store.upsertPushSubscription({
         id: `push-${randomBytes(6).toString('hex')}`,
@@ -464,8 +531,18 @@ export class CloudPushService {
 
     await Promise.all(
       targets.map(async (sub) => {
-        if (!isAllowedWebPushEndpoint(sub.endpoint) || !sub.p256dh || !sub.auth) {
+        if (
+          !isAllowedWebPushEndpoint(sub.endpoint) ||
+          !sub.p256dh ||
+          !sub.auth ||
+          !isValidWebPushKeys(sub.p256dh, sub.auth)
+        ) {
           errors.push({ id: sub.id, message: 'Invalid subscription endpoint or keys' })
+          return
+        }
+        if (!(await this.verifyEndpointPublicIps(sub.endpoint))) {
+          errors.push({ id: sub.id, message: 'Push endpoint resolved to a non-public address' })
+          this.deps.logger.warn(`[cloud] blocked Web Push delivery to non-public DNS target for ${sub.id}`)
           return
         }
         const target: WebPushTarget = {
@@ -493,24 +570,53 @@ export class CloudPushService {
             method: built.method,
             headers: built.headers,
             body: built.body,
+            redirect: 'error',
             signal: AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS),
           })
+          // 必须消费/取消响应体，否则 Undici 连接池在高并发或失败重试时会泄漏套接字
+          await res.body?.cancel().catch(() => undefined)
           if (res.status >= 200 && res.status < 300) {
             delivered += 1
+            this.authFailuresBySubId.delete(sub.id)
             this.deps.store.markPushSubscriptionDelivered(sub.id, this.now())
             return
           }
           if (res.status === 404 || res.status === 410) {
             this.deps.store.deletePushSubscription(sub.id)
+            this.authFailuresBySubId.delete(sub.id)
             removed += 1
             this.deps.logger.info(`[cloud] pruned expired Web Push subscription ${sub.id} (HTTP ${res.status})`)
             errors.push({ id: sub.id, status: res.status, message: 'Subscription expired and removed' })
             return
           }
-          errors.push({ id: sub.id, status: res.status, message: `Push service returned HTTP ${res.status}` })
+          if (res.status === 401 || res.status === 403) {
+            const failures = (this.authFailuresBySubId.get(sub.id) ?? 0) + 1
+            if (failures >= MAX_CONSECUTIVE_AUTH_FAILURES) {
+              this.deps.store.deletePushSubscription(sub.id)
+              this.authFailuresBySubId.delete(sub.id)
+              removed += 1
+              this.deps.logger.info(
+                `[cloud] pruned unauthorized Web Push subscription ${sub.id} after ${failures} auth failures (HTTP ${res.status})`
+              )
+              errors.push({
+                id: sub.id,
+                status: res.status,
+                message: 'Subscription authorization rejected and removed',
+              })
+              return
+            }
+            this.authFailuresBySubId.set(sub.id, failures)
+            errors.push({ id: sub.id, status: res.status, message: `Push service returned HTTP ${res.status}` })
+            return
+          }
+          if (isStandardWebPushErrorStatus(res.status)) {
+            errors.push({ id: sub.id, status: res.status, message: `Push service returned HTTP ${res.status}` })
+          } else {
+            errors.push({ id: sub.id, message: 'Push delivery rejected by endpoint' })
+          }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          errors.push({ id: sub.id, message })
+          errors.push({ id: sub.id, message: 'Push delivery failed' })
           this.deps.logger.warn(`[cloud] Web Push delivery failed for ${sub.id}: ${message}`)
         }
       })

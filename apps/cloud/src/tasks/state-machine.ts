@@ -61,6 +61,10 @@ export function transition(
     updatedAt: patch.now,
     progress: { ...task.progress, ...patch.progress, lastEventAt: patch.now },
   }
+  // 离开 waiting_human 后一律清空待回答问题，避免终态或已恢复 running 的工单残留旧问题卡片
+  if (task.status === 'waiting_human' && to !== 'waiting_human') {
+    delete next.question
+  }
   if (to === 'running' && !next.startedAt) next.startedAt = patch.now
   if (isTerminalTaskStatus(to)) {
     next.finishedAt = patch.now

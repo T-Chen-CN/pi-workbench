@@ -41,8 +41,8 @@ export function checkDispatch(
   const inScope = authorization.items.some(
     (item) =>
       item.deviceId === request.deviceId &&
-      // 路径比较用统一分隔符，避免 Windows 反斜杠与 Linux 正斜杠混用时误判
-      normalizePath(item.workspacePath) === normalizePath(request.workspacePath)
+      // 路径比较统一分隔符，且仅对 Windows 盘符 / UNC 路径大小写不敏感，保留 Linux/macOS 大小写语义
+      normalizeWorkspacePath(item.workspacePath) === normalizeWorkspacePath(request.workspacePath)
   )
   if (!inScope) return { ok: false, code: 'out-of-scope' }
 
@@ -60,8 +60,18 @@ export function consumeQuota(authorization: AuthorizationRecord, sameUnit?: bool
   }
 }
 
-function normalizePath(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+/**
+ * 归一化工作区路径用于范围比对：统一斜杠与尾部斜杠；
+ * 仅对 Windows 盘符路径（`C:/...`）或 UNC 路径（`//host/...`）做大小写不敏感比较，
+ * Linux / macOS 路径保留原大小写防止 `/srv/App` 与 `/srv/app` 混淆。
+ */
+export function normalizeWorkspacePath(value: string): string {
+  const slash = value.trim().replace(/\\/g, '/')
+  const trimmed = slash.replace(/\/+$/, '') || (slash.startsWith('/') ? '/' : '')
+  if (/^[a-zA-Z]:(?:\/|$)/.test(trimmed) || trimmed.startsWith('//')) {
+    return trimmed.toLowerCase()
+  }
+  return trimmed
 }
 
 export const DEFAULT_QUOTA = 5

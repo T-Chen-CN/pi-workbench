@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Check, ShieldAlert, ShieldCheck, X } from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import { Button, Caption, DataText, Input, StatusText } from '@pi-workbench/ui'
@@ -35,6 +35,7 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const [denyReason, setDenyReason] = useState('')
   const [busy, setBusy] = useState(false)
+  const submittingRef = useRef(false)
   const [remainingMs, setRemainingMs] = useState(() => Math.max(0, approval.expiresAt - Date.now()))
 
   useEffect(() => {
@@ -45,7 +46,9 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
   }, [approval.expiresAt])
 
   const submit = async (action: CloudToolApprovalAction) => {
-    if (busy) return
+    // 同步 ref 锁防极速双击在同一 React 渲染帧内重复发出审批响应
+    if (submittingRef.current || busy) return
+    submittingRef.current = true
     setBusy(true)
     try {
       await onRespond(
@@ -54,12 +57,18 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
         action === 'deny' && denyReason.trim() ? denyReason.trim() : undefined
       )
     } finally {
+      submittingRef.current = false
       setBusy(false)
     }
   }
 
   const displayName = approval.rawToolName || approval.toolName
   const borderClass = approval.destructive ? 'border-danger' : 'border-warning'
+  const effectiveRoleId = approval.roleId || 'default'
+  const showRoleBadge = roles.length > 1 || effectiveRoleId !== 'default'
+  const roleDisplayName =
+    roles.find((r) => r.id === effectiveRoleId)?.name ??
+    (effectiveRoleId === 'default' ? t('cloudRolesDefaultBadge') : effectiveRoleId)
 
   return (
     <div
@@ -75,11 +84,9 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
             <ShieldAlert size={15} className="flex-shrink-0 text-warning" aria-hidden="true" />
           )}
           <span className="type-label text-ink">{t('cloudApprovalTitle')}</span>
-          {approval.roleId && approval.roleId !== 'default' && (
+          {showRoleBadge && (
             <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
-              {t('cloudRolesApprovalFrom', {
-                name: roles.find((r) => r.id === approval.roleId)?.name ?? approval.roleId,
-              })}
+              {t('cloudRolesApprovalFrom', { name: roleDisplayName })}
             </Caption>
           )}
           {approval.serverName && (

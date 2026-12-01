@@ -46,6 +46,20 @@ cloud.example.com {
 			roll_size 20MiB
 			roll_keep 5
 		}
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					delete token
+					delete q
+					delete role
+					delete roleId
+					delete lastAckSeq
+					delete before
+				}
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+			}
+		}
 	}
 }

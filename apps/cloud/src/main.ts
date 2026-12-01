@@ -44,7 +44,10 @@ import {
   authorizationView,
 } from './agent/cloud-session.js'
 import { CloudSessionPool } from './agent/session-pool.js'
-import { compileRoleToolPolicy } from './roles/role-policy.js'
+import {
+  compileRoleToolPolicy,
+  resolveEffectiveSubagentMemoryContext,
+} from './roles/role-policy.js'
 import { readRoleSoulFromDisk, syncRoleFilesOnStartup } from './roles/role-files.js'
 import {
   CloudApprovalBroker,
@@ -166,10 +169,11 @@ export async function createCloudServer(
   await attachments.init()
   void attachments.pruneUnused().catch(() => undefined)
   const knowledge = new CloudKnowledgeService(store)
+  const resolvedVapidSubject = hooks.vapidSubject ?? config.vapidSubject
   const pushService = new CloudPushService({
     store,
     encryptionKey: config.encryptionKey,
-    ...(hooks.vapidSubject ? { vapidSubject: hooks.vapidSubject } : {}),
+    ...(resolvedVapidSubject ? { vapidSubject: resolvedVapidSubject } : {}),
     ...(hooks.pushFetch ? { fetchImpl: hooks.pushFetch } : {}),
     logger,
   })
@@ -207,7 +211,7 @@ export async function createCloudServer(
     getDispatcher: () => dispatcherRef as TaskDispatcher,
     attachments,
     ensureAgent: () => ensureAgent(),
-    getActiveSubagentCount: () => subagentsRef?.activeCount ?? 0,
+    getActiveSubagentCount: (roleId) => subagentsRef?.activeCountForRole(roleId) ?? 0,
     ...(hooks.subagentEventThrottleMs !== undefined
       ? { subagentEventThrottleMs: hooks.subagentEventThrottleMs }
       : {}),
@@ -252,8 +256,19 @@ export async function createCloudServer(
   const seenTaskUnreadKeys = new Set<string>()
   const pushedTaskKeys = new Set<string>()
   const initialReadState = store.getReadState()
-  /** 重启后尚未有新事件前，基于 lastReadAt 估算历史未读数；首次 markRead 清零 */
-  let persistedUnreadAtBaseline = initialReadState.lastReadAt
+  /** 重启后尚未有新事件前，按角色独立恢复上次已读时间戳基线；仅在对应角色 markRead 时清零 */
+  const persistedReadAtByRole = new Map<string, number>()
+  const persistedRoleUnreadCache = new Map<string, number>()
+  for (const row of store.listRoleReadStates()) {
+    if (row.lastReadAt > 0) {
+      persistedReadAtByRole.set(row.roleId, row.lastReadAt)
+    }
+  }
+  if (!persistedReadAtByRole.has(CLOUD_DEFAULT_ROLE_ID) && initialReadState.lastReadAt !== null) {
+    persistedReadAtByRole.set(CLOUD_DEFAULT_ROLE_ID, initialReadState.lastReadAt)
+  }
+  /** 重启后全局工单/事件未读基线（与角色聊天未读解耦），任意合法角色 markRead 后清零防风暴 */
+  let persistedGlobalUnreadAtBaseline = initialReadState.lastReadAt
   let lastReadSeqRuntime = 0
 
   function pushRoleUnreadSeq(roleId: string, seq: number): void {
@@ -267,16 +282,22 @@ export async function createCloudServer(
     if (list.length > 500) list.splice(0, list.length - 500)
   }
 
-  function computeRoleUnreadCount(roleId: string, defaultMessages?: CloudSnapshot['messages']): number {
+  function computeRoleUnreadCount(roleId: string, roleMessages?: CloudSnapshot['messages']): number {
     const id = roleId || CLOUD_DEFAULT_ROLE_ID
     const lastRead = lastReadSeqByRole.get(id) ?? 0
     const live = (unreadSeqsByRole.get(id) ?? []).filter((seq) => seq > lastRead).length
-    if (id === CLOUD_DEFAULT_ROLE_ID && persistedUnreadAtBaseline !== null && defaultMessages) {
-      let persisted = 0
-      for (const message of defaultMessages) {
-        if (message.role === 'assistant' && message.at > persistedUnreadAtBaseline) persisted += 1
+    const persistedBaseline = persistedReadAtByRole.get(id)
+    if (persistedBaseline !== undefined) {
+      if (roleMessages) {
+        let persisted = 0
+        for (const message of roleMessages) {
+          if (message.role === 'assistant' && message.at > persistedBaseline) persisted += 1
+        }
+        persistedRoleUnreadCache.set(id, persisted)
+        return Math.max(live, persisted)
       }
-      return Math.max(live, persisted)
+      const cached = persistedRoleUnreadCache.get(id) ?? 0
+      if (cached > 0) return Math.max(live, cached)
     }
     return live
   }
@@ -333,7 +354,8 @@ export async function createCloudServer(
         .notify({
           category: 'approvalRequired',
           title: `Pi Cloud · ${rolePrefix}需要确认外部操作`,
-          body: approval.summary ? `${label}：${approval.summary}` : label,
+          // 锁屏脱敏：仅展示服务与工具名，绝不下发可能含敏感参数的 approval.summary
+          body: label,
           url: `/?role=${encodeURIComponent(approvalRoleId)}`,
           tag: `approval-${approval.requestId}`,
           urgent: true,
@@ -360,20 +382,20 @@ export async function createCloudServer(
         role.id === CLOUD_DEFAULT_ROLE_ID ? messages : undefined
       )
     }
-    const liveTotal = globalLiveUnread + rolesUnread
-    if (persistedUnreadAtBaseline === null) return liveTotal
-    // 进程重启后 lastSeq 归零：若用户上次已读时间早于已落盘的终态工单，补计它们
     let persistedTasks = 0
-    for (const task of store.listTasks()) {
-      const doneAt = task.finishedAt ?? task.updatedAt
-      if (
-        (task.status === 'waiting_human' || isTerminalTaskStatus(task.status)) &&
-        doneAt > persistedUnreadAtBaseline
-      ) {
-        persistedTasks += 1
+    if (persistedGlobalUnreadAtBaseline !== null) {
+      // 进程重启后 lastSeq 归零：若用户上次已读时间早于已落盘的终态/等待决定工单，补计它们
+      for (const task of store.listTasks()) {
+        const doneAt = task.finishedAt ?? task.updatedAt
+        if (
+          (task.status === 'waiting_human' || isTerminalTaskStatus(task.status)) &&
+          doneAt > persistedGlobalUnreadAtBaseline
+        ) {
+          persistedTasks += 1
+        }
       }
     }
-    return Math.max(liveTotal, rolesUnread + persistedTasks)
+    return rolesUnread + Math.max(globalLiveUnread, persistedTasks)
   }
 
   async function markRead(
@@ -390,6 +412,14 @@ export async function createCloudServer(
     const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
 
     if (cleanRoleId) {
+      if (cleanRoleId !== CLOUD_DEFAULT_ROLE_ID && !store.getRole(cleanRoleId)) {
+        return {
+          lastReadSeq: lastReadSeqRuntime,
+          unreadCount: computeUnreadCount(),
+          roleId: cleanRoleId,
+          roleUnreadCount: 0,
+        }
+      }
       const prevRoleSeq = lastReadSeqByRole.get(cleanRoleId) ?? 0
       const nextRoleSeq = Math.max(prevRoleSeq, targetSeq)
       lastReadSeqByRole.set(cleanRoleId, nextRoleSeq)
@@ -397,9 +427,11 @@ export async function createCloudServer(
       if (list) {
         while (list.length > 0 && list[0] <= nextRoleSeq) list.shift()
       }
-      if (cleanRoleId === CLOUD_DEFAULT_ROLE_ID) {
-        persistedUnreadAtBaseline = null
-      }
+      // 仅清理当前角色的持久化聊天未读基线，保留其他角色的未读消息不被误清
+      persistedReadAtByRole.delete(cleanRoleId)
+      persistedRoleUnreadCache.delete(cleanRoleId)
+      // 同时清理全局事件与重启前持久化任务基线，避免非默认角色下因未清基线引发无限 mark_read 风暴
+      persistedGlobalUnreadAtBaseline = null
       lastReadSeqRuntime = Math.max(lastReadSeqRuntime, nextRoleSeq)
       while (unreadEventSeqs.length > 0 && unreadEventSeqs[0] <= lastReadSeqRuntime) {
         unreadEventSeqs.shift()
@@ -420,7 +452,9 @@ export async function createCloudServer(
     }
 
     lastReadSeqRuntime = Math.max(lastReadSeqRuntime, targetSeq)
-    persistedUnreadAtBaseline = null
+    persistedGlobalUnreadAtBaseline = null
+    persistedReadAtByRole.clear()
+    persistedRoleUnreadCache.clear()
     while (unreadEventSeqs.length > 0 && unreadEventSeqs[0] <= lastReadSeqRuntime) {
       unreadEventSeqs.shift()
     }
@@ -484,10 +518,19 @@ export async function createCloudServer(
     }
   )
 
+  const broadcastAuthorizationsUpdated = (): void => {
+    hub.publish({
+      type: 'authorizations_updated',
+      authorizations: store.activeAuthorizations().map(authorizationView),
+      at: Date.now(),
+    })
+  }
+
   const dispatcher = new TaskDispatcher({
     store,
     hub,
     logger,
+    onAuthorizationsChanged: broadcastAuthorizationsUpdated,
     wake: async (payload) => {
       const targetRoleId = payload.roleId || CLOUD_DEFAULT_ROLE_ID
       const opened = await sessionPool.ensureOpen(targetRoleId)
@@ -523,6 +566,10 @@ export async function createCloudServer(
     getMcpToolInfo: (name) =>
       typeof agent.getMcpToolInfo === 'function' ? agent.getMcpToolInfo(name) : null,
     isInteractiveTurn: (roleId) => sessionPool.isInteractiveTurn(roleId),
+    onInteractiveTurnChange: (roleId, interactive) =>
+      sessionPool.setInteractiveTurn(roleId, interactive),
+    onApprovalWaitStart: (roleId) => sessionPool.pauseWatchdogForApproval(roleId),
+    onApprovalWaitEnd: (roleId) => sessionPool.resumeWatchdogForApproval(roleId),
     ...(hooks.approvalTimeoutMs !== undefined ? { timeoutMs: hooks.approvalTimeoutMs } : {}),
   })
 
@@ -534,29 +581,48 @@ export async function createCloudServer(
     ensureReady: () => ensureAgent({ applyPendingConfig: false }),
     runPrompt:
       hooks.runEphemeralPrompt ??
-      ((options) => agent.runEphemeralPrompt(options)),
-    buildExtensionFactories: (targetRole) => [
-      createCloudWebGuardExtension(logger),
-      createCloudToolsExtension({ store, hub, dispatcher, roleId: targetRole?.id }),
-      createCloudMemoryToolsExtension(
-        memoryStore,
-        targetRole
-          ? {
-              getRoleContext: () => ({
-                roleId: targetRole.id,
-                isDefault: targetRole.isDefault,
-                memoryPolicy: targetRole.memoryPolicy,
-              }),
+      ((options) =>
+        agent.runEphemeralPrompt({
+          ...options,
+          isToolPolicyAllowed: (toolName) => {
+            const policy = approvalBroker.resolvePolicy(toolName)
+            if (policy === 'allow') return { allowed: true }
+            return {
+              allowed: false,
+              reason: `Tool "${toolName}" has approval policy "${policy}" and cannot run in a read-only background subtask.`,
             }
-          : {}
-      ),
-      createCloudKnowledgeToolsExtension(knowledge, {
-        allowWrite: false,
-        ...(targetRole?.knowledgeTags?.length
-          ? { getPreferredTags: () => targetRole.knowledgeTags }
-          : {}),
-      }),
-    ],
+          },
+        })),
+    buildExtensionFactories: (targetRole, callerRole) => {
+      const effectiveMemoryCtx = resolveEffectiveSubagentMemoryContext(
+        callerRole ?? null,
+        targetRole ?? null
+      )
+      const effectiveKnowledgeRole = targetRole ?? callerRole ?? null
+      return [
+        createCloudWebGuardExtension(logger),
+        createCloudToolsExtension({
+          store,
+          hub,
+          dispatcher,
+          roleId: targetRole?.id ?? callerRole?.id,
+        }),
+        createCloudMemoryToolsExtension(
+          memoryStore,
+          effectiveMemoryCtx
+            ? {
+                getRoleContext: () => effectiveMemoryCtx,
+              }
+            : {}
+        ),
+        createCloudKnowledgeToolsExtension(knowledge, {
+          allowWrite: false,
+          ...(effectiveKnowledgeRole?.knowledgeTags?.length
+            ? { getPreferredTags: () => effectiveKnowledgeRole.knowledgeTags }
+            : {}),
+        }),
+      ]
+    },
     readRoleSoul: (role) => readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt),
     onCompleted: async (run) => {
       const callerRoleId = run.callerRoleId || CLOUD_DEFAULT_ROLE_ID
@@ -604,11 +670,15 @@ export async function createCloudServer(
     onFire: async (schedule, ctx) => {
       const configuredRoleId = schedule.roleId || CLOUD_DEFAULT_ROLE_ID
       const roleRecord = store.getRole(configuredRoleId)
-      const effectiveRole =
-        roleRecord && !roleRecord.archived
-          ? roleRecord
-          : store.getRole(CLOUD_DEFAULT_ROLE_ID)
-      const effectiveRoleId = effectiveRole?.id ?? CLOUD_DEFAULT_ROLE_ID
+      if (!roleRecord || roleRecord.archived) {
+        // 严禁将已归档或已删除角色的定时任务静默回落/提权到 default 主管家
+        return {
+          ok: false,
+          error: `Role "${configuredRoleId}" is archived or deleted; schedule skipped.`,
+        }
+      }
+      const effectiveRole = roleRecord
+      const effectiveRoleId = effectiveRole.id
 
       if (schedule.executionMode === 'subagent') {
         const spawned = await subagents.spawn({
@@ -649,7 +719,8 @@ export async function createCloudServer(
           .notify({
             category: 'scheduleFired',
             title: `Pi Cloud · ${rolePrefix}定时提醒：${schedule.title}`,
-            body: schedule.prompt,
+            // 锁屏脱敏：不发送可能含私有上下文的原始 schedule.prompt
+            body: '定时提醒已触发，点击查看详情',
             url: `/?role=${encodeURIComponent(effectiveRoleId)}`,
             tag: `schedule-${schedule.id}`,
           })
@@ -666,20 +737,23 @@ export async function createCloudServer(
   async function buildSnapshot(): Promise<CloudSnapshot> {
     // 历史在落盘的会话里，但要经 AgentManager 投影就得先初始化。
     // GET /v1/snapshot 保持无破坏性：仅在尚未初始化时懒启动，绝不触发已运行实例的销毁/重建（配置轮换只在轮次边界生效）。
-    await ensureAgent({ applyPendingConfig: false }).catch(() => false)
+    const ready = await ensureAgent({ applyPendingConfig: false }).catch(() => false)
     // 覆盖 HTTP GET /v1/snapshot 直接拉取（尚未建 WS 时同样能拿到离线期汇总）
     if (store.getLastClientLeftAt() !== null) {
       latchAwaySummary()
     }
-    const messages = await session.history()
+    // 必须在 await session.history() 之前捕获基准游标，否则异步窗口内发布的事件会被 finishInitial 漏补
+    const baseSeq = hub.lastClientSeq()
+    const messages = ready ? await session.history() : []
     const roles = sessionPool.listRoleSummaries((roleId) =>
       computeRoleUnreadCount(roleId, roleId === CLOUD_DEFAULT_ROLE_ID ? messages : undefined)
     )
     return {
       serverVersion: config.version,
       protocol: CLOUD_PROTOCOL_VERSION,
+      bootId: hub.bootId,
       capabilities: [...CLOUD_PROTOCOL_CAPABILITIES],
-      lastSeq: hub.lastClientSeq(),
+      lastSeq: baseSeq,
       lastReadSeq: lastReadSeqRuntime,
       unreadCount: computeUnreadCount(messages),
       activeRoleId: CLOUD_DEFAULT_ROLE_ID,
@@ -693,7 +767,10 @@ export async function createCloudServer(
       units: dispatcher.unitViews(),
       authorizations: store.activeAuthorizations().map(authorizationView),
       pendingApprovals: approvalBroker.listPending(),
-      subagentRuns: subagents.list(30),
+      // 快照内省略后台任务完整长报告（仅带 summary，完整正文按需 GET /v1/subagents/:id 拉取），控制帧体积
+      subagentRuns: subagents
+        .list(30)
+        .map((run) => (run.report ? { ...run, report: undefined } : run)),
       ...(activeAwaySummary ? { awaySummary: activeAwaySummary } : {}),
     }
   }
@@ -704,9 +781,16 @@ export async function createCloudServer(
     dispatcher,
     session,
     sessionPool,
+    isAgentReady: () => agentReady,
     listRoleSummaries: (includeArchived) =>
       sessionPool.listRoleSummaries((roleId) => computeRoleUnreadCount(roleId), { includeArchived }),
     onRolesChanged: broadcastRolesUpdated,
+    onRoleDeleted: (roleId) => {
+      unreadSeqsByRole.delete(roleId)
+      lastReadSeqByRole.delete(roleId)
+      persistedReadAtByRole.delete(roleId)
+      persistedRoleUnreadCache.delete(roleId)
+    },
     loginLimiter,
     pairLimiter,
     snapshot: buildSnapshot,
@@ -714,6 +798,7 @@ export async function createCloudServer(
     modelsStore,
     onDeviceRevoked: (deviceId) => hub.disconnectDevice(deviceId),
     onWorkspacesUpdated: (deviceId) => publishDevice(deviceId),
+    onAuthorizationsChanged: broadcastAuthorizationsUpdated,
     onLogout: () => hub.disconnectWebClients(),
     onMarkRead: (seq, roleId) => markRead(seq, roleId),
     memoryStore,
@@ -721,13 +806,7 @@ export async function createCloudServer(
     getMcpStatuses: () =>
       typeof agent.getMcpStatuses === 'function' ? agent.getMcpStatuses() : [],
     onMcpChanged: () => scheduleMcpReload(),
-    onWebSearchChanged: async () => {
-      await applyCloudWebSearchRuntime(
-        config.agentDir,
-        loadCloudWebSearchConfig(store, config.encryptionKey, logger)
-      )
-      scheduleWebSearchReload()
-    },
+    onWebSearchChanged: () => scheduleWebSearchReload(),
     scheduler,
     attachments,
     knowledge,
@@ -752,12 +831,17 @@ export async function createCloudServer(
           sendJson(res, 400, { error: 'bad-request' })
           return
         }
-        if ((req.method ?? 'GET') === 'GET') {
+        const method = req.method ?? 'GET'
+        if (method === 'GET' || method === 'HEAD') {
           const served = await serveStatic(
             config.webDir || defaultWebDir(),
             url.pathname,
             res,
-            req.headers['accept-encoding']
+            req.headers['accept-encoding'],
+            {
+              method,
+              ifNoneMatch: req.headers['if-none-match'],
+            }
           )
           if (served) return
         }
@@ -808,6 +892,7 @@ export async function createCloudServer(
         }
         // 游标 0 / 非数字都等于「没有游标」→ 首连必须发整份快照（见 normalizeResumeCursor）
         const resumeFrom = normalizeResumeCursor(url.searchParams.get('lastAckSeq'))
+        const clientBootId = url.searchParams.get('bootId')?.trim() || null
 
         if (url.pathname === CLOUD_WS_PATHS.device) {
           const device = authenticateDevice(req)
@@ -842,7 +927,8 @@ export async function createCloudServer(
             hub.addClient(
               ws,
               Number.isFinite(resumeFrom) ? resumeFrom : null,
-              clientAuth.deviceId
+              clientAuth.deviceId,
+              clientBootId
             )
           })
           return
@@ -902,7 +988,7 @@ export async function createCloudServer(
     if (closing) return
     switch (frame.type) {
       case 'resume':
-        await hub.resumeClient(peer, frame.lastAckSeq)
+        await hub.resumeClient(peer, frame.lastAckSeq, frame.bootId)
         return
       case 'ack':
         return
@@ -1138,6 +1224,7 @@ export async function createCloudServer(
       return
     }
     await store.saveAuthorization(record)
+    broadcastAuthorizationsUpdated()
     hub.publish({
       type: 'notice',
       level: 'info',
@@ -1178,6 +1265,12 @@ export async function createCloudServer(
       await store.updateDevice(peer.deviceId, { workspaces: sanitize(frame.workspaces) })
       publishDevice(peer.deviceId)
       await reconcileTasksOnHello(peer.deviceId, frame.runningTasks)
+      // 必须等设备首帧 hello 与运行中工单对账全部完成后，再重放离线期间积压的待投递帧
+      hub.replayDevicePending(peer.deviceId)
+      return
+    }
+    if (frame.type === 'resume') {
+      hub.replayDevice(peer, frame.lastAckSeq)
       return
     }
     if (frame.type === 'workspaces') {
@@ -1344,9 +1437,15 @@ export async function createCloudServer(
     })
   }
 
-  function scheduleWebSearchReload(): void {
+  async function scheduleWebSearchReload(): Promise<void> {
     webSearchRevision += 1
-    if (closing || !agentReady || sessionPool.hasAnyBusy() || subagents.hasActiveRuns()) return
+    // 会话或后台子任务在途时绝不中途篡改进程环境变量与 web-search.json，延后至轮次边界 startAgent 生效
+    if (closing || sessionPool.hasAnyBusy() || subagents.hasActiveRuns()) return
+    await applyCloudWebSearchRuntime(
+      config.agentDir,
+      loadCloudWebSearchConfig(store, config.encryptionKey, logger)
+    )
+    if (!agentReady) return
     void applyConfig().catch((error) => {
       logger.warn('[cloud] scheduled web search reload failed:', error)
     })
@@ -1354,6 +1453,9 @@ export async function createCloudServer(
 
   let lastActivityAt = Date.now()
   let dreamRunning = false
+  let lastDreamSettledAt = 0
+  let dreamBackoffUntil = 0
+  let dreamConsecutiveFailures = 0
 
   const completeAuxiliary: AuxiliaryCompleter =
     hooks.completeAuxiliary ??
@@ -1367,13 +1469,22 @@ export async function createCloudServer(
       if (trigger === 'manual') {
         await ensureAgent().catch(() => false)
       }
+      const validRoleIds = new Set(
+        store.listRoles({ includeArchived: true }).map((role) => role.id)
+      )
       const record = await runDreamConsolidation(
         memoryStore,
         trigger,
         completeAuxiliary,
         Date.now(),
-        targetRoleId
+        targetRoleId,
+        { validRoleIds }
       )
+      dreamConsecutiveFailures = 0
+      dreamBackoffUntil = 0
+      if (trigger === 'idle') {
+        lastDreamSettledAt = Date.now()
+      }
       if (record) {
         hub.publish({
           type: 'notice',
@@ -1386,6 +1497,16 @@ export async function createCloudServer(
       }
       return record
     } catch (error) {
+      dreamConsecutiveFailures += 1
+      const backoffMs = Math.min(
+        60 * 60_000,
+        5 * 60_000 * Math.pow(3, Math.max(0, dreamConsecutiveFailures - 1))
+      )
+      dreamBackoffUntil = Date.now() + backoffMs
+      if (trigger === 'idle' && dreamConsecutiveFailures >= 5) {
+        // 连续多次失败后停止空转，待下一次用户活动后再重新评估
+        lastDreamSettledAt = Date.now()
+      }
       logger.warn('[cloud] dream consolidation failed:', error)
       return null
     } finally {
@@ -1559,6 +1680,8 @@ export async function createCloudServer(
       logger.info(`[cloud] applying new cloud config: ${resolved.providerId} / ${resolved.model}`)
       agentReady = false
       runningConfigStamp = null
+      // 尝试新配置前必须先清空旧回滚覆盖，否则 credentials.readConfig 会一直读回滚旧密钥导致新配置永久无法生效
+      rollbackConfigOverride = null
       sessionPool.detachAllAfterAgentDispose()
       await agent.dispose().catch((error) => {
         logger.warn('[cloud] agent dispose failed:', error)
@@ -1644,11 +1767,20 @@ export async function createCloudServer(
         })
         return false
       }
-      // 刚失败过的那份配置不再重试；有上一份可用配置就用它起来
+      // 刚失败过的那份配置不再重试；有上一份可用配置就用它起来（挂载回滚覆盖凭证，避免读磁盘坏密钥）
       if (failedConfigStamp === resolved.stamp) {
-        if (lastGoodConfig) return startAgent(lastGoodConfig)
+        if (lastGoodConfig) {
+          rollbackConfigOverride = {
+            providerId: lastGoodConfig.providerId,
+            credentialCipher: lastGoodConfig.credentialCipher,
+          }
+          const ok = await startAgent(lastGoodConfig)
+          if (!ok) rollbackConfigOverride = null
+          return ok
+        }
         return false
       }
+      rollbackConfigOverride = null
       // 首次建运行时**不探测**：拉历史（buildSnapshot → 这里）不能依赖供应商可达，
       // 否则网络抖一下连历史都看不见了。坏 Key 会在轮换时（有旧运行时可比）被拦下。
       const ok = await startAgent(resolved)
@@ -1683,8 +1815,9 @@ export async function createCloudServer(
       !sessionPool.hasAnyBusy() &&
       !subagents.hasActiveRuns() &&
       !hasActiveTasks() &&
+      now >= dreamBackoffUntil &&
       now - lastActivityAt >= CLOUD_DREAM_IDLE_MS &&
-      lastActivityAt > memoryStore.lastDreamAt() &&
+      lastActivityAt > Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt) &&
       memoryStore.listMemories().some((item) => item.source !== 'manual')
     ) {
       void triggerDream('idle')
@@ -1715,7 +1848,9 @@ export async function createCloudServer(
         server.once('error', reject)
         server.listen(config.port, config.host, () => {
           hub.startHeartbeat()
-          void ensureAgent()
+          void ensureAgent().catch((error) => {
+            logger.warn('[cloud] initial ensureAgent failed:', error)
+          })
           const address = server.address()
           const port = typeof address === 'object' && address ? address.port : config.port
           logger.info(`[cloud] listening on ${config.host}:${port}`)
@@ -1758,19 +1893,23 @@ export async function createCloudServer(
             }),
           ])
         }
-        // 2. 停止调度器、审批代理、后台子任务与 WS 连接并等在途设备帧收尾
+        // 2. 停止调度器、审批代理、后台子任务与 WS 连接并等在途设备帧与后台子任务收尾
         scheduler.stop()
         approvalBroker.dispose('Cloud service is shutting down.')
         subagents.dispose()
         hub.stop()
         wsServer.close()
         await serverClosed
-        await Promise.allSettled([...deviceFrameChains.values()])
-        // 3. 停止并释放云端 Agent（先等在途初始化/重载收尾，确保 McpClientHost 全部子进程与传输被完整关闭）
+        await Promise.allSettled([
+          ...deviceFrameChains.values(),
+          scheduler.awaitIdle(3_000),
+          subagents.awaitIdle(3_000),
+        ])
+        // 3. 停止并释放云端 Agent（先等在途初始化/重载收尾，确保所有角色会话与 McpClientHost 子进程完整关闭）
         sessionPool.dispose()
         if (applyingConfig) await applyingConfig.catch(() => undefined)
         if (agentInitializing) await agentInitializing.catch(() => undefined)
-        await session.stopReply().catch(() => undefined)
+        await sessionPool.stopAllReplies().catch(() => undefined)
         await agent.dispose().catch(() => undefined)
         // 4. 最后刷盘并关闭 store，确保上述所有收尾逻辑都不碰已关闭句柄
         await memoryStore.flush().catch(() => undefined)

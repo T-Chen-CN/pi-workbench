@@ -1,12 +1,35 @@
 /**
- * 云端连接 IPC（配对 / 解绑 / 状态 / 工作区刷新）。
+ * 云端连接 IPC（配对 / 解绑 / 状态 / 工作区刷新 / 桌面控制面代理）。
  *
- * 只有「这台机器连哪台云端」走 IPC；工单内容和云端会话都不经过桌面端——
- * 那是 Web 客户端与云端之间的通道（F-34）。
+ * 所有云端通道一律经 `handleTypedIpc` 注册，使 `IPC_INVOKE_SCHEMAS` 全部运行时 Zod 校验生效；
+ * 全部代理 `fetch()` 强制 `redirect: 'error'` + `normalizeBaseUrl(link.baseUrl)` 二次校验并验证
+ * `content-type: application/json`，防止反向代理重定向泄密或 HTML 200 误判成功。
  */
 
-import type { McpServerInput, McpServerStatus, McpToolInfo } from 'pi-bridge'
-import { handleIpc } from './register.js'
+import type { McpServerStatus, McpToolInfo } from 'pi-bridge'
+import { handleTypedIpc } from './register.js'
+import type {
+  CloudAttachmentItemContract,
+  CloudCatalogModel,
+  CloudConfigResult,
+  CloudDocItemContract,
+  CloudDreamItemContract,
+  CloudKnowledgeDocItemContract,
+  CloudKnowledgeSearchHitContract,
+  CloudMemoryItemContract,
+  CloudNotificationConfigContract,
+  CloudNotificationPrefsContract,
+  CloudNotificationTestResultContract,
+  CloudPendingApprovalContract,
+  CloudPushSubscriptionItemContract,
+  CloudRoleDetailContract,
+  CloudRoleTemplateContract,
+  CloudScheduleItemContract,
+  CloudScheduleRunItemContract,
+  CloudSessionStatusContract,
+  CloudSubagentRunItemContract,
+  CloudToolApprovalPolicyItemContract,
+} from './contract.js'
 import {
   cloudPairSchema,
   cloudSaveConfigSchema,
@@ -70,6 +93,11 @@ const CLIENT_FRAME_TYPES = new Set([
   'ping',
 ])
 
+function isJsonContentType(response: Response): boolean {
+  const ct = response.headers?.get?.('content-type') ?? ''
+  return ct.toLowerCase().includes('application/json')
+}
+
 function ensureClientBridge(context: CloudIpcContext): CloudClientBridge {
   if (clientBridge) return clientBridge
   clientBridge = new CloudClientBridge({
@@ -86,13 +114,25 @@ async function ensureAgent(context: CloudIpcContext): Promise<DeviceAgent> {
     logger: context.logger,
     dataDir: `${getAppDir()}/data/cloud`,
     getWorkspaces: async () => describeWorkspaces(context.listWorkspacePaths()),
-    isAllowedWorkspace: (workspacePath: string) => {
+    isAllowedWorkspace: async (workspacePath: string) => {
       if (isTrustedWorkspacePath(workspacePath)) return true
       const target = canonicalizePath(workspacePath)
       if (!target) return false
       const normalized = normalizeForComparison(target)
-      return context.listWorkspacePaths().some((item) => {
-        const canonical = canonicalizePath(item)
+      const registered = context.listWorkspacePaths()
+      if (
+        registered.some((item) => {
+          const canonical = canonicalizePath(item)
+          return canonical !== null && normalizeForComparison(canonical) === normalized
+        })
+      ) {
+        return true
+      }
+      // Monorepo 子目录工作区上报给云端的是其 Git toplevel；必须按同一解析结果核验，否则合法子目录仓库派活必拒
+      const described = await describeWorkspaces(registered)
+      return described.some((ws) => {
+        if (!ws.isGit) return false
+        const canonical = canonicalizePath(ws.path)
         return canonical !== null && normalizeForComparison(canonical) === normalized
       })
     },
@@ -129,7 +169,7 @@ async function ensureAgent(context: CloudIpcContext): Promise<DeviceAgent> {
   return deviceAgent
 }
 
-/** 启动时若有配对记录就自动连上（失败只记日志，不影响应用启动） */
+/** 启动时若有配对记录就自动拉起设备通道与桌面控制面通道（失败只记日志，不影响应用启动） */
 export async function startCloudDeviceAgentIfLinked(context: CloudIpcContext): Promise<void> {
   const link = readCloudLink()
   if (!link) return
@@ -137,54 +177,106 @@ export async function startCloudDeviceAgentIfLinked(context: CloudIpcContext): P
   void agent.start().catch((error) => {
     context.logger.warn('[Cloud] device agent failed to start:', error)
   })
+  // 同步打开桌面控制面 WS，确保用户尚未点开云端页时托盘角标与原生桌面通知仍能即时生效
+  ensureClientBridge(context).open()
 }
 
-/** 退出前把在跑的工单标 interrupted 并尽量送出队列 */
+/** 系统代理开关变更后热重连已建立的云端 WS 连接 */
+export function reconnectCloudForProxyChange(): void {
+  if (!readCloudLink()) return
+  if (deviceAgent) {
+    void deviceAgent.reconnect().catch(() => undefined)
+  }
+  clientBridge?.reconnectForProxyChange()
+}
+
+/** 退出前并行把在跑的工单标 interrupted + flush 队列并中止在途执行器，最后关闭连接 */
 export async function shutdownCloudDeviceAgent(): Promise<void> {
   clientBridge?.close()
   clientBridge = null
   if (!deviceAgent) return
   const agent = deviceAgent
   deviceAgent = null
-  await agent.interruptRunning().catch(() => undefined)
-  await agent.stop().catch(() => undefined)
+  await agent.shutdown(1_000).catch(() => undefined)
 }
 
 export function registerCloudIpc(context: CloudIpcContext): void {
-  handleIpc('cloud:linkStatus', async () => {
+  const cloudRequest = async (
+    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+    apiPath: string,
+    body?: unknown,
+    timeoutMs = 25_000
+  ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }> => {
+    const link = readCloudLink()
+    if (!link) return { ok: false, error: 'This device is not paired' }
+    const baseUrl = normalizeBaseUrl(link.baseUrl)
+    if (!baseUrl) return { ok: false, error: 'Invalid cloud base URL; pair again.' }
+    const token = readCloudClientToken(link)
+    if (!token) return { ok: false, error: 'Saved token cannot be decrypted; pair again.' }
+    try {
+      const response = await fetch(`${baseUrl}${apiPath}`, {
+        method,
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!response.ok) {
+        const errPayload = isJsonContentType(response)
+          ? ((await response.json().catch(() => ({}))) as Record<string, unknown>)
+          : {}
+        return { ok: false, error: String(errPayload.error ?? `HTTP ${response.status}`) }
+      }
+      if (response.status === 204) return { ok: true, data: {} }
+      if (!isJsonContentType(response)) {
+        const ct = response.headers?.get?.('content-type') || 'unknown'
+        return { ok: false, error: `Unexpected cloud response content-type: ${ct}` }
+      }
+      const parsed = (await response.json().catch(() => null)) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: 'Invalid JSON response from cloud' }
+      }
+      return { ok: true, data: parsed as Record<string, unknown> }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  handleTypedIpc('cloud:linkStatus', async () => {
     const link = readCloudLink()
     const state = deviceAgent?.getState()
     return {
       success: true,
       link: toLinkView(link),
-      state: state ?? { status: readCloudLink() ? 'offline' : 'unlinked', pending: 0 },
+      state: state ?? { status: link ? 'offline' : 'unlinked', pending: 0 },
       dataDir: `${getAppDir()}/data/cloud`,
     }
   })
 
   /** 配对：云端返回 deviceId + token，本机加密落盘后立刻连接 */
-  handleIpc(
-    'cloud:pair',
-    async (
-      _event,
-      input: { baseUrl?: string; code?: string; deviceName?: string }
-    ) => {
-      const parsed = parseIpcInput(cloudPairSchema, input)
-      if (!parsed.ok) return { success: false, error: parsed.error }
-      const baseUrl = normalizeBaseUrl(parsed.data.baseUrl)
-      const code = parsed.data.code.trim()
-      if (!baseUrl) return { success: false, error: 'Cloud address is required' }
-      if (!/^\d{6}$/.test(code)) return { success: false, error: 'The pairing code is 6 digits' }
+  handleTypedIpc('cloud:pair', async (_event, input) => {
+    const parsed = parseIpcInput(cloudPairSchema, input)
+    if (!parsed.ok) return { success: false, error: parsed.error }
+    const baseUrl = normalizeBaseUrl(parsed.data.baseUrl)
+    const code = parsed.data.code.trim()
+    const deviceName = parsed.data.deviceName?.trim() || 'Pi Workbench'
+    if (!baseUrl) return { success: false, error: 'Cloud address is required' }
+    if (!/^\d{6}$/.test(code)) return { success: false, error: 'The pairing code is 6 digits' }
 
+    try {
       const workspaces = await describeWorkspaces(context.listWorkspacePaths())
       let response: Response
       try {
         response = await fetch(`${baseUrl}/v1/pair`, {
           method: 'POST',
+          redirect: 'error',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             code,
-            deviceName: input?.deviceName || 'Pi Workbench',
+            deviceName,
             platform: process.platform,
             workspaces,
           }),
@@ -193,7 +285,10 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       } catch (error) {
         return {
           success: false,
-          error: error instanceof Error ? `Cannot reach ${baseUrl}: ${error.message}` : 'Cannot reach the cloud',
+          error:
+            error instanceof Error
+              ? `Cannot reach ${baseUrl}: ${error.message}`
+              : 'Cannot reach the cloud',
         }
       }
       if (!response.ok) {
@@ -206,19 +301,22 @@ export function registerCloudIpc(context: CloudIpcContext): void {
               : 'The pairing code is invalid or expired.',
         }
       }
-      const payload = (await response.json()) as {
+      if (!isJsonContentType(response)) {
+        return { success: false, error: 'The cloud returned a non-JSON pairing response' }
+      }
+      const payload = (await response.json().catch(() => null)) as {
         deviceId?: string
         token?: string
         clientToken?: string
-      }
-      if (!payload.deviceId || !payload.token) {
+      } | null
+      if (!payload || !payload.deviceId || !payload.token) {
         return { success: false, error: 'The cloud returned an unexpected pairing response' }
       }
 
       await saveCloudLink({
         baseUrl,
         deviceId: payload.deviceId,
-        deviceName: input?.deviceName || 'Pi Workbench',
+        deviceName,
         token: payload.token,
         ...(payload.clientToken ? { clientToken: payload.clientToken } : {}),
       })
@@ -230,32 +328,43 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       }
       const agent = await ensureAgent(context)
       await agent.start()
-      // 换了 token：客户端通道必须重连，否则还在用旧凭据
+      // 换了 token：客户端通道必须重连并用新凭据打开
       clientBridge?.close()
       clientBridge = null
+      ensureClientBridge(context).open()
       return { success: true, link: toLinkView(readCloudLink()), state: agent.getState() }
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+      }
     }
-  )
+  })
 
-  handleIpc('cloud:unlink', async () => {
+  handleTypedIpc('cloud:unlink', async () => {
     clientBridge?.close()
     clientBridge = null
     const link = readCloudLink()
     const agent = deviceAgent
-    // 必须置空 deviceAgent：unlink 会把内部 runner.disposed 置 true，否则同进程重新配对会永久丢单
+    // 必须置空并无条件停止 deviceAgent：即使磁盘凭据已损毁也不能留下仍在运行的旧执行器或 WS
     deviceAgent = null
-    if (link && agent) await agent.unlink()
+    if (agent) await agent.unlink().catch(() => undefined)
     await clearCloudLink()
     // 尽力通知云端吊销（服务端已支持设备用自身 Bearer Token 自吊销并踢线）
     if (link) {
       try {
+        const baseUrl = normalizeBaseUrl(link.baseUrl)
         const token = readCloudToken(link)
-        if (token) {
-          const response = await fetch(`${link.baseUrl}/v1/devices/${encodeURIComponent(link.deviceId)}`, {
-            method: 'DELETE',
-            headers: { authorization: `Bearer ${token}` },
-            signal: AbortSignal.timeout(8_000),
-          })
+        if (baseUrl && token) {
+          const response = await fetch(
+            `${baseUrl}/v1/devices/${encodeURIComponent(link.deviceId)}`,
+            {
+              method: 'DELETE',
+              redirect: 'error',
+              headers: { authorization: `Bearer ${token}` },
+              signal: AbortSignal.timeout(8_000),
+            }
+          )
           if (!response.ok) {
             context.logger.warn(`[Cloud] revoke returned HTTP ${response.status}`)
           }
@@ -267,31 +376,31 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc('cloud:reconnect', async () => {
+  handleTypedIpc('cloud:reconnect', async () => {
     if (!readCloudLink()) return { success: false, error: 'This device is not paired' }
     const agent = await ensureAgent(context)
     await agent.reconnect()
     return { success: true, state: agent.getState() }
   })
 
-  handleIpc('cloud:refreshWorkspaces', async () => {
+  handleTypedIpc('cloud:refreshWorkspaces', async () => {
     if (!deviceAgent) return { success: false, error: 'Not linked' }
     await deviceAgent.refreshWorkspaces()
     return { success: true, workspaces: await describeWorkspaces(context.listWorkspacePaths()) }
   })
 
   /** 云端页：打开客户端通道（未配对时返回失败，由页面引导去配对） */
-  handleIpc('cloud:clientOpen', async () => {
+  handleTypedIpc('cloud:clientOpen', async () => {
     const bridge = ensureClientBridge(context)
     return { success: true, state: bridge.open() }
   })
 
-  handleIpc('cloud:clientClose', async () => {
+  handleTypedIpc('cloud:clientClose', async () => {
     clientBridge?.close()
     return { success: true }
   })
 
-  handleIpc('cloud:clientSend', async (_event, frame: { type?: string }) => {
+  handleTypedIpc('cloud:clientSend', async (_event, frame) => {
     const bridge = ensureClientBridge(context)
     const type = String(frame?.type ?? '')
     if (!CLIENT_FRAME_TYPES.has(type)) {
@@ -301,80 +410,44 @@ export function registerCloudIpc(context: CloudIpcContext): void {
   })
 
   /** 云端配置：桌面端通过主进程代理（渲染层不直接打云端，避免 CORS 与凭据外泄） */
-  handleIpc('cloud:getConfig', async () => {
-    const link = readCloudLink()
-    if (!link) return { success: false, error: 'This device is not paired' }
-    const token = readCloudClientToken(link)
-    if (!token) return { success: false, error: 'Saved token cannot be decrypted; pair again.' }
-    try {
-      const response = await fetch(`${link.baseUrl}/v1/cloud-config`, {
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(10_000),
-      })
-      if (!response.ok) return { success: false, error: `HTTP ${response.status}` }
-      return { success: true, config: await response.json() }
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) }
-    }
+  handleTypedIpc('cloud:getConfig', async () => {
+    const res = await cloudRequest('GET', '/v1/cloud-config', undefined, 10_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data as unknown as CloudConfigResult['config'] }
   })
 
-  handleIpc('cloud:saveConfig', async (_event, config: unknown) => {
+  handleTypedIpc('cloud:saveConfig', async (_event, config) => {
     const parsed = parseIpcInput(cloudSaveConfigSchema, config ?? {})
     if (!parsed.ok) return { success: false, error: parsed.error }
-    const link = readCloudLink()
-    if (!link) return { success: false, error: 'This device is not paired' }
-    const token = readCloudClientToken(link)
-    if (!token) return { success: false, error: 'Saved token cannot be decrypted; pair again.' }
-    try {
-      const response = await fetch(`${link.baseUrl}/v1/cloud-config`, {
-        method: 'PUT',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(parsed.data),
-        signal: AbortSignal.timeout(15_000),
-      })
-      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>
-      if (!response.ok) {
-        return {
-          success: false,
-          error: String(payload.error ?? `HTTP ${response.status}`),
-        }
-      }
-      return { success: true, result: payload }
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    const res = await cloudRequest('PUT', '/v1/cloud-config', parsed.data, 15_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      result: res.data as {
+        ok?: boolean
+        apiKeyMasked?: string
+        takesEffect?: string
+        warning?: string
+      },
     }
   })
 
   /** 云端页：代拉供应商模型清单（走云端 /v1/cloud-config/catalog） */
-  handleIpc('cloud:fetchModels', async (_event, input: unknown) => {
-    const link = readCloudLink()
-    if (!link) return { success: false, error: 'This device is not paired', models: [], catalog: [] }
-    const token = readCloudClientToken(link)
-    if (!token) {
-      return {
-        success: false,
-        error: 'Saved token cannot be decrypted; pair again.',
-        models: [],
-        catalog: [],
-      }
-    }
+  handleTypedIpc('cloud:fetchModels', async (_event, input) => {
     const providerId =
-      input && typeof input === 'object' && typeof (input as { providerId?: unknown }).providerId === 'string'
-        ? (input as { providerId: string }).providerId.trim()
+      input && typeof input === 'object' && typeof input.providerId === 'string'
+        ? input.providerId.trim()
         : ''
     if (!providerId) return { success: false, error: 'providerId is required', models: [], catalog: [] }
-    try {
-      const url = `${link.baseUrl}/v1/cloud-config/catalog?providerId=${encodeURIComponent(providerId)}`
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(20_000),
-      })
-      const payload = (await response.json().catch(() => ({}))) as {
-        models?: Array<
+    const res = await cloudRequest(
+      'GET',
+      `/v1/cloud-config/catalog?providerId=${encodeURIComponent(providerId)}`,
+      undefined,
+      20_000
+    )
+    if (!res.ok) return { success: false, error: res.error, models: [], catalog: [] }
+    const rawModels = res.data.models as
+      | Array<
           | string
           | {
               id?: string
@@ -385,87 +458,39 @@ export function registerCloudIpc(context: CloudIpcContext): void {
               vision?: boolean
             }
         >
-        error?: string
-      }
-      if (!response.ok) {
-        return {
-          success: false,
-          error: String(payload.error ?? `HTTP ${response.status}`),
-          models: [],
-          catalog: [],
-        }
-      }
-      const catalog = Array.isArray(payload.models)
-        ? payload.models
-            .map((entry) =>
-              typeof entry === 'string'
-                ? { id: entry }
-                : {
-                    id: String(entry?.id ?? ''),
-                    name: typeof entry?.name === 'string' ? entry.name : undefined,
-                    contextWindow: typeof entry?.contextWindow === 'number' ? entry.contextWindow : undefined,
-                    maxTokens: typeof entry?.maxTokens === 'number' ? entry.maxTokens : undefined,
-                    reasoning: typeof entry?.reasoning === 'boolean' ? entry.reasoning : undefined,
-                    vision: typeof entry?.vision === 'boolean' ? entry.vision : undefined,
-                  }
-            )
-            .filter((entry) => Boolean(entry.id))
-        : []
-      const models = catalog.map((entry) => entry.id)
-      return { success: true, models, catalog }
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-        models: [],
-        catalog: [],
-      }
-    }
+      | undefined
+    const catalog: CloudCatalogModel[] = Array.isArray(rawModels)
+      ? rawModels
+          .map((entry) =>
+            typeof entry === 'string'
+              ? { id: entry }
+              : {
+                  id: String(entry?.id ?? ''),
+                  name: typeof entry?.name === 'string' ? entry.name : undefined,
+                  contextWindow: typeof entry?.contextWindow === 'number' ? entry.contextWindow : undefined,
+                  maxTokens: typeof entry?.maxTokens === 'number' ? entry.maxTokens : undefined,
+                  reasoning: typeof entry?.reasoning === 'boolean' ? entry.reasoning : undefined,
+                  vision: typeof entry?.vision === 'boolean' ? entry.vision : undefined,
+                }
+          )
+          .filter((entry) => Boolean(entry.id))
+      : []
+    return { success: true, models: catalog.map((entry) => entry.id), catalog }
   })
 
-  handleIpc('cloud:clientState', async () => ({
+  handleTypedIpc('cloud:clientState', async () => ({
     success: true,
     state: clientBridge?.getState() ?? { status: 'closed' },
   }))
 
-  handleIpc('cloud:listWorkspaces', async () => ({
+  handleTypedIpc('cloud:listWorkspaces', async () => ({
     success: true,
     workspaces: await describeWorkspaces(context.listWorkspacePaths()),
   }))
 
   // ------------------------------ 云端记忆、留存文档与梦境代理（F-39 / F-41 / C-03a） ------------------------------
 
-  const cloudRequest = async (
-    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
-    apiPath: string,
-    body?: unknown,
-    timeoutMs = 25_000
-  ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }> => {
-    const link = readCloudLink()
-    if (!link) return { ok: false, error: 'This device is not paired' }
-    const token = readCloudClientToken(link)
-    if (!token) return { ok: false, error: 'Saved token cannot be decrypted; pair again.' }
-    try {
-      const response = await fetch(`${link.baseUrl}${apiPath}`, {
-        method,
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>
-      if (!response.ok) {
-        return { ok: false, error: String(payload.error ?? `HTTP ${response.status}`) }
-      }
-      return { ok: true, data: payload }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
-  }
-
-  handleIpc('cloud:getMemoryData', async () => {
+  handleTypedIpc('cloud:getMemoryData', async () => {
     const [memRes, docRes, dreamRes] = await Promise.all([
       cloudRequest('GET', '/v1/memories'),
       cloudRequest('GET', '/v1/cloud-docs'),
@@ -476,50 +501,37 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     if (!dreamRes.ok) return { success: false, error: dreamRes.error }
     return {
       success: true,
-      memories: Array.isArray(memRes.data.memories) ? memRes.data.memories : [],
-      docs: Array.isArray(docRes.data.docs) ? docRes.data.docs : [],
-      dreams: Array.isArray(dreamRes.data.dreams) ? dreamRes.data.dreams : [],
+      memories: Array.isArray(memRes.data.memories)
+        ? (memRes.data.memories as CloudMemoryItemContract[])
+        : [],
+      docs: Array.isArray(docRes.data.docs) ? (docRes.data.docs as CloudDocItemContract[]) : [],
+      dreams: Array.isArray(dreamRes.data.dreams)
+        ? (dreamRes.data.dreams as CloudDreamItemContract[])
+        : [],
     }
   })
 
-  handleIpc(
-    'cloud:addMemory',
-    async (
-      _event,
-      input: {
-        kind?: string
-        content: string
-        tags?: string[]
-        pinned?: boolean
-        roleId?: string | null
-      }
-    ) => {
-      const res = await cloudRequest('POST', '/v1/memories', input)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, memory: res.data.memory }
-    }
-  )
+  handleTypedIpc('cloud:addMemory', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/memories', input)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, memory: res.data.memory as CloudMemoryItemContract | undefined }
+  })
 
-  handleIpc(
-    'cloud:updateMemory',
-    async (
-      _event,
-      input: { id: string; kind?: string; content?: string; tags?: string[]; pinned?: boolean }
-    ) => {
-      const id = String(input?.id ?? '').trim()
-      if (!id) return { success: false, error: 'id is required' }
-      const res = await cloudRequest('PATCH', `/v1/memories/${encodeURIComponent(id)}`, {
-        kind: input.kind,
-        content: input.content,
-        tags: input.tags,
-        pinned: input.pinned,
-      })
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, memory: res.data.memory }
-    }
-  )
+  handleTypedIpc('cloud:updateMemory', async (_event, input) => {
+    const id = String(input?.id ?? '').trim()
+    if (!id) return { success: false, error: 'id is required' }
+    const payload: Record<string, unknown> = {}
+    if (input.kind !== undefined) payload.kind = input.kind
+    if (input.content !== undefined) payload.content = input.content
+    if (input.tags !== undefined) payload.tags = input.tags
+    if (input.pinned !== undefined) payload.pinned = input.pinned
+    if (input.roleId !== undefined) payload.roleId = input.roleId
+    const res = await cloudRequest('PATCH', `/v1/memories/${encodeURIComponent(id)}`, payload)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, memory: res.data.memory as CloudMemoryItemContract | undefined }
+  })
 
-  handleIpc('cloud:deleteMemory', async (_event, id: string) => {
+  handleTypedIpc('cloud:deleteMemory', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest('DELETE', `/v1/memories/${encodeURIComponent(clean)}`)
@@ -527,7 +539,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc('cloud:saveDoc', async (_event, input: { name: string; content: string }) => {
+  handleTypedIpc('cloud:saveDoc', async (_event, input) => {
     const name = String(input?.name ?? '').trim()
     if (name !== 'AGENTS.md' && name !== 'SOUL.md') {
       return { success: false, error: 'Unsupported document name' }
@@ -536,18 +548,15 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       content: typeof input?.content === 'string' ? input.content : '',
     })
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, doc: res.data.doc }
+    return { success: true, doc: res.data.doc as CloudDocItemContract | undefined }
   })
 
-  handleIpc('cloud:runDream', async (_event, roleId?: string) => {
+  handleTypedIpc('cloud:runDream', async (_event, roleId) => {
     const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
-    const res = await cloudRequest(
-      'POST',
-      '/v1/dreams/run',
-      cleanRoleId ? { roleId: cleanRoleId } : {}
-    )
+    const body = roleId === null ? { roleId: null } : cleanRoleId ? { roleId: cleanRoleId } : {}
+    const res = await cloudRequest('POST', '/v1/dreams/run', body)
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, dream: res.data.dream ?? null }
+    return { success: true, dream: (res.data.dream as CloudDreamItemContract | null) ?? null }
   })
 
   // ------------------------------ 云端 MCP 服务器管理代理（Phase F · Step F3） ------------------------------
@@ -565,7 +574,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       : `mcp-${Date.now().toString(36)}`
   }
 
-  handleIpc('cloud:mcp:list', async () => {
+  handleTypedIpc('cloud:mcp:list', async () => {
     const res = await cloudRequest('GET', '/v1/mcp')
     if (!res.ok) return { success: false, servers: [], error: res.error }
     return {
@@ -574,7 +583,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc('cloud:mcp:save', async (_event, input: McpServerInput) => {
+  handleTypedIpc('cloud:mcp:save', async (_event, input) => {
     const candidateId =
       typeof input?.id === 'string' && input.id.trim().length > 0
         ? input.id.trim()
@@ -593,7 +602,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc('cloud:mcp:delete', async (_event, id: string) => {
+  handleTypedIpc('cloud:mcp:delete', async (_event, id) => {
     const parsed = parseIpcInput(mcpServerIdInputSchema, id)
     if (!parsed.ok) return { success: false, error: parsed.error }
     const res = await cloudRequest('DELETE', `/v1/mcp/${encodeURIComponent(parsed.data)}`)
@@ -601,30 +610,27 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc(
-    'cloud:mcp:test',
-    async (_event, payload: { id?: string; config?: McpServerInput }) => {
-      const requestedTimeout =
-        typeof payload?.config?.timeoutMs === 'number' && Number.isFinite(payload.config.timeoutMs)
-          ? Math.min(130_000, Math.max(30_000, payload.config.timeoutMs + 10_000))
-          : 45_000
-      const res = await cloudRequest('POST', '/v1/mcp/test', payload ?? {}, requestedTimeout)
-      if (!res.ok) return { success: false, error: res.error }
-      return {
-        success: true,
-        result: {
-          ok: Boolean(res.data.ok),
-          tools: Array.isArray(res.data.tools) ? (res.data.tools as McpToolInfo[]) : [],
-          latencyMs: typeof res.data.latencyMs === 'number' ? res.data.latencyMs : 0,
-          ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}),
-        },
-      }
+  handleTypedIpc('cloud:mcp:test', async (_event, payload) => {
+    const requestedTimeout =
+      typeof payload?.config?.timeoutMs === 'number' && Number.isFinite(payload.config.timeoutMs)
+        ? Math.min(130_000, Math.max(30_000, payload.config.timeoutMs + 10_000))
+        : 45_000
+    const res = await cloudRequest('POST', '/v1/mcp/test', payload ?? {}, requestedTimeout)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      result: {
+        ok: Boolean(res.data.ok),
+        tools: Array.isArray(res.data.tools) ? (res.data.tools as McpToolInfo[]) : [],
+        latencyMs: typeof res.data.latencyMs === 'number' ? res.data.latencyMs : 0,
+        ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}),
+      },
     }
-  )
+  })
 
   // ------------------------------ 云端联网搜索代理（Personal Agent M1） ------------------------------
 
-  handleIpc('cloud:webSearch:get', async () => {
+  handleTypedIpc('cloud:webSearch:get', async () => {
     const res = await cloudRequest('GET', '/v1/web-search')
     if (!res.ok) return { success: false, error: res.error }
     const config = res.data.config as
@@ -647,47 +653,36 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc(
-    'cloud:webSearch:save',
-    async (
-      _event,
-      input: {
-        provider: string | null
-        endpoint: 'global' | 'china'
-        keys?: Record<string, string>
-        clearKeys?: string[]
-      }
-    ) => {
-      const res = await cloudRequest('PUT', '/v1/web-search', input ?? {})
-      if (!res.ok) return { success: false, error: res.error }
-      const config = res.data.config as
-        | {
-            provider?: string | null
-            endpoint?: 'global' | 'china'
-            configuredKeys?: Record<string, boolean>
+  handleTypedIpc('cloud:webSearch:save', async (_event, input) => {
+    const res = await cloudRequest('PUT', '/v1/web-search', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    const config = res.data.config as
+      | {
+          provider?: string | null
+          endpoint?: 'global' | 'china'
+          configuredKeys?: Record<string, boolean>
+        }
+      | undefined
+    return {
+      success: true,
+      ...(config
+        ? {
+            config: {
+              provider: typeof config.provider === 'string' ? config.provider : null,
+              endpoint: config.endpoint === 'global' ? 'global' : 'china',
+              configuredKeys:
+                config.configuredKeys && typeof config.configuredKeys === 'object'
+                  ? config.configuredKeys
+                  : {},
+            },
           }
-        | undefined
-      return {
-        success: true,
-        ...(config
-          ? {
-              config: {
-                provider: typeof config.provider === 'string' ? config.provider : null,
-                endpoint: config.endpoint === 'global' ? 'global' : 'china',
-                configuredKeys:
-                  config.configuredKeys && typeof config.configuredKeys === 'object'
-                    ? config.configuredKeys
-                    : {},
-              },
-            }
-          : {}),
-      }
+        : {}),
     }
-  )
+  })
 
   // ------------------------------ 云端定时任务与提醒代理（Personal Agent M2a） ------------------------------
 
-  handleIpc('cloud:schedules:list', async () => {
+  handleTypedIpc('cloud:schedules:list', async () => {
     const [listRes, runsRes] = await Promise.all([
       cloudRequest('GET', '/v1/schedules'),
       cloudRequest('GET', '/v1/reminders?limit=30'),
@@ -695,30 +690,32 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     if (!listRes.ok) return { success: false, schedules: [], error: listRes.error }
     return {
       success: true,
-      schedules: Array.isArray(listRes.data.schedules) ? listRes.data.schedules : [],
-      runs: runsRes.ok && Array.isArray(runsRes.data.runs) ? runsRes.data.runs : [],
+      schedules: Array.isArray(listRes.data.schedules)
+        ? (listRes.data.schedules as CloudScheduleItemContract[])
+        : [],
+      runs:
+        runsRes.ok && Array.isArray(runsRes.data.runs)
+          ? (runsRes.data.runs as CloudScheduleRunItemContract[])
+          : [],
     }
   })
 
-  handleIpc('cloud:schedules:create', async (_event, input) => {
+  handleTypedIpc('cloud:schedules:create', async (_event, input) => {
     const res = await cloudRequest('POST', '/v1/schedules', input ?? {})
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, schedule: res.data.schedule }
+    return { success: true, schedule: res.data.schedule as CloudScheduleItemContract | undefined }
   })
 
-  handleIpc(
-    'cloud:schedules:update',
-    async (_event, input: Record<string, unknown> & { id?: string }) => {
-      const id = String(input?.id ?? '').trim()
-      if (!id) return { success: false, error: 'id is required' }
-      const { id: _ignored, ...patch } = input
-      const res = await cloudRequest('PATCH', `/v1/schedules/${encodeURIComponent(id)}`, patch)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, schedule: res.data.schedule }
-    }
-  )
+  handleTypedIpc('cloud:schedules:update', async (_event, input) => {
+    const id = String(input?.id ?? '').trim()
+    if (!id) return { success: false, error: 'id is required' }
+    const { id: _ignored, ...patch } = input
+    const res = await cloudRequest('PATCH', `/v1/schedules/${encodeURIComponent(id)}`, patch)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, schedule: res.data.schedule as CloudScheduleItemContract | undefined }
+  })
 
-  handleIpc('cloud:schedules:delete', async (_event, id: string) => {
+  handleTypedIpc('cloud:schedules:delete', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest('DELETE', `/v1/schedules/${encodeURIComponent(clean)}`)
@@ -726,104 +723,94 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc('cloud:schedules:runNow', async (_event, id: string) => {
+  handleTypedIpc('cloud:schedules:runNow', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest('POST', `/v1/schedules/${encodeURIComponent(clean)}/run`, {})
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, run: res.data.run }
+    return { success: true, run: res.data.run as CloudScheduleRunItemContract | undefined }
   })
 
-  handleIpc('cloud:schedules:runs', async (_event, scheduleId?: string) => {
+  handleTypedIpc('cloud:schedules:runs', async (_event, scheduleId) => {
     const clean = typeof scheduleId === 'string' ? scheduleId.trim() : ''
     const urlPath = clean
       ? `/v1/schedules/${encodeURIComponent(clean)}/runs`
       : '/v1/reminders?limit=50'
     const res = await cloudRequest('GET', urlPath)
     if (!res.ok) return { success: false, runs: [], error: res.error }
-    return { success: true, runs: Array.isArray(res.data.runs) ? res.data.runs : [] }
+    return {
+      success: true,
+      runs: Array.isArray(res.data.runs) ? (res.data.runs as CloudScheduleRunItemContract[]) : [],
+    }
   })
 
   // ------------------------------ 多模态附件与个人知识库代理（Personal Agent M3） ------------------------------
 
-  handleIpc(
-    'cloud:attachments:upload',
-    async (_event, input: { filename: string; mimeType?: string; contentBase64: string }) => {
-      const res = await cloudRequest('POST', '/v1/attachments', input ?? {}, 30_000)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, attachment: res.data.attachment }
+  handleTypedIpc('cloud:attachments:upload', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/attachments', input ?? {}, 30_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      attachment: res.data.attachment as CloudAttachmentItemContract | undefined,
     }
-  )
-
-  handleIpc('cloud:knowledge:list', async () => {
-    const res = await cloudRequest('GET', '/v1/knowledge')
-    if (!res.ok) return { success: false, docs: [], error: res.error }
-    return { success: true, docs: Array.isArray(res.data.docs) ? res.data.docs : [] }
   })
 
-  handleIpc('cloud:knowledge:read', async (_event, id: string) => {
+  handleTypedIpc('cloud:knowledge:list', async () => {
+    const res = await cloudRequest('GET', '/v1/knowledge')
+    if (!res.ok) return { success: false, docs: [], error: res.error }
+    return {
+      success: true,
+      docs: Array.isArray(res.data.docs)
+        ? (res.data.docs as CloudKnowledgeDocItemContract[])
+        : [],
+    }
+  })
+
+  handleTypedIpc('cloud:knowledge:read', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest('GET', `/v1/knowledge/${encodeURIComponent(clean)}`)
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
-      doc: res.data.doc,
+      doc: res.data.doc as CloudKnowledgeDocItemContract | undefined,
       content: typeof res.data.content === 'string' ? res.data.content : '',
     }
   })
 
-  handleIpc(
-    'cloud:knowledge:update',
-    async (_event, input: { id: string; title?: string; tags?: string[]; content?: string }) => {
-      const clean = String(input?.id ?? '').trim()
-      if (!clean) return { success: false, error: 'id is required' }
-      const payload: Record<string, unknown> = {}
-      if (input.title !== undefined) payload.title = input.title
-      if (input.tags !== undefined) payload.tags = input.tags
-      if (input.content !== undefined) payload.content = input.content
-      const res = await cloudRequest('PUT', `/v1/knowledge/${encodeURIComponent(clean)}`, payload)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, doc: res.data.doc }
-    }
-  )
+  handleTypedIpc('cloud:knowledge:update', async (_event, input) => {
+    const clean = String(input?.id ?? '').trim()
+    if (!clean) return { success: false, error: 'id is required' }
+    const payload: Record<string, unknown> = {}
+    if (input.title !== undefined) payload.title = input.title
+    if (input.tags !== undefined) payload.tags = input.tags
+    if (input.content !== undefined) payload.content = input.content
+    const res = await cloudRequest('PUT', `/v1/knowledge/${encodeURIComponent(clean)}`, payload)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, doc: res.data.doc as CloudKnowledgeDocItemContract | undefined }
+  })
 
-  handleIpc(
-    'cloud:knowledge:addNote',
-    async (_event, input: { title: string; content: string; tags?: string[] }) => {
-      const res = await cloudRequest('POST', '/v1/knowledge', { mode: 'note', ...(input ?? {}) })
-      if (!res.ok) return { success: false, error: res.error }
-      return {
-        success: true,
-        doc: res.data.doc,
-        deduplicated: Boolean(res.data.deduplicated),
-      }
+  handleTypedIpc('cloud:knowledge:addNote', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/knowledge', { mode: 'note', ...(input ?? {}) })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      doc: res.data.doc as CloudKnowledgeDocItemContract | undefined,
+      deduplicated: Boolean(res.data.deduplicated),
     }
-  )
+  })
 
-  handleIpc(
-    'cloud:knowledge:upload',
-    async (
-      _event,
-      input: {
-        filename: string
-        mimeType?: string
-        contentBase64: string
-        title?: string
-        tags?: string[]
-      }
-    ) => {
-      const res = await cloudRequest('POST', '/v1/knowledge', input ?? {}, 45_000)
-      if (!res.ok) return { success: false, error: res.error }
-      return {
-        success: true,
-        doc: res.data.doc,
-        deduplicated: Boolean(res.data.deduplicated),
-      }
+  handleTypedIpc('cloud:knowledge:upload', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/knowledge', input ?? {}, 45_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      doc: res.data.doc as CloudKnowledgeDocItemContract | undefined,
+      deduplicated: Boolean(res.data.deduplicated),
     }
-  )
+  })
 
-  handleIpc('cloud:knowledge:delete', async (_event, id: string) => {
+  handleTypedIpc('cloud:knowledge:delete', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest('DELETE', `/v1/knowledge/${encodeURIComponent(clean)}`)
@@ -831,60 +818,60 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc(
-    'cloud:knowledge:search',
-    async (_event, input: { query: string; tag?: string; limit?: number }) => {
-      const params = new URLSearchParams()
-      params.set('q', String(input?.query ?? ''))
-      if (input?.tag) params.set('tag', input.tag)
-      if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
-        params.set('limit', String(input.limit))
-      }
-      const res = await cloudRequest('GET', `/v1/knowledge/search?${params.toString()}`)
-      if (!res.ok) return { success: false, hits: [], error: res.error }
-      return { success: true, hits: Array.isArray(res.data.hits) ? res.data.hits : [] }
+  handleTypedIpc('cloud:knowledge:search', async (_event, input) => {
+    const params = new URLSearchParams()
+    params.set('q', String(input?.query ?? ''))
+    if (input?.tag) params.set('tag', input.tag)
+    if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
+      params.set('limit', String(input.limit))
     }
-  )
+    const res = await cloudRequest('GET', `/v1/knowledge/search?${params.toString()}`)
+    if (!res.ok) return { success: false, hits: [], error: res.error }
+    return {
+      success: true,
+      hits: Array.isArray(res.data.hits)
+        ? (res.data.hits as CloudKnowledgeSearchHitContract[])
+        : [],
+    }
+  })
 
   // ------------------------------ 云端分级审批与后台 Sub-Agent 代理（Personal Agent P0） ------------------------------
 
-  handleIpc('cloud:approvals:list', async () => {
+  handleTypedIpc('cloud:approvals:list', async () => {
     const res = await cloudRequest('GET', '/v1/approvals')
     if (!res.ok) return { success: false, pending: [], policies: [], error: res.error }
     return {
       success: true,
-      pending: Array.isArray(res.data.pending) ? res.data.pending : [],
-      policies: Array.isArray(res.data.policies) ? res.data.policies : [],
+      pending: Array.isArray(res.data.pending)
+        ? (res.data.pending as CloudPendingApprovalContract[])
+        : [],
+      policies: Array.isArray(res.data.policies)
+        ? (res.data.policies as CloudToolApprovalPolicyItemContract[])
+        : [],
     }
   })
 
-  handleIpc(
-    'cloud:approvals:respond',
-    async (
-      _event,
-      input: { requestId: string; action: 'allow-once' | 'allow-tool' | 'deny'; reason?: string }
-    ) => {
-      const id = String(input?.requestId ?? '').trim()
-      if (!id) return { success: false, error: 'requestId is required' }
-      const res = await cloudRequest('POST', `/v1/approvals/${encodeURIComponent(id)}/respond`, {
-        action: input.action,
-        ...(input.reason ? { reason: input.reason } : {}),
-      })
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true }
-    }
-  )
+  handleTypedIpc('cloud:approvals:respond', async (_event, input) => {
+    const id = String(input?.requestId ?? '').trim()
+    if (!id) return { success: false, error: 'requestId is required' }
+    const res = await cloudRequest('POST', `/v1/approvals/${encodeURIComponent(id)}/respond`, {
+      action: input.action,
+      ...(input.reason ? { reason: input.reason } : {}),
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
 
-  handleIpc(
-    'cloud:approvals:setPolicy',
-    async (_event, input: { toolName: string; policy: 'allow' | 'ask' | 'deny' }) => {
-      const res = await cloudRequest('PUT', '/v1/approvals/policies', input ?? {})
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, policy: res.data.policy }
+  handleTypedIpc('cloud:approvals:setPolicy', async (_event, input) => {
+    const res = await cloudRequest('PUT', '/v1/approvals/policies', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      policy: res.data.policy as CloudToolApprovalPolicyItemContract | undefined,
     }
-  )
+  })
 
-  handleIpc('cloud:approvals:deletePolicy', async (_event, toolName: string) => {
+  handleTypedIpc('cloud:approvals:deletePolicy', async (_event, toolName) => {
     const clean = String(toolName ?? '').trim()
     if (!clean) return { success: false, error: 'toolName is required' }
     const res = await cloudRequest(
@@ -895,25 +882,28 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc('cloud:subtasks:list', async (_event, limit?: number) => {
+  handleTypedIpc('cloud:subtasks:list', async (_event, limit) => {
     const suffix =
       typeof limit === 'number' && Number.isFinite(limit)
         ? `?limit=${Math.min(100, Math.max(1, Math.floor(limit)))}`
         : ''
     const res = await cloudRequest('GET', `/v1/subtasks${suffix}`)
     if (!res.ok) return { success: false, runs: [], error: res.error }
-    return { success: true, runs: Array.isArray(res.data.runs) ? res.data.runs : [] }
+    return {
+      success: true,
+      runs: Array.isArray(res.data.runs) ? (res.data.runs as CloudSubagentRunItemContract[]) : [],
+    }
   })
 
-  handleIpc('cloud:subtasks:get', async (_event, runId: string) => {
+  handleTypedIpc('cloud:subtasks:get', async (_event, runId) => {
     const clean = String(runId ?? '').trim()
     if (!clean) return { success: false, error: 'runId is required' }
     const res = await cloudRequest('GET', `/v1/subtasks/${encodeURIComponent(clean)}`)
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, run: res.data.run }
+    return { success: true, run: res.data.run as CloudSubagentRunItemContract | undefined }
   })
 
-  handleIpc('cloud:subtasks:cancel', async (_event, runId: string) => {
+  handleTypedIpc('cloud:subtasks:cancel', async (_event, runId) => {
     const clean = String(runId ?? '').trim()
     if (!clean) return { success: false, error: 'runId is required' }
     const res = await cloudRequest('POST', `/v1/subtasks/${encodeURIComponent(clean)}/cancel`, {})
@@ -923,50 +913,44 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   // ------------------------------ 云端多角色会话控制（Phase 2 + Multi-Role） ------------------------------
 
-  handleIpc('cloud:session:status', async (_event, roleId?: string) => {
+  handleTypedIpc('cloud:session:status', async (_event, roleId) => {
     const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : ''
     const qs = cleanRoleId ? `?roleId=${encodeURIComponent(cleanRoleId)}` : ''
     const res = await cloudRequest('GET', `/v1/session/status${qs}`)
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, status: res.data }
+    return { success: true, status: res.data as unknown as CloudSessionStatusContract }
   })
 
-  handleIpc(
-    'cloud:session:history',
-    async (
-      _event,
-      input?: { roleId?: string; before?: number; limit?: number; query?: string }
-    ) => {
-      const params = new URLSearchParams()
-      if (typeof input?.roleId === 'string' && input.roleId.trim()) {
-        params.set('roleId', input.roleId.trim())
-      }
-      if (typeof input?.before === 'number' && Number.isFinite(input.before)) {
-        params.set('before', String(Math.max(0, Math.floor(input.before))))
-      }
-      if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
-        params.set('limit', String(Math.min(200, Math.max(1, Math.floor(input.limit)))))
-      }
-      if (typeof input?.query === 'string' && input.query.trim()) {
-        params.set('q', input.query.trim())
-      }
-      const qs = params.toString()
-      const res = await cloudRequest('GET', `/v1/session/history${qs ? `?${qs}` : ''}`, undefined, 30_000)
-      if (!res.ok) return { success: false, error: res.error }
-      return {
-        success: true,
-        page: {
-          total: typeof res.data.total === 'number' ? res.data.total : 0,
-          messages: Array.isArray(res.data.messages) ? res.data.messages : [],
-          hasMore: Boolean(res.data.hasMore),
-          nextBefore: typeof res.data.nextBefore === 'number' ? res.data.nextBefore : null,
-          ...(typeof res.data.query === 'string' ? { query: res.data.query } : {}),
-        },
-      }
+  handleTypedIpc('cloud:session:history', async (_event, input) => {
+    const params = new URLSearchParams()
+    if (typeof input?.roleId === 'string' && input.roleId.trim()) {
+      params.set('roleId', input.roleId.trim())
     }
-  )
+    if (typeof input?.before === 'number' && Number.isFinite(input.before)) {
+      params.set('before', String(Math.max(0, Math.floor(input.before))))
+    }
+    if (typeof input?.limit === 'number' && Number.isFinite(input.limit)) {
+      params.set('limit', String(Math.min(200, Math.max(1, Math.floor(input.limit)))))
+    }
+    if (typeof input?.query === 'string' && input.query.trim()) {
+      params.set('q', input.query.trim())
+    }
+    const qs = params.toString()
+    const res = await cloudRequest('GET', `/v1/session/history${qs ? `?${qs}` : ''}`, undefined, 30_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      page: {
+        total: typeof res.data.total === 'number' ? res.data.total : 0,
+        messages: Array.isArray(res.data.messages) ? res.data.messages : [],
+        hasMore: Boolean(res.data.hasMore),
+        nextBefore: typeof res.data.nextBefore === 'number' ? res.data.nextBefore : null,
+        ...(typeof res.data.query === 'string' ? { query: res.data.query } : {}),
+      },
+    }
+  })
 
-  handleIpc('cloud:session:compact', async (_event, roleId?: string) => {
+  handleTypedIpc('cloud:session:compact', async (_event, roleId) => {
     const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
     const res = await cloudRequest(
       'POST',
@@ -986,7 +970,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc('cloud:session:setThinking', async (_event, level: string, roleId?: string) => {
+  handleTypedIpc('cloud:session:setThinking', async (_event, level, roleId) => {
     const clean = String(level ?? '').trim()
     if (!clean) return { success: false, error: 'level is required' }
     const cleanRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : undefined
@@ -1001,98 +985,90 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
-  handleIpc(
-    'cloud:session:export',
-    async (_event, language?: 'zh' | 'en', roleId?: string) => {
-      const lang = language === 'en' ? 'en' : 'zh'
-      const params = new URLSearchParams({ lang })
-      if (typeof roleId === 'string' && roleId.trim()) {
-        params.set('roleId', roleId.trim())
-      }
-      const res = await cloudRequest(
-        'GET',
-        `/v1/session/export?${params.toString()}`,
-        undefined,
-        30_000
-      )
-      if (!res.ok) return { success: false, error: res.error }
-      return {
-        success: true,
-        title: typeof res.data.title === 'string' ? res.data.title : undefined,
-        filename: typeof res.data.filename === 'string' ? res.data.filename : undefined,
-        content: typeof res.data.content === 'string' ? res.data.content : '',
-      }
+  handleTypedIpc('cloud:session:export', async (_event, language, roleId) => {
+    const lang = language === 'en' ? 'en' : 'zh'
+    const params = new URLSearchParams({ lang })
+    if (typeof roleId === 'string' && roleId.trim()) {
+      params.set('roleId', roleId.trim())
     }
-  )
+    const res = await cloudRequest(
+      'GET',
+      `/v1/session/export?${params.toString()}`,
+      undefined,
+      30_000
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      title: typeof res.data.title === 'string' ? res.data.title : undefined,
+      filename: typeof res.data.filename === 'string' ? res.data.filename : undefined,
+      content: typeof res.data.content === 'string' ? res.data.content : '',
+    }
+  })
 
   // ------------------------------ 云端多角色管理代理（Multi-Role Personal Agent） ------------------------------
 
-  handleIpc('cloud:roles:list', async (_event, options?: { includeArchived?: boolean }) => {
+  handleTypedIpc('cloud:roles:list', async (_event, options) => {
     const qs = options?.includeArchived ? '?includeArchived=1' : ''
     const res = await cloudRequest('GET', `/v1/roles${qs}`)
     if (!res.ok) return { success: false, roles: [], templates: [], error: res.error }
     return {
       success: true,
-      roles: Array.isArray(res.data.roles) ? res.data.roles : [],
-      templates: Array.isArray(res.data.templates) ? res.data.templates : [],
+      roles: Array.isArray(res.data.roles) ? (res.data.roles as CloudRoleDetailContract[]) : [],
+      templates: Array.isArray(res.data.templates)
+        ? (res.data.templates as CloudRoleTemplateContract[])
+        : [],
     }
   })
 
-  handleIpc('cloud:roles:create', async (_event, input) => {
+  handleTypedIpc('cloud:roles:create', async (_event, input) => {
     const res = await cloudRequest('POST', '/v1/roles', input ?? {})
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, role: res.data.role }
+    return { success: true, role: res.data.role as CloudRoleDetailContract | undefined }
   })
 
-  handleIpc(
-    'cloud:roles:update',
-    async (_event, input: Record<string, unknown> & { id?: string }) => {
-      const id = String(input?.id ?? '').trim()
-      if (!id) return { success: false, error: 'id is required' }
-      const { id: _ignored, ...payload } = input
-      const res = await cloudRequest('PUT', `/v1/roles/${encodeURIComponent(id)}`, payload)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, role: res.data.role }
-    }
-  )
+  handleTypedIpc('cloud:roles:update', async (_event, input) => {
+    const id = String(input?.id ?? '').trim()
+    if (!id) return { success: false, error: 'id is required' }
+    const { id: _ignored, ...payload } = input
+    const res = await cloudRequest('PUT', `/v1/roles/${encodeURIComponent(id)}`, payload)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, role: res.data.role as CloudRoleDetailContract | undefined }
+  })
 
-  handleIpc(
-    'cloud:roles:delete',
-    async (_event, input: { id: string; deleteMemories?: boolean }) => {
-      const id = String(input?.id ?? '').trim()
-      if (!id) return { success: false, error: 'id is required' }
-      const qs = input?.deleteMemories ? '?deleteMemories=1' : ''
-      const res = await cloudRequest('DELETE', `/v1/roles/${encodeURIComponent(id)}${qs}`)
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true }
-    }
-  )
+  handleTypedIpc('cloud:roles:delete', async (_event, input) => {
+    const id = String(input?.id ?? '').trim()
+    if (!id) return { success: false, error: 'id is required' }
+    const qs = input?.deleteMemories ? '?deleteMemories=1' : ''
+    const res = await cloudRequest('DELETE', `/v1/roles/${encodeURIComponent(id)}${qs}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
 
   // ------------------------------ 云端通知配置与测试推送（Phase 1） ------------------------------
 
-  handleIpc('cloud:notifications:get', async () => {
+  handleTypedIpc('cloud:notifications:get', async () => {
     const res = await cloudRequest('GET', '/v1/notifications/config')
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
       config: {
-        prefs: res.data.prefs,
+        prefs: res.data.prefs as CloudNotificationPrefsContract,
         vapidPublicKey: typeof res.data.vapidPublicKey === 'string' ? res.data.vapidPublicKey : '',
-        subscriptions: Array.isArray(res.data.subscriptions) ? res.data.subscriptions : [],
-      },
+        subscriptions: Array.isArray(res.data.subscriptions)
+          ? (res.data.subscriptions as CloudPushSubscriptionItemContract[])
+          : [],
+      } as CloudNotificationConfigContract,
     }
   })
 
-  handleIpc(
-    'cloud:notifications:save',
-    async (_event, prefs: Record<string, unknown>) => {
-      const res = await cloudRequest('PUT', '/v1/notifications/config', prefs ?? {})
-      if (!res.ok) return { success: false, error: res.error }
-      return { success: true, prefs: res.data.prefs }
-    }
-  )
+  handleTypedIpc('cloud:notifications:save', async (_event, prefs) => {
+    const res = await cloudRequest('PUT', '/v1/notifications/config', prefs ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, prefs: res.data.prefs as CloudNotificationPrefsContract | undefined }
+  })
 
-  handleIpc('cloud:notifications:deleteSub', async (_event, id: string) => {
+  handleTypedIpc('cloud:notifications:deleteSub', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
     const res = await cloudRequest(
@@ -1103,7 +1079,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
-  handleIpc('cloud:notifications:test', async (_event, subscriptionId?: string) => {
+  handleTypedIpc('cloud:notifications:test', async (_event, subscriptionId) => {
     const res = await cloudRequest(
       'POST',
       '/v1/notifications/test',
@@ -1111,7 +1087,10 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       20_000
     )
     if (!res.ok) return { success: false, error: res.error }
-    return { success: true, result: res.data.result }
+    return {
+      success: true,
+      result: res.data.result as CloudNotificationTestResultContract | undefined,
+    }
   })
 }
 

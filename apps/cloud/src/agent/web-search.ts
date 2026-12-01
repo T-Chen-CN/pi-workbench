@@ -17,6 +17,7 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import { writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
 import {
   WEB_SEARCH_PROVIDER_IDS,
+  WEB_SEARCH_TOOL_NAMES,
   buildAgentWebSearchConfig,
   emptyWebSearchConfig,
   extractFetchContentTargets,
@@ -117,7 +118,10 @@ export async function saveCloudWebSearchConfig(
 
   const config: WebSearchConfig = {
     provider,
-    endpoint: normalizeWebSearchEndpoint(input.endpoint),
+    endpoint:
+      input.endpoint === undefined
+        ? existing.endpoint
+        : normalizeWebSearchEndpoint(input.endpoint),
     keys: mergedKeys,
   }
 
@@ -187,32 +191,55 @@ export function resolveCloudWebAccessExtensionPaths(logger?: CloudWebSearchLogge
   }
 }
 
+const CLOUD_WEB_GUARD_TOOLS = new Set<string>(WEB_SEARCH_TOOL_NAMES)
+
+function hasDisallowedProxyParam(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+  const record = input as Record<string, unknown>
+  if (!('proxy' in record)) return false
+  const value = record.proxy
+  if (value === undefined || value === null) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  return true
+}
+
 /**
- * 云端 `fetch_content` 纵深 URL 守卫（fail-closed）：
- * - 拒绝本地文件路径、`file://`、`data:`、非 `http(s)` 协议与本机/元数据主机；
+ * 云端联网工具纵深守卫（fail-closed）：
+ * - 覆盖全部 `WEB_SEARCH_TOOL_NAMES`（`web_search` / `fetch_content` / `get_search_content` / `source_check`），
+ *   禁止通过 `proxy` 入参覆盖代理地址，否则 `pi-web-access` 会跳过 SSRF 检查直连内网并污染全局 fetch；
+ * - 校验 `fetch_content` / `source_check` 目标 URL 仅为公开 `http(s)`，拒绝本地路径与私网/元数据地址；
  * - 任何解析异常一律阻断，绝不把异常抛给 Pi SDK 分发循环。
  */
 export function createCloudWebGuardExtension(logger?: CloudWebSearchLogger): ExtensionFactory {
   return (pi) => {
     pi.on('tool_call', async (event) => {
       try {
-        if (event.toolName !== 'fetch_content') return undefined
-        const targets = extractFetchContentTargets(event.input)
-        for (const target of targets) {
-          if (!isAllowedCloudFetchUrl(target)) {
-            logger?.warn(`[cloud] blocked fetch_content target: ${target.slice(0, 160)}`)
-            return {
-              block: true,
-              reason: `Blocked fetch_content target "${target}": only public http:// and https:// URLs are allowed on cloud.`,
+        if (!CLOUD_WEB_GUARD_TOOLS.has(event.toolName)) return undefined
+        if (hasDisallowedProxyParam(event.input)) {
+          logger?.warn(`[cloud] blocked ${event.toolName} call with custom proxy parameter`)
+          return {
+            block: true,
+            reason: `Blocked ${event.toolName}: custom "proxy" parameter is not allowed on cloud.`,
+          }
+        }
+        if (event.toolName === 'fetch_content' || event.toolName === 'source_check') {
+          const targets = extractFetchContentTargets(event.input)
+          for (const target of targets) {
+            if (!isAllowedCloudFetchUrl(target)) {
+              logger?.warn(`[cloud] blocked ${event.toolName} target: ${target.slice(0, 160)}`)
+              return {
+                block: true,
+                reason: `Blocked ${event.toolName} target "${target}": only public http:// and https:// URLs are allowed on cloud.`,
+              }
             }
           }
         }
         return undefined
       } catch (error) {
-        logger?.warn('[cloud] web guard failed, blocking fetch_content:', error)
+        logger?.warn(`[cloud] web guard failed, blocking ${event.toolName}:`, error)
         return {
           block: true,
-          reason: 'Cloud web guard could not validate this fetch_content request, so it was blocked.',
+          reason: `Cloud web guard could not validate this ${event.toolName} request, so it was blocked.`,
         }
       }
     })

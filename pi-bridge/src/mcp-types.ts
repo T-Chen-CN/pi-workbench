@@ -159,6 +159,13 @@ export function mcpQualifiedToolName(serverId: string, toolName: string): string
   const candidate = `${MCP_TOOL_PREFIX}${serverSlug}__${toolSlug}`
   if (candidate.length <= MCP_TOOL_NAME_MAX_LENGTH) return candidate
 
+  return mcpDisambiguatedToolName(serverId, toolName)
+}
+
+/** 强制附加 8 位确定性哈希后缀，用于在跨服务器或正则归一化碰撞时隔离工具名 */
+export function mcpDisambiguatedToolName(serverId: string, toolName: string): string {
+  const serverSlug = sanitizeToolSegment(serverId, 'server')
+  const toolSlug = sanitizeToolSegment(toolName, 'tool')
   const suffix = fnv1aHex(`${serverId}\0${toolName}`)
   // 固定开销：mcp__ (5) + __ (2) + _ (1) + suffix (8) = 16，剩余 48 字符分配给 server 与 tool
   const available = MCP_TOOL_NAME_MAX_LENGTH - MCP_TOOL_PREFIX.length - 2 - 1 - suffix.length
@@ -221,6 +228,9 @@ export const mcpServerIdSchema = z
     /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
     'Server id must start with a letter or number and contain only letters, numbers, ".", "_", or "-".'
   )
+  .refine((id) => !id.includes('__'), {
+    message: 'Server id must not contain "__".',
+  })
 
 const mcpRecordKeySchema = z
   .string()

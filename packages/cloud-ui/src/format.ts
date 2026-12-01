@@ -15,6 +15,20 @@ export function formatCloudTime(ts?: number, withSeconds = false): string {
   }
 }
 
+export function formatCloudDateTime(ts?: number): string {
+  if (!ts) return ''
+  try {
+    const date = new Date(ts)
+    if (Number.isNaN(date.getTime())) return ''
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+      date.getHours()
+    )}:${pad(date.getMinutes())}`
+  } catch {
+    return ''
+  }
+}
+
 export function formatCloudDuration(from: number, to: number): string {
   const seconds = Math.max(0, Math.round((to - from) / 1000))
   const minutes = Math.floor(seconds / 60)

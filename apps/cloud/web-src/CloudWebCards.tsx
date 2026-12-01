@@ -180,8 +180,10 @@ export const ConfigCard: React.FC<{
   request,
 }) => {
   const [saving, setSaving] = useState(false)
+  const [fetching, setFetching] = useState(false)
   const [localFeedbackTone, setLocalFeedbackTone] = useState<FeedbackTone>('info')
   const catalogReqRef = useRef(0)
+  const initializedFromConfigRef = useRef(false)
 
   const effectiveFeedbackTone = feedbackTone ?? localFeedbackTone
   const updateFeedback = (message: string, tone: FeedbackTone = 'info') => {
@@ -197,39 +199,52 @@ export const ConfigCard: React.FC<{
 
   const loadCatalog = async (providerId: string) => {
     const reqId = ++catalogReqRef.current
-    const result = await request<{ models?: WebCatalogModel[] }>(
-      'GET',
-      `/v1/cloud-config/catalog?providerId=${encodeURIComponent(providerId)}`
-    )
-    if (reqId !== catalogReqRef.current) return
-    const nextModels =
-      result.ok && Array.isArray(result.payload?.models) ? result.payload.models : []
-    onModelsChange(nextModels)
-    if (nextModels.length > 0) {
-      // 函数式更新：只补默认模型，绝不覆盖拉取期间用户已输入的 API Key
-      onDraftChange((prev) => {
-        const base: WebConfigDraft = prev ?? {
-          providerId,
-          model: config?.model || '',
-          apiKey: '',
-        }
-        if (base.providerId !== providerId) return base
-        if (nextModels.some((item) => item.id === base.model)) return base
-        return { ...base, model: nextModels[0].id }
-      })
+    setFetching(true)
+    try {
+      const result = await request<{ models?: WebCatalogModel[] }>(
+        'GET',
+        `/v1/cloud-config/catalog?providerId=${encodeURIComponent(providerId)}`
+      )
+      if (reqId !== catalogReqRef.current) return
+      const nextModels =
+        result.ok && Array.isArray(result.payload?.models) ? result.payload.models : []
+      onModelsChange(nextModels)
+      if (nextModels.length > 0) {
+        // 函数式更新：只补默认模型，绝不覆盖拉取期间用户已输入的 API Key
+        onDraftChange((prev) => {
+          const base: WebConfigDraft = prev ?? {
+            providerId,
+            model: config?.model || '',
+            apiKey: '',
+          }
+          if (base.providerId !== providerId) return base
+          if (nextModels.some((item) => item.id === base.model)) return base
+          return { ...base, model: nextModels[0].id }
+        })
+      }
+    } finally {
+      if (reqId === catalogReqRef.current) setFetching(false)
     }
   }
 
   useEffect(() => {
+    // 必须等服务端配置加载完成再初始化草稿并拉取目录，避免 config 为 null 时把供应商锁死为 deepseek
+    if (!config || initializedFromConfigRef.current) return
+    initializedFromConfigRef.current = true
+    const targetProvider = draft?.providerId || config.providerId || 'deepseek'
     if (!draft) {
-      onDraftChange(effectiveDraft)
+      onDraftChange({
+        providerId: targetProvider,
+        model: config.model || '',
+        apiKey: '',
+      })
     }
     if (models.length === 0) {
-      void loadCatalog(effectiveDraft.providerId)
+      void loadCatalog(targetProvider)
     }
-    // 仅在首次挂载且缺少目录缓存时拉取，避免覆盖用户已填草稿
+    // 仅在 config 首次到达时初始化，避免覆盖用户后续手动编辑的草稿
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [config])
 
   const selectedModel = models.find((item) => item.id === effectiveDraft.model) ?? models[0]
 
@@ -291,6 +306,7 @@ export const ConfigCard: React.FC<{
         apiKey={effectiveDraft.apiKey}
         apiKeyMasked={config?.apiKeyMasked}
         models={models}
+        fetching={fetching || config === null}
         feedback={feedback}
         feedbackTone={effectiveFeedbackTone}
         language={language}
@@ -310,12 +326,18 @@ export const ConfigCard: React.FC<{
         onApiKeyChange={(nextKey) => onDraftChange({ ...effectiveDraft, apiKey: nextKey })}
         actions={
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={saving || config === null}
+              onClick={() => void handleSave()}
+            >
               {translate(language, 'cloudSave')}
             </Button>
             <Button
               variant="secondary"
               size="sm"
+              disabled={fetching}
               onClick={() => void loadCatalog(effectiveDraft.providerId)}
             >
               {translate(language, 'cloudFetchModels')}
@@ -351,8 +373,8 @@ export const MemoryTab: React.FC<{
   language?: Language
   onDocDraftChange: (name: string, content: string) => void
   onClearDocDraft: (name: string) => void
-  onMemoriesChange: (next: CloudMemoryItem[]) => void
-  onDocsChange: (next: CloudDocItem[]) => void
+  onMemoriesChange: React.Dispatch<React.SetStateAction<CloudMemoryItem[]>>
+  onDocsChange: React.Dispatch<React.SetStateAction<CloudDocItem[]>>
   onRefresh: () => Promise<void>
   request: WebRequestFn
 }> = ({
@@ -392,7 +414,8 @@ export const MemoryTab: React.FC<{
         { kind, content, ...(roleId !== undefined ? { roleId } : {}) }
       )
       if (res.ok && res.payload?.memory) {
-        onMemoriesChange([res.payload.memory, ...memories])
+        const added = res.payload.memory
+        onMemoriesChange((prev) => [added, ...prev])
         return { ok: true }
       }
       return {
@@ -415,7 +438,7 @@ export const MemoryTab: React.FC<{
       )
       if (res.ok && res.payload?.memory) {
         const updated = res.payload.memory
-        onMemoriesChange(memories.map((m) => (m.id === id ? updated : m)))
+        onMemoriesChange((prev) => prev.map((m) => (m.id === id ? updated : m)))
         return { ok: true }
       }
       return {
@@ -431,7 +454,7 @@ export const MemoryTab: React.FC<{
         `/v1/memories/${encodeURIComponent(id)}`
       )
       if (res.ok) {
-        onMemoriesChange(memories.filter((m) => m.id !== id))
+        onMemoriesChange((prev) => prev.filter((m) => m.id !== id))
         return { ok: true }
       }
       return {
@@ -449,10 +472,11 @@ export const MemoryTab: React.FC<{
       )
       if (res.ok && res.payload?.doc) {
         const saved = res.payload.doc
-        const nextDocs = docs.some((d) => d.name === saved.name)
-          ? docs.map((d) => (d.name === saved.name ? saved : d))
-          : [...docs, saved]
-        onDocsChange(nextDocs)
+        onDocsChange((prev) =>
+          prev.some((d) => d.name === saved.name)
+            ? prev.map((d) => (d.name === saved.name ? saved : d))
+            : [...prev, saved]
+        )
         onClearDocDraft(saved.name)
         return { ok: true }
       }

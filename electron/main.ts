@@ -50,7 +50,9 @@ import { registerFileProtocol } from './file-protocol.js'
 import { registerSchemePrivileges } from './scheme-privileges.js'
 import { registerAgentIpc, type AgentIpcContext } from './ipc/agent.js'
 import {
+  getCloudDeviceAgent,
   notifyCloudWorkspacesChanged,
+  reconnectCloudForProxyChange,
   registerCloudIpc,
   shutdownCloudDeviceAgent,
   startCloudDeviceAgentIfLinked,
@@ -346,11 +348,14 @@ const notificationRouter = new NotificationRouter(
         mainWindow.setAlwaysOnTop(false)
         mainWindow.focus()
       }
-      mainWindow.webContents.send('app:notify-click', {
-        ...(payload.target ? { target: payload.target } : {}),
-        workspaceDir: payload.workspaceDir,
-        sessionId: payload.sessionId
-      })
+      if (!mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('app:notify-click', {
+          ...(payload.target ? { target: payload.target } : {}),
+          ...(payload.roleId ? { roleId: payload.roleId } : {}),
+          workspaceDir: payload.workspaceDir,
+          sessionId: payload.sessionId
+        })
+      }
       setTimeout(() => {
         console.log('[Notifications] focus after click:', mainWindow?.isFocused())
       }, 300)
@@ -556,7 +561,8 @@ function confirmBeforeUpdateInstall(): boolean {
     hasDrafts ||
     agentRegistry.listRunning().length > 0 ||
     approvalBroker.pendingCount > 0 ||
-    terminalManager.hasRecentActivity(3000)
+    terminalManager.hasRecentActivity(3000) ||
+    Boolean(getCloudDeviceAgent()?.hasActiveTasks())
 
   if (!hasActiveWork) {
     return true
@@ -659,6 +665,10 @@ function updateCloudTrayFromFrame(raw: unknown): void {
       const status = String(task.status ?? '')
       if (id && status) {
         cloudTrayTaskStatuses.set(id, status)
+        if (cloudTrayTaskStatuses.size > 200) {
+          const firstKey = cloudTrayTaskStatuses.keys().next().value
+          if (firstKey) cloudTrayTaskStatuses.delete(firstKey)
+        }
         syncCloudTrayBadge()
       }
     } else if (event.type === 'read_state') {
@@ -696,7 +706,9 @@ const cloudIpcContext: CloudIpcContext = {
       syncCloudTrayBadge()
     }
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('cloud:state', state)
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('cloud:state', state)
+      }
     }
   },
   onClientFrame: (frame) => {
@@ -710,24 +722,35 @@ const cloudIpcContext: CloudIpcContext = {
       notificationRouter.notify(cloudNotice)
     }
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('cloud:client-frame', frame)
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('cloud:client-frame', frame)
+      }
     }
   },
   onClientState: (state) => {
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('cloud:client-state', state)
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('cloud:client-state', state)
+      }
     }
   }
 }
+
+let lastUseSystemProxy: boolean | undefined
 
 registerSettingsIpc({
   onSettingsSaved: (saved) => {
     syncAllTitleBarOverlays(saved.theme)
     const useSystemProxy = saved.useSystemProxy !== false
+    const proxyChanged = lastUseSystemProxy !== undefined && lastUseSystemProxy !== useSystemProxy
+    lastUseSystemProxy = useSystemProxy
     for (const workspaceDir of agentRegistry.listWorkspaces()) {
       agentRegistry.get(workspaceDir)?.pushSyncState?.()
     }
     pluginManager.syncSystemProxy(useSystemProxy)
+    if (proxyChanged) {
+      reconnectCloudForProxyChange()
+    }
   }
 })
 registerWebSearchIpc()
@@ -1066,6 +1089,7 @@ app.whenReady().then(async () => {
     console.error('[Main] Failed to load settings before window creation:', error)
   }
   setAppSettingsCache(startupSettings)
+  lastUseSystemProxy = startupSettings.useSystemProxy !== false
   // 系统代理包装必须在任何出站请求（云端连接、供应商刷新、Agent、GitHub）之前装好；设置里的开关热生效
   installSystemProxy({
     getEnabled: () => getAppSettingsCache().useSystemProxy !== false

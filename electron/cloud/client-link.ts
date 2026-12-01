@@ -10,6 +10,7 @@ import { WebSocket } from 'ws'
 import {
   CLOUD_PROTOCOL_VERSION,
   CLOUD_WS_PATHS,
+  MAX_CLOUD_SNAPSHOT_FRAME_BYTES,
   buildSnapshotRequest,
   clientCursorQuery,
   type ClientToServerFrame,
@@ -54,6 +55,8 @@ export class CloudClientBridge {
   private closed = true
   /** 解绑后永久停手（直到用户重新打开 / 重新配对） */
   private durableStop = false
+  /** 递增连接代次：消除异步代理探测（await resolveWebSocketProxyAgent）后的过期 socket 竞态 */
+  private connectEpoch = 0
   private state: CloudClientState = { status: 'closed' }
 
   constructor(deps: CloudClientBridgeDeps) {
@@ -115,7 +118,8 @@ export class CloudClientBridge {
       return { success: false, error: 'Cloud connection is not ready' }
     }
     try {
-      socket.send(JSON.stringify({ v: CLOUD_PROTOCOL_VERSION, ...frame }))
+      // 必须把 v 放在展开之后，防止渲染层传入自定义 v 字段覆盖协议版本号
+      socket.send(JSON.stringify({ ...frame, v: CLOUD_PROTOCOL_VERSION }))
       return { success: true }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
@@ -123,31 +127,75 @@ export class CloudClientBridge {
   }
 
   close(): void {
+    this.connectEpoch += 1
     this.closed = true
+    this.lastAckSeq = 0
+    this.reconnectDelay = RECONNECT_MIN_MS
     this.clearTimers()
-    this.socket?.close()
+    const prev = this.socket
     this.socket = null
+    try {
+      prev?.close()
+    } catch {
+      // ignore
+    }
     this.updateState({ status: 'closed' })
   }
 
+  /** 系统代理设置切换后热重连客户端通道（仅在已打开且未被吊销时触发） */
+  reconnectForProxyChange(): void {
+    if (this.closed || this.durableStop) return
+    const link = readCloudLink()
+    if (!link) return
+    this.clearTimers()
+    const prev = this.socket
+    this.socket = null
+    try {
+      prev?.close()
+    } catch {
+      // ignore
+    }
+    this.reconnectDelay = RECONNECT_MIN_MS
+    const resolveToken = typeof readCloudClientToken === 'function' ? readCloudClientToken : readCloudToken
+    void this.connect(link.baseUrl, resolveToken(link))
+  }
+
   private async connect(baseUrl: string, token: string): Promise<void> {
-    if (this.closed) return
+    if (this.closed || this.durableStop) return
     if (!token) {
       this.updateState({ status: 'error', error: 'Saved token cannot be decrypted; pair again.' })
       return
     }
+    const epoch = ++this.connectEpoch
     this.updateState({ status: 'connecting' })
     // 游标为空时不要拼 `?lastAckSeq=0`：那会让服务端按续传处理、只重放旧事件而不发快照。
     // 归一化规则统一在 cloud-protocol 里（三端共用）。
-    const url = `${wsUrl(baseUrl, CLOUD_WS_PATHS.client)}${clientCursorQuery(this.lastAckSeq)}`
+    let url: string
+    try {
+      url = `${wsUrl(baseUrl, CLOUD_WS_PATHS.client)}${clientCursorQuery(this.lastAckSeq)}`
+    } catch (error) {
+      this.updateState({
+        status: 'error',
+        error: error instanceof Error ? error.message : 'Invalid cloud base URL',
+      })
+      return
+    }
     const agent = isSystemProxyActive()
       ? await resolveWebSocketProxyAgent(url).catch(() => undefined)
       : undefined
-    if (this.closed) return
+    if (this.closed || this.durableStop || epoch !== this.connectEpoch) return
+    const prev = this.socket
+    this.socket = null
+    try {
+      prev?.close()
+    } catch {
+      // ignore
+    }
     let socket: WebSocket
     try {
       socket = new WebSocket(url, {
         headers: { authorization: `Bearer ${token}` },
+        maxPayload: MAX_CLOUD_SNAPSHOT_FRAME_BYTES,
         ...(agent ? { agent } : {}),
       })
     } catch (error) {
@@ -157,11 +205,13 @@ export class CloudClientBridge {
     this.socket = socket
 
     socket.on('open', () => {
+      if (this.socket !== socket) return
       this.reconnectDelay = RECONNECT_MIN_MS
       this.updateState({ status: 'open', lastSeq: this.lastAckSeq })
       this.startHeartbeat()
     })
     socket.on('message', (raw) => {
+      if (this.socket !== socket) return
       let frame: ServerToClientFrame
       try {
         frame = JSON.parse(String(raw)) as ServerToClientFrame
@@ -185,12 +235,17 @@ export class CloudClientBridge {
         this.markRejected(String(errorFrame.message ?? 'The cloud rejected this client'))
       }
     })
-    socket.on('close', () => {
-      if (this.socket === socket) this.socket = null
+    socket.on('close', (code) => {
+      if (this.socket !== socket) return
+      this.socket = null
       this.stopHeartbeat()
       if (this.closed || this.durableStop) return
+      if (code === 1008 || code === 4401) {
+        this.markRevoked()
+        return
+      }
       this.updateState({ status: 'connecting' })
-      this.scheduleReconnect(new Error('connection closed'))
+      this.scheduleReconnect(new Error(`connection closed (${code})`))
     })
     // 升级阶段被拒（解绑后重连）：`ws` 不会发关闭码，只有 HTTP 状态码
     socket.on('unexpected-response', (request, response) => {
@@ -201,7 +256,8 @@ export class CloudClientBridge {
       } catch {
         // 清理失败不影响结论
       }
-      if (this.socket === socket) this.socket = null
+      if (this.socket !== socket) return
+      this.socket = null
       this.stopHeartbeat()
       if (this.closed || this.durableStop) return
       if (status === 401 || status === 403) {
@@ -212,6 +268,7 @@ export class CloudClientBridge {
       this.scheduleReconnect(new Error(`handshake rejected with ${status}`))
     })
     socket.on('error', (error) => {
+      if (this.socket !== socket) return
       this.deps.logger.warn('[Cloud Client] socket error:', error)
     })
   }
@@ -231,6 +288,7 @@ export class CloudClientBridge {
 
   /** 已被云端解绑：停手，等用户重新配对（F-08 / A-15） */
   private markRevoked(): void {
+    this.connectEpoch += 1
     this.durableStop = true
     this.closed = true
     this.clearTimers()
@@ -246,6 +304,7 @@ export class CloudClientBridge {
    * 必须停掉退避定时器，否则就是「无限重连 + 提示看不见」的死循环。
    */
   private markRejected(message: string): void {
+    this.connectEpoch += 1
     this.durableStop = true
     this.closed = true
     this.clearTimers()

@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
+import { canonicalizePath, normalizeForComparison } from '../path-safety.js'
 import { sanitizeTerminalEnv } from '../terminal-manager.js'
 
 const execFileAsync = promisify(execFile)
@@ -19,6 +20,35 @@ export interface WorkspaceInventoryItem {
   remote?: string
   defaultBranch?: string
   isGit: boolean
+}
+
+/** 剥离 remote URL 中的凭据（如 `https://ghp_xxx@github.com/...` 或 `https://user:pass@host/...`），严禁把 PAT 上报给云端 */
+export function sanitizeRemoteUrl(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        parsed.username = ''
+        parsed.password = ''
+      } else {
+        parsed.password = ''
+        if (parsed.username && parsed.username !== 'git') {
+          parsed.username = ''
+        }
+      }
+      return parsed.toString()
+    } catch {
+      return trimmed.replace(/:\/\/[^/@\s]+@/, '://')
+    }
+  }
+  // SCP 风格 `user:pass@host:org/repo.git` 去掉内嵌密码，保留常见无密 `git@host:org/repo.git`
+  if (/^[^/@:\s]+:[^@\s]+@/.test(trimmed)) {
+    return trimmed.replace(/^[^/@:\s]+:[^@\s]+@/, '')
+  }
+  return trimmed
 }
 
 async function git(cwd: string, args: string[]): Promise<string | null> {
@@ -43,7 +73,7 @@ export async function describeWorkspace(workspacePath: string): Promise<Workspac
 
   // 子目录不是仓库根时派活会绑错地方，所以上报仓库根
   const root = (await git(workspacePath, ['rev-parse', '--show-toplevel'])) || workspacePath
-  const remote = await git(root, ['remote', 'get-url', 'origin'])
+  const remote = sanitizeRemoteUrl(await git(root, ['remote', 'get-url', 'origin']))
   const branch =
     (await git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']))?.replace(
       /^origin\//,
@@ -55,7 +85,7 @@ export async function describeWorkspace(workspacePath: string): Promise<Workspac
   return {
     path: root,
     name: path.basename(root) || name,
-    remote: remote ?? undefined,
+    remote,
     defaultBranch: branch && branch !== 'HEAD' ? branch : undefined,
     isGit: true,
   }
@@ -64,5 +94,12 @@ export async function describeWorkspace(workspacePath: string): Promise<Workspac
 export async function describeWorkspaces(paths: string[]): Promise<WorkspaceInventoryItem[]> {
   const unique = [...new Set(paths.filter((item) => typeof item === 'string' && item.trim()))]
   const items = await Promise.all(unique.map((item) => describeWorkspace(item)))
-  return items.sort((a, b) => a.name.localeCompare(b.name))
+  // 按 rev-parse --show-toplevel 解析后的规范仓库根去重，避免同一 Monorepo 的多个子目录重复上报
+  const deduped = new Map<string, WorkspaceInventoryItem>()
+  for (const item of items) {
+    const canonical = canonicalizePath(item.path) ?? path.resolve(item.path)
+    const key = normalizeForComparison(canonical)
+    if (!deduped.has(key)) deduped.set(key, item)
+  }
+  return [...deduped.values()].sort((a, b) => a.name.localeCompare(b.name))
 }

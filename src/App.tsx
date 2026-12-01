@@ -37,6 +37,7 @@ import { useGitStore } from './store/gitStore'
 import { useSelectionStore } from './store/selectionStore'
 import { conversationKey, useChatStore } from './store/chatStore'
 import { useSessionStore } from './store/sessionStore'
+import { useCloudStore } from './store/cloudStore'
 import { confirmDialog } from './store/dialogStore'
 import { useSettingsStore } from './store/settingsStore'
 import { useApprovalStore } from './store/approvalStore'
@@ -750,9 +751,12 @@ export default function App() {
   })
 
   useEffect(() => {
-    const off = piAgentAPI.onNotifyClick(({ target, workspaceDir, sessionId }) => {
+    const off = piAgentAPI.onNotifyClick(({ target, roleId, workspaceDir, sessionId }) => {
       if (target === 'cloud') {
         setView('cloud')
+        if (roleId) {
+          useCloudStore.getState().selectRole(roleId)
+        }
         return
       }
       void (async () => {

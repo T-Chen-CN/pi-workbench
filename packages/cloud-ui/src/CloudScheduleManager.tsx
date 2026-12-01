@@ -16,7 +16,7 @@ import {
   StatusText,
   Textarea,
 } from '@pi-workbench/ui'
-import { formatCloudTime } from './format'
+import { formatCloudDateTime } from './format'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import type {
   CloudRoleSummaryRow,
@@ -138,6 +138,14 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       setFormError(language === 'zh' ? '请填写任务名称与执行指令' : 'Title and instruction are required.')
       return
     }
+    let parsedRunAt: number | undefined
+    if (kind === 'once') {
+      parsedRunAt = new Date(runAtLocal).getTime()
+      if (!Number.isFinite(parsedRunAt)) {
+        setFormError(language === 'zh' ? '请选择有效的执行日期和时间' : 'Please enter a valid date and time.')
+        return
+      }
+    }
     const payload: CloudScheduleCreateInput = {
       ...(roleId ? { roleId } : {}),
       title: cleanTitle,
@@ -145,9 +153,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       timezone: timezone.trim() || 'Asia/Shanghai',
       prompt: cleanPrompt,
       executionMode,
-      ...(kind === 'cron'
-        ? { cronExpr: cronExpr.trim() }
-        : { runAt: new Date(runAtLocal).getTime() }),
+      ...(kind === 'cron' ? { cronExpr: cronExpr.trim() } : { runAt: parsedRunAt }),
     }
     setSaving(true)
     setFormError('')
@@ -240,7 +246,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                       <DataText className="text-ink-muted">
                         {item.kind === 'cron'
                           ? `${item.cronExpr ?? ''} · ${item.timezone}`
-                          : `${formatCloudTime(item.runAt ?? undefined, true)} · ${item.timezone}`}
+                          : `${formatCloudDateTime(item.runAt ?? undefined)} · ${item.timezone}`}
                       </DataText>
                     </div>
                     <p className="m-0 mt-1 line-clamp-2 whitespace-pre-wrap type-caption text-ink-muted">
@@ -249,12 +255,12 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                     <div className="mt-1 flex flex-wrap items-center gap-3 type-caption text-ink-muted">
                       <span>
                         {t('cloudScheduleNextRun')}:{' '}
-                        {item.nextRunAt ? formatCloudTime(item.nextRunAt, true) : '—'}
+                        {item.nextRunAt ? formatCloudDateTime(item.nextRunAt) : '—'}
                       </span>
                       <span>
                         {t('cloudScheduleLastRun')}:{' '}
                         {item.lastRunAt
-                          ? `${formatCloudTime(item.lastRunAt, true)} (${item.lastStatus ?? ''})`
+                          ? `${formatCloudDateTime(item.lastRunAt)} (${item.lastStatus ?? ''})`
                           : t('cloudScheduleNeverRun')}
                       </span>
                     </div>
@@ -325,7 +331,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
                     {run.status}
                   </StatusText>
                   <DataText className="text-ink-muted">
-                    {formatCloudTime(run.firedAt, true)}
+                    {formatCloudDateTime(run.firedAt)}
                   </DataText>
                 </div>
               </div>
@@ -366,21 +372,37 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
             />
           </Field>
 
-          {activeRoles.length > 1 && (
-            <Field label={t('cloudRolesScheduleRoleLabel')} htmlFor="cloud-schedule-role">
-              <Select
-                id="cloud-schedule-role"
-                value={roleId}
-                onChange={(event) => setRoleId(event.target.value)}
-              >
-                {activeRoles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          )}
+          {(() => {
+            const assignedRoleMissing = Boolean(
+              roleId && !activeRoles.some((r) => r.id === roleId)
+            )
+            if (activeRoles.length <= 1 && !assignedRoleMissing) return null
+            const missingRole = assignedRoleMissing
+              ? roles.find((r) => r.id === roleId)
+              : undefined
+            return (
+              <Field label={t('cloudRolesScheduleRoleLabel')} htmlFor="cloud-schedule-role">
+                <Select
+                  id="cloud-schedule-role"
+                  value={roleId}
+                  onChange={(event) => setRoleId(event.target.value)}
+                >
+                  {assignedRoleMissing && (
+                    <option value={roleId}>
+                      {missingRole
+                        ? `${missingRole.name} (${t('cloudRolesArchivedBadge')})`
+                        : `${roleId} (${t('cloudRolesArchivedBadge')})`}
+                    </option>
+                  )}
+                  {activeRoles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )
+          })()}
 
           <Field label={t('cloudScheduleKindLabel')} htmlFor="cloud-schedule-kind">
             <Select

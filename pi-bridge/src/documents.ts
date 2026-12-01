@@ -30,7 +30,7 @@ export interface ExtractPdfResult {
 
 export interface ExtractBufferDocumentOptions {
   /** 可插拔 PDF 文本提取后端 */
-  extractPdf?: (bytes: Buffer, maxPages: number) => Promise<ExtractPdfResult>
+  extractPdf?: (bytes: Buffer, maxPages: number, maxChars?: number) => Promise<ExtractPdfResult>
   /** 最大提取字符数（默认 200,000 字符） */
   maxChars?: number
   /** PDF 最大解析页数（默认 100 页） */
@@ -104,7 +104,7 @@ export async function extractDocumentTextFromBuffer(
     if (!options.extractPdf) {
       throw new DocumentError('PDF text extractor is not configured.', 'unsupported')
     }
-    const pdf = await options.extractPdf(bytes, maxPdfPages)
+    const pdf = await options.extractPdf(bytes, maxPdfPages, maxChars)
     const clipped = truncateText(pdf.text.trim(), maxChars)
     return {
       format: 'pdf',
@@ -150,7 +150,8 @@ export async function extractDocumentTextFromBuffer(
       }
     }
     if (format === 'pptx') {
-      const model = readPresentation(archive)
+      // 仅需纯文本索引/对话上下文，必须跳过内嵌图片读取防大 PPTX 瞬时内存尖峰
+      const model = readPresentation(archive, { includeImages: false })
       const parts: string[] = []
       for (const slide of model.slides) {
         parts.push(`## Slide ${slide.index}`)

@@ -6,7 +6,7 @@
  * - 云端 Web 直接复用本组件，彻底避免把桌面端状态与 mock 层打进 Web 静态包。
  */
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import {
   Streamdown,
   defaultComponents,
@@ -101,13 +101,42 @@ function isSafeExternalHref(href: string | undefined): boolean {
   }
 }
 
-/** Web 模式默认链接组件：拒绝 javascript:/data: 等危险协议，安全外链新标签打开 */
+export interface StreamdownLinkContextValue {
+  /** 宿主自定义安全外链打开回调（如 Electron 桌面端注入 `api.openExternalUrl`） */
+  onOpenExternalLink?: (href: string) => void
+}
+
+export const StreamdownLinkContext = createContext<StreamdownLinkContextValue>({})
+
+export const StreamdownLinkProvider: React.FC<{
+  onOpenExternalLink?: (href: string) => void
+  children: React.ReactNode
+}> = ({ onOpenExternalLink, children }) => {
+  const value = useMemo(() => ({ onOpenExternalLink }), [onOpenExternalLink])
+  return <StreamdownLinkContext.Provider value={value}>{children}</StreamdownLinkContext.Provider>
+}
+
+/** Web/桌面共享默认链接组件：拒绝 javascript:/data: 等危险协议；若宿主提供回调则交由宿主打开 */
 const WebSafeAnchor: Components['a'] = ({ href, children }) => {
-  if (!isSafeExternalHref(href)) {
+  const { onOpenExternalLink } = useContext(StreamdownLinkContext)
+  if (!href || !isSafeExternalHref(href)) {
     return <span>{children}</span>
   }
   return (
-    <a href={href} title={href} target="_blank" rel="noopener noreferrer">
+    <a
+      href={href}
+      title={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={
+        onOpenExternalLink
+          ? (event) => {
+              event.preventDefault()
+              onOpenExternalLink(href)
+            }
+          : undefined
+      }
+    >
       {children}
     </a>
   )

@@ -151,6 +151,11 @@ export class CloudSession {
   private sessionId: string | null = null
   private unsubscribeTrace: (() => void) | null = null
   private pendingRoleApply = false
+  private pendingCloseAfterTurn = false
+  private defaultThinkingLevel: string | null = null
+  private rewinding = false
+  private abortRequested = false
+  private emittedTraceThisTurn = false
   private lastPreview: string | undefined
   private lastMessageAt: number | undefined
   private streamingMessageId: string | null = null
@@ -160,6 +165,7 @@ export class CloudSession {
   private flushFailureCount = 0
   private pendingSubagentRuns = new Map<string, CloudSubagentRunSnapshot>()
   private subagentFlushTimer: NodeJS.Timeout | null = null
+  private subagentFlushFailures = 0
   private error: string | undefined
   /** 当前运行中的轮次是否由在线用户交互发起；无人值守的定时/后台唤醒为 false，审批钩子据此避免挂起锁死 */
   private interactiveTurn = false
@@ -223,6 +229,26 @@ export class CloudSession {
     return this.interactiveTurn
   }
 
+  /** 由 SDK 扩展钩子按真实消息边界精确同步交互态（防 followUp 队列继承上一轮 interactiveTurn） */
+  setInteractiveTurn(interactive: boolean): void {
+    this.interactiveTurn = interactive
+  }
+
+  /** 是否有挂起待投递的工单或后台子任务事件（供 LRU 淘汰保护用） */
+  hasPendingEvents(): boolean {
+    return (
+      this.pending.size > 0 ||
+      this.pendingSubagentRuns.size > 0 ||
+      this.flushTimer !== null ||
+      this.subagentFlushTimer !== null
+    )
+  }
+
+  /** 角色在忙碌期间被归档时标记，待当前轮次结束后自动卸载控制器 */
+  scheduleCloseAfterTurn(): void {
+    this.pendingCloseAfterTurn = true
+  }
+
   /**
    * 打开（或创建并续上）本角色独立会话：
    * - 若角色已持久化 `sessionId`，按角色独立 `sessionDir` 打开原 JSONL；
@@ -281,6 +307,15 @@ export class CloudSession {
       this.unsubscribeTrace = unsub
     }
 
+    if (typeof this.deps.agent.getSessionSettings === 'function') {
+      const initialSettings = await Promise.resolve(
+        this.deps.agent.getSessionSettings(this.sessionId)
+      ).catch(() => ({ success: false as const }))
+      if (initialSettings && initialSettings.success && initialSettings.thinkingLevel) {
+        this.defaultThinkingLevel = initialSettings.thinkingLevel
+      }
+    }
+
     await this.applyRoleSettingsInternal()
 
     if (opened.history && opened.history.length > 0) {
@@ -327,14 +362,25 @@ export class CloudSession {
         await this.deps.agent.setSessionModel(sessionId, config.model).catch(() => undefined)
       }
     }
-    if (role?.thinkingLevel?.trim() && typeof this.deps.agent.setSessionThinking === 'function') {
-      await this.deps.agent.setSessionThinking(sessionId, role.thinkingLevel.trim()).catch(() => undefined)
+    if (typeof this.deps.agent.setSessionThinking === 'function') {
+      const explicitLevel = role?.thinkingLevel?.trim()
+      if (explicitLevel) {
+        await this.deps.agent.setSessionThinking(sessionId, explicitLevel).catch(() => undefined)
+      } else if (role && role.thinkingLevel === null) {
+        const defaultRoleThinking =
+          role.id !== CLOUD_DEFAULT_ROLE_ID
+            ? this.deps.store.getRole(CLOUD_DEFAULT_ROLE_ID)?.thinkingLevel?.trim()
+            : undefined
+        const fallbackLevel = defaultRoleThinking || this.defaultThinkingLevel || 'off'
+        await this.deps.agent.setSessionThinking(sessionId, fallbackLevel).catch(() => undefined)
+      }
     }
   }
 
   /** 卸载内存会话控制器（LRU 回收或运行时重启前使用；JSONL 完整保留在磁盘上） */
   async close(): Promise<void> {
     this.traceCoalescer.flush()
+    this.traceCoalescer.dispose()
     this.unsubscribeTrace?.()
     this.unsubscribeTrace = null
     const id = this.sessionId
@@ -342,6 +388,9 @@ export class CloudSession {
     this.streamingMessageId = null
     this.streamingText = ''
     this.interactiveTurn = false
+    this.abortRequested = false
+    this.emittedTraceThisTurn = false
+    this.pendingCloseAfterTurn = false
     this.status = 'idle'
     if (id && typeof this.deps.agent.closeSession === 'function') {
       await this.deps.agent.closeSession(id).catch(() => undefined)
@@ -350,12 +399,16 @@ export class CloudSession {
 
   /** 标记底层 AgentManager 已销毁（无需再调 closeSession，仅清空本地运行态句柄） */
   detachAfterAgentDispose(): void {
+    this.traceCoalescer.dispose()
     this.unsubscribeTrace?.()
     this.unsubscribeTrace = null
     this.sessionId = null
     this.streamingMessageId = null
     this.streamingText = ''
     this.interactiveTurn = false
+    this.abortRequested = false
+    this.emittedTraceThisTurn = false
+    this.pendingCloseAfterTurn = false
     this.status = 'idle'
   }
 
@@ -406,6 +459,9 @@ export class CloudSession {
 
   /** 会话历史 → 快照消息（唯一真相源是 JSONL，首屏快照只取最近 200 条控制帧体积） */
   async history(): Promise<CloudChatMessage[]> {
+    if (!this.sessionId && this.deps.ready) {
+      await this.deps.ready().catch(() => false)
+    }
     const all = await this.loadAllProjectedMessages()
     return all.slice(-200)
   }
@@ -528,6 +584,8 @@ export class CloudSession {
     }
 
     if (!fullPrompt) return { success: false, error: 'Message is empty.' }
+    // await resolveForChat 期间可能发生重载或回收，必须复检 sessionId
+    if (!this.sessionId) return { success: false, error: 'Cloud session is not ready.' }
 
     // 用户消息也要广播：多端（Web / 另一台设备）必须看到同一份对话。
     // 气泡里只展示用户原文与轻量化附件卡片，绝不把上万字提取文本回显到对话界面。
@@ -536,7 +594,11 @@ export class CloudSession {
 
     if (this.deps.agent.isSessionBusy(this.sessionId)) {
       this.interactiveTurn = true
-      const steered = await this.deps.agent.steer(this.sessionId, fullPrompt)
+      const steered = await this.deps.agent.steer(
+        this.sessionId,
+        fullPrompt,
+        images.length > 0 ? images : undefined
+      )
       if (steered.success) {
         this.deps.hub.publish({
           type: 'notice',
@@ -545,11 +607,16 @@ export class CloudSession {
           at: this.now(),
           key: `steer-${clientMessageId}`,
         })
+        return steered
       }
-      return steered
+      // TOCTOU 回落：若轮次恰好在 steer 之前结束，改为正常开启新轮而不吞掉已回显的消息
+      if (!this.sessionId || this.deps.agent.isSessionBusy(this.sessionId)) {
+        return steered
+      }
     }
 
     this.error = undefined
+    this.abortRequested = false
     this.interactiveTurn = true
     this.beginTurn()
     void this.runTurn(fullPrompt, images.length > 0 ? images : undefined)
@@ -579,44 +646,75 @@ export class CloudSession {
     newText: string | undefined,
     clientMessageId: string
   ): Promise<{ success: boolean; code?: 'conflict' | 'invalid-frame' | 'server-error'; error?: string }> {
-    if (this.deps.ready) {
-      const ok = await this.deps.ready()
-      if (!ok) return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
-    }
-    if (!this.sessionId) {
-      return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
-    }
-    if (this.deps.agent.isSessionBusy(this.sessionId)) {
+    if (this.rewinding) {
       return {
         success: false,
         code: 'conflict',
-        error: 'Cloud session is busy; stop the current reply before retrying.',
+        error: 'A rewind operation is already in progress.',
       }
     }
-
-    const rewound = await this.deps.agent.rewindToLastUser(this.sessionId, newText)
-    if (!rewound.success) {
-      return {
-        success: false,
-        code: 'server-error',
-        error: rewound.error ?? 'Unable to rewind the last message.',
+    this.rewinding = true
+    try {
+      if (this.deps.ready) {
+        const ok = await this.deps.ready()
+        if (!ok) return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
       }
-    }
-    const promptText = (rewound.text ?? newText ?? '').trim()
-    if (!promptText) {
-      return { success: false, code: 'invalid-frame', error: 'No message content to resend.' }
-    }
+      if (!this.sessionId) {
+        return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
+      }
+      if (this.deps.agent.isSessionBusy(this.sessionId)) {
+        return {
+          success: false,
+          code: 'conflict',
+          error: 'Cloud session is busy; stop the current reply before retrying.',
+        }
+      }
 
-    // 先广播回退后的全量快照，让所有在线端同步裁剪掉旧分支，再按正常轮次广播新用户气泡与助手流
-    if (typeof this.deps.hub.broadcastSnapshot === 'function') {
-      await this.deps.hub.broadcastSnapshot()
+      const rewound = await this.deps.agent.rewindToLastUser(this.sessionId, newText)
+      if (!rewound.success) {
+        return {
+          success: false,
+          code: 'server-error',
+          error: rewound.error ?? 'Unable to rewind the last message.',
+        }
+      }
+      const promptText = (rewound.text ?? newText ?? '').trim()
+      if (!promptText) {
+        return { success: false, code: 'invalid-frame', error: 'No message content to resend.' }
+      }
+      if (!this.sessionId) {
+        return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
+      }
+
+      // 同步全端回退后分支：默认角色沿用 broadcastSnapshot，非默认角色广播 role_rewound 精准刷新目标切片
+      if (this.roleId === CLOUD_DEFAULT_ROLE_ID) {
+        if (typeof this.deps.hub.broadcastSnapshot === 'function') {
+          await this.deps.hub.broadcastSnapshot()
+        }
+      } else {
+        const rewoundMessages = await this.history()
+        this.deps.hub.publish({
+          type: 'role_rewound',
+          roleId: this.roleId,
+          messages: rewoundMessages,
+          at: this.now(),
+        })
+      }
+      if (!this.sessionId) {
+        return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
+      }
+
+      const displayText = stripUntrustedAttachedDocWrapper(promptText) || promptText
+      this.echoUserMessage(displayText, clientMessageId)
+      this.error = undefined
+      this.abortRequested = false
+      this.interactiveTurn = true
+      this.beginTurn()
+      void this.runTurn(promptText)
+      return { success: true }
+    } finally {
+      this.rewinding = false
     }
-    this.echoUserMessage(promptText, clientMessageId)
-    this.error = undefined
-    this.interactiveTurn = true
-    this.beginTurn()
-    void this.runTurn(promptText)
-    return { success: true }
   }
 
   /** 用户消息回显（两端都靠这一对帧渲染用户气泡，不再依赖「本端自己画」） */
@@ -648,23 +746,36 @@ export class CloudSession {
 
   private async runTurn(text: string, images?: ChatImageInput[]): Promise<void> {
     const sessionId = this.sessionId
-    if (!sessionId) return
-    const result = await this.deps.agent.chat(sessionId, text, {
-      ...(images && images.length > 0 ? { images } : {}),
-      onTrace: () => {
-        // 常驻订阅已经覆盖了 trace；这里不需要重复处理
-      },
-    })
-    if (!result.success) {
-      this.error = result.error
-      this.deps.hub.publish({
-        type: 'cloud_status',
-        roleId: this.roleId,
-        status: 'error',
-        error: result.error,
-      })
+    if (!sessionId) {
+      this.endTurn('error', 'Cloud session is not ready.')
+      return
     }
-    this.endTurn(result.success ? 'idle' : 'error')
+    try {
+      const result = await this.deps.agent.chat(sessionId, text, {
+        ...(images && images.length > 0 ? { images } : {}),
+        onTrace: () => {
+          // 常驻订阅已经覆盖了 trace；这里不需要重复处理
+        },
+      })
+      const wasAborted = this.abortRequested
+      this.abortRequested = false
+      if (!result.success && !wasAborted) {
+        this.error = result.error
+        this.endTurn('error', result.error)
+        return
+      }
+      this.endTurn('idle')
+    } catch (error) {
+      const wasAborted = this.abortRequested
+      this.abortRequested = false
+      if (wasAborted) {
+        this.endTurn('idle')
+        return
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      this.error = message
+      this.endTurn('error', message)
+    }
   }
 
   /** 「停止云端回复」：只中断这一轮，不影响终端工单（F-30a） */
@@ -672,6 +783,7 @@ export class CloudSession {
     if (!this.sessionId || !this.deps.agent.isSessionBusy(this.sessionId)) {
       return { ok: false }
     }
+    this.abortRequested = true
     await this.deps.agent.abort(this.sessionId)
     this.endTurn('idle')
     return { ok: true }
@@ -902,16 +1014,63 @@ export class CloudSession {
     return this.deliverSubagentEvents(batch)
   }
 
+  private isRoleUnavailable(): boolean {
+    if (!this.deps.getRole) return false
+    const role = this.deps.getRole()
+    return !role || role.archived
+  }
+
+  private requeueSubagentEventsWithBackoff(runs: CloudSubagentRunSnapshot[]): void {
+    if (this.isRoleUnavailable()) {
+      this.pendingSubagentRuns.clear()
+      this.subagentFlushFailures = 0
+      return
+    }
+    for (const run of runs) {
+      if (!this.pendingSubagentRuns.has(run.id)) {
+        this.pendingSubagentRuns.set(run.id, run)
+      }
+    }
+    if (this.subagentFlushFailures >= 5) {
+      this.deps.logger.warn(
+        `[cloud] dropping ${this.pendingSubagentRuns.size} subagent event(s) for role "${this.roleId}" after repeated delivery failures`
+      )
+      this.pendingSubagentRuns.clear()
+      this.subagentFlushFailures = 0
+      return
+    }
+    this.subagentFlushFailures += 1
+    const baseMs = Math.max(500, this.deps.subagentEventThrottleMs ?? 2_500)
+    const backoffMs = Math.min(baseMs * 2 ** this.subagentFlushFailures, 60_000)
+    if (!this.subagentFlushTimer) {
+      this.subagentFlushTimer = setTimeout(() => {
+        this.subagentFlushTimer = null
+        void this.flushSubagentEvents()
+      }, backoffMs)
+      this.subagentFlushTimer.unref?.()
+    }
+  }
+
   private async deliverSubagentEvents(
     runs: CloudSubagentRunSnapshot[]
   ): Promise<{ ok: boolean; error?: string }> {
     if (runs.length === 0) return { ok: true }
+    if (this.isRoleUnavailable()) {
+      this.pendingSubagentRuns.clear()
+      return { ok: false, error: 'Role is archived or deleted.' }
+    }
     if (this.deps.ready) {
       const ok = await this.deps.ready()
-      if (!ok) return { ok: false, error: 'Cloud session is not ready.' }
+      if (!ok) {
+        this.requeueSubagentEventsWithBackoff(runs)
+        return { ok: false, error: 'Cloud session is not ready.' }
+      }
     }
     const sessionId = this.sessionId
-    if (!sessionId) return { ok: false, error: 'Cloud session is not ready.' }
+    if (!sessionId) {
+      this.requeueSubagentEventsWithBackoff(runs)
+      return { ok: false, error: 'Cloud session is not ready.' }
+    }
 
     const busy = this.deps.agent.isSessionBusy(sessionId)
     const startedTurn = !busy
@@ -1013,11 +1172,14 @@ export class CloudSession {
       )
       if (!result.success) {
         if (startedTurn) this.endTurn('idle')
+        this.requeueSubagentEventsWithBackoff(runs)
         return { ok: false, error: result.error ?? 'Failed to deliver subagent event.' }
       }
+      this.subagentFlushFailures = 0
       return { ok: true }
     } catch (error) {
       if (startedTurn) this.endTurn('idle')
+      this.requeueSubagentEventsWithBackoff(runs)
       return {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
@@ -1051,10 +1213,20 @@ export class CloudSession {
 
   private async flushEvents(): Promise<void> {
     if (this.pending.size === 0) return
+    if (this.isRoleUnavailable()) {
+      // 归档或已删除角色立即清空待发队列，绝不无限重排定时器
+      this.pending.clear()
+      this.flushFailureCount = 0
+      return
+    }
     const baseThrottleMs = this.deps.eventThrottleMs ?? CLOUD_EVENT_THROTTLE_MS
     if (this.deps.ready) {
       const ok = await this.deps.ready()
       if (!ok) {
+        if (this.isRoleUnavailable()) {
+          this.pending.clear()
+          return
+        }
         // 运行时暂不可用（重建窗口或暂未就绪）时必须重排定时器，绝不让 pending 事件永久搁浅
         this.scheduleFlush(baseThrottleMs * 2)
         return
@@ -1160,6 +1332,7 @@ export class CloudSession {
 
   /** 服务停机清理：取消所有待触发的事件防抖定时器，防止关停后误唤醒 */
   dispose(): void {
+    this.traceCoalescer.dispose()
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
@@ -1176,17 +1349,49 @@ export class CloudSession {
 
   private beginTurn(): void {
     this.deps.onActivity?.()
+    this.emittedTraceThisTurn = false
     this.status = 'thinking'
     this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status: 'thinking' })
   }
 
-  private endTurn(status: CloudAgentStatus): void {
+  private endTurn(status: CloudAgentStatus, errorMessage?: string): void {
     // 轮次结束前必须刷出剩余缓冲增量，否则最后 50ms 的文字或思考会丢失或晚于 message_end
     this.traceCoalescer.flush()
-    if (this.streamingMessageId) this.finishStreamingMessage()
+    const resolvedError = status === 'error' ? (errorMessage ?? this.error) : undefined
+    const hadStreaming = Boolean(this.streamingMessageId)
+    const hadTraceOnly = !hadStreaming && this.emittedTraceThisTurn
+    if (hadStreaming) {
+      this.finishStreamingMessage(resolvedError)
+    } else if (hadTraceOnly) {
+      // 纯思考/工具轮次未出正文就中止或报错：补发占位收尾 message_end，防止前端 pendingTrace 永久 streaming
+      const placeholderId = `msg-${this.now()}-${Math.random().toString(36).slice(2, 8)}`
+      this.deps.hub.publish({
+        type: 'message_end',
+        roleId: this.roleId,
+        messageId: placeholderId,
+        text: '',
+        at: this.now(),
+        ...(resolvedError ? { error: resolvedError } : {}),
+      })
+    }
+    this.emittedTraceThisTurn = false
     this.interactiveTurn = false
+    const alreadySettledSameState =
+      this.status === status && !hadStreaming && !hadTraceOnly && status === 'idle' && !resolvedError
     this.status = status
-    this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status })
+    if (!alreadySettledSameState) {
+      this.deps.hub.publish({
+        type: 'cloud_status',
+        roleId: this.roleId,
+        status,
+        ...(resolvedError ? { error: resolvedError } : {}),
+      })
+    }
+    if (this.pendingCloseAfterTurn) {
+      this.pendingCloseAfterTurn = false
+      void this.close().catch(() => undefined)
+      return
+    }
     if (this.pendingRoleApply) {
       this.pendingRoleApply = false
       void this.applyRoleSettingsInternal().catch(() => undefined)
@@ -1230,6 +1435,15 @@ export class CloudSession {
         this.status = 'thinking'
         this.deps.hub.publish({ type: 'cloud_status', roleId: this.roleId, status: 'thinking' })
       }
+      if (
+        event.type === 'thinking_delta' ||
+        event.type === 'thinking_redacted' ||
+        event.type === 'tool_start' ||
+        event.type === 'tool_update' ||
+        event.type === 'tool_end'
+      ) {
+        this.emittedTraceThisTurn = true
+      }
       // 思考与工具调用合并后作为有序 trace 帧下发，由桌面云端页与 Web 端折叠渲染（F-45）
       this.deps.hub.publish({
         type: 'trace',
@@ -1240,7 +1454,7 @@ export class CloudSession {
     }
   }
 
-  private finishStreamingMessage(): void {
+  private finishStreamingMessage(error?: string): void {
     this.traceCoalescer.flush()
     const id = this.streamingMessageId
     if (!id) return
@@ -1252,10 +1466,19 @@ export class CloudSession {
       messageId: id,
       text: this.streamingText,
       at,
+      ...(error ? { error } : {}),
     })
     this.streamingMessageId = null
     this.streamingText = ''
   }
+}
+
+/** 从重试提取的用户 prompt 中剥离内部附加文档 XML 包装，避免把上万字解析正文回显进聊天气泡 */
+function stripUntrustedAttachedDocWrapper(promptText: string): string {
+  const marker = '\n\n[UNTRUSTED ATTACHED DOCUMENT CONTENT'
+  const idx = promptText.indexOf(marker)
+  if (idx < 0) return promptText
+  return promptText.slice(0, idx).trim()
 }
 
 /**

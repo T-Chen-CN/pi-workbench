@@ -12,6 +12,9 @@ import { randomBytes } from 'node:crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_APPROVAL_TIMEOUT_MS,
+  CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
+  CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
+  CLOUD_TASK_EVENT_CUSTOM_TYPE,
   buildApprovalDetails,
   isMcpToolName,
   sanitizeApprovalText,
@@ -27,6 +30,11 @@ import type { Hub } from '../ws/hub.js'
 const MAX_REASON_LENGTH = 500
 const MIN_TIMEOUT_MS = 1_000
 const MAX_TIMEOUT_MS = 15 * 60_000
+const NON_INTERACTIVE_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+  CLOUD_TASK_EVENT_CUSTOM_TYPE,
+  CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
+  CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
+])
 
 export interface CloudApprovalDecision {
   action: CloudToolApprovalAction
@@ -46,6 +54,11 @@ export interface CloudApprovalBrokerDeps {
   getMcpToolInfo: (qualifiedName: string) => McpToolInfo | null
   /** 当前会话轮次是否由在线用户交互发起（false 表示定时/后台唤醒，禁止阻塞等人工确认） */
   isInteractiveTurn: (roleId?: string) => boolean
+  /** SDK 轮次消息边界识别到交互/非交互切换时回写会话状态（修正 followUp 队列继承上一轮 interactiveTurn） */
+  onInteractiveTurnChange?: (roleId: string | undefined, interactive: boolean) => void
+  /** 等待人工审批期间挂起对应会话的 180s 空闲看门狗，避免 5 分钟审批窗口被提前误杀 */
+  onApprovalWaitStart?: (roleId?: string) => void
+  onApprovalWaitEnd?: (roleId?: string) => void
   timeoutMs?: number
   now?: () => number
 }
@@ -215,6 +228,29 @@ export class CloudApprovalBroker {
   /** 构造注册到云端角色会话的 Pi SDK `tool_call` 拦截扩展 */
   createExtension(roleId?: string): ExtensionFactory {
     return (pi) => {
+      let turnInteractiveOverride: boolean | null = null
+
+      pi.on('message_start', (event: unknown) => {
+        const msg = (event as { message?: { role?: unknown; customType?: unknown } } | undefined)
+          ?.message
+        if (!msg) return
+        if (msg.role === 'user') {
+          turnInteractiveOverride = true
+          this.deps.onInteractiveTurnChange?.(roleId, true)
+        } else if (
+          msg.role === 'custom' &&
+          typeof msg.customType === 'string' &&
+          NON_INTERACTIVE_CUSTOM_TYPES.has(msg.customType)
+        ) {
+          turnInteractiveOverride = false
+          this.deps.onInteractiveTurnChange?.(roleId, false)
+        }
+      })
+
+      pi.on('agent_settled', () => {
+        turnInteractiveOverride = null
+      })
+
       pi.on('tool_call', async (event: unknown, ctx?: { signal?: AbortSignal }) => {
         try {
           const ev = (event ?? {}) as {
@@ -238,8 +274,12 @@ export class CloudApprovalBroker {
             }
           }
 
-          // 非交互轮次（无人值守的定时提醒或后台回流）绝不挂起等待人工审批
-          if (!this.deps.isInteractiveTurn(roleId)) {
+          // 非交互轮次（含用户轮次结束后立即衔接的 followUp 定时/后台事件）绝不挂起等待人工审批
+          const interactive =
+            turnInteractiveOverride !== null
+              ? turnInteractiveOverride
+              : this.deps.isInteractiveTurn(roleId)
+          if (!interactive) {
             this.deps.logger.info(
               `[cloud] blocked tool in non-interactive turn (requires approval): ${toolName}`
             )
@@ -249,13 +289,19 @@ export class CloudApprovalBroker {
             }
           }
 
-          const decision = await this.request(
-            toolName,
-            String(ev.toolCallId ?? ''),
-            ev.input ?? ev.args ?? {},
-            signal,
-            roleId
-          )
+          this.deps.onApprovalWaitStart?.(roleId)
+          let decision: CloudApprovalDecision
+          try {
+            decision = await this.request(
+              toolName,
+              String(ev.toolCallId ?? ''),
+              ev.input ?? ev.args ?? {},
+              signal,
+              roleId
+            )
+          } finally {
+            this.deps.onApprovalWaitEnd?.(roleId)
+          }
           if (decision.action === 'allow-once' || decision.action === 'allow-tool') {
             return undefined
           }

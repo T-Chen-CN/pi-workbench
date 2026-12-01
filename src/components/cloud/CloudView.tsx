@@ -47,6 +47,7 @@ import {
   extractEarliestHistoryIndex,
   formatCloudTime,
   hydrateCloudMessage,
+  mergeCloudSubagentRuns,
   type CloudAttachmentRow,
   type CloudKnowledgeDocItem,
   type CloudNotificationConfigView,
@@ -74,6 +75,7 @@ import type {
   CloudMemoryItem,
 } from '../../types/cloud'
 import type { CloudCatalogModel } from '../../types/electron'
+import { StreamdownLinkProvider } from '@pi-workbench/ui'
 import { api } from '../../api'
 import { StreamingMarkdown } from '../chat/AgentMarkdown'
 import { StreamingTranscript, type StreamingTranscriptHandle } from '../ui/StreamingTranscript'
@@ -121,6 +123,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
   canEdit,
   onRetry,
   onEditResend,
+  onOpenAttachment,
 }: {
   message: CloudChatRow
   language: 'zh' | 'en'
@@ -129,6 +132,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
   canEdit?: boolean
   onRetry?: () => void
   onEditResend?: (nextText: string) => void
+  onOpenAttachment?: (attachment: CloudAttachmentRow) => void
 }) {
   const t = useI18nStore((state) => state.t)
   const [editing, setEditing] = useState(false)
@@ -164,7 +168,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
           />
         )}
         {!editing && (canEdit || canRetry) && (
-          <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <div className="ml-auto flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
             {canEdit && (
               <IconButton
                 size="sm"
@@ -238,21 +242,38 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
       )}
       {message.attachments && message.attachments.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-          {message.attachments.map((att) => (
-            <span
-              key={att.id}
-              className="inline-flex max-w-[240px] items-center gap-1 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted"
-            >
-              {att.kind === 'image' ? (
-                <ImageIcon size={11} className="flex-shrink-0 text-accent" aria-hidden="true" />
-              ) : (
-                <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
-              )}
-              <span className="truncate" title={att.filename}>
-                {att.filename}
+          {message.attachments.map((att) =>
+            onOpenAttachment ? (
+              <button
+                key={att.id}
+                type="button"
+                onClick={() => onOpenAttachment(att)}
+                title={att.filename}
+                className="inline-flex max-w-[240px] items-center gap-1 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                {att.kind === 'image' ? (
+                  <ImageIcon size={11} className="flex-shrink-0 text-accent" aria-hidden="true" />
+                ) : (
+                  <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
+                )}
+                <span className="truncate">{att.filename}</span>
+              </button>
+            ) : (
+              <span
+                key={att.id}
+                className="inline-flex max-w-[240px] items-center gap-1 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted"
+              >
+                {att.kind === 'image' ? (
+                  <ImageIcon size={11} className="flex-shrink-0 text-accent" aria-hidden="true" />
+                ) : (
+                  <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
+                )}
+                <span className="truncate" title={att.filename}>
+                  {att.filename}
+                </span>
               </span>
-            </span>
-          ))}
+            )
+          )}
         </div>
       )}
       {message.error && <p className="type-data text-danger">{message.error}</p>}
@@ -264,12 +285,14 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
   const linked = useCloudStore((state) => state.link.linked)
+  const linkBaseUrl = useCloudStore((state) => state.link.baseUrl)
   const deviceState = useCloudStore((state) => state.deviceState)
   const clientState = useCloudStore((state) => state.clientState)
   const initialized = useCloudStore((state) => state.initialized)
   const error = useCloudStore((state) => state.error)
   const roles = useCloudStore((state) => state.roles)
   const activeRoleId = useCloudStore((state) => state.activeRoleId)
+  const roleChats = useCloudStore((state) => state.roleChats)
   const messages = useCloudStore((state) => state.messages)
   const awaySummary = useCloudStore((state) => state.awaySummary)
   const tasks = useCloudStore((state) => state.tasks)
@@ -332,6 +355,30 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const collapseRailRef = useRef<HTMLButtonElement | null>(null)
   const expandRailRef = useRef<HTMLButtonElement | null>(null)
   const prevCanStopReplyRef = useRef(false)
+  const sessionStatusSeqRef = useRef(0)
+  const sendingRef = useRef(false)
+  const rehydratingRoleRef = useRef<string | null>(null)
+
+  const handleOpenExternalLink = useCallback((href: string) => {
+    if (typeof api.openExternalUrl === 'function') {
+      void api.openExternalUrl(href)
+    }
+  }, [])
+
+  const handleOpenAttachment = useCallback(
+    (attachment: CloudAttachmentRow) => {
+      const base = linkBaseUrl?.trim().replace(/\/+$/, '')
+      if (!base) {
+        toast.error(t('unknownError'))
+        return
+      }
+      const targetUrl = `${base}/v1/attachments/${encodeURIComponent(attachment.id)}`
+      if (typeof api.openExternalUrl === 'function') {
+        void api.openExternalUrl(targetUrl)
+      }
+    },
+    [linkBaseUrl, t]
+  )
 
   useEffect(() => {
     void init()
@@ -349,19 +396,55 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const loadSessionStatus = useCallback(
     async (targetRoleId?: string) => {
       if (typeof api.cloudSessionStatus !== 'function') return
+      const reqSeq = ++sessionStatusSeqRef.current
       const roleId = targetRoleId ?? activeRoleId
       setSessionStatusLoading(true)
       try {
         const res = await api.cloudSessionStatus(roleId)
+        if (sessionStatusSeqRef.current !== reqSeq) return
         if (res.success && res.status) {
           setSessionStatus(res.status)
         }
       } finally {
-        setSessionStatusLoading(false)
+        if (sessionStatusSeqRef.current === reqSeq) {
+          setSessionStatusLoading(false)
+        }
       }
     },
     [activeRoleId]
   )
+
+  const activeRoleLoaded =
+    activeRoleId === CLOUD_DEFAULT_ROLE_ID
+      ? true
+      : Boolean(roleChats[activeRoleId]?.loadedHistory)
+
+  // WS 重连 snapshot 会将非默认角色切片置 loadedHistory=false，此时自动补拉该角色最新历史
+  useEffect(() => {
+    if (!linked || clientState.status !== 'open') return
+    if (activeRoleId === CLOUD_DEFAULT_ROLE_ID || activeRoleLoaded) return
+    if (typeof api.cloudSessionHistory !== 'function') return
+    if (rehydratingRoleRef.current === activeRoleId) return
+    rehydratingRoleRef.current = activeRoleId
+    let cancelled = false
+    void api
+      .cloudSessionHistory({ roleId: activeRoleId, limit: 200 })
+      .then((res) => {
+        if (cancelled) return
+        if (res.success && res.page) {
+          const hydrated = res.page.messages.map((item) => hydrateCloudMessage(item))
+          hydrateRoleHistory(activeRoleId, hydrated)
+        }
+      })
+      .finally(() => {
+        if (rehydratingRoleRef.current === activeRoleId) {
+          rehydratingRoleRef.current = null
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [linked, clientState.status, activeRoleId, activeRoleLoaded, hydrateRoleHistory])
 
   const handleSelectRole = useCallback(
     async (roleId: string) => {
@@ -555,6 +638,10 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     () => tasks.filter((task) => !ACTIVE_STATUSES.includes(task.status)),
     [tasks]
   )
+  const runningSubagentCount = useMemo(
+    () => subagentRuns.filter((r) => r.status === 'running').length,
+    [subagentRuns]
+  )
   // 已被云端解绑（F-08 / A-15）：两个通道都已停手，这里必须明说，否则只会看到“连接中”
   const revoked =
     Boolean(deviceState.revoked) ||
@@ -601,15 +688,79 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     }
   }
 
-  const send = () => {
+  const send = useCallback(() => {
     const body = draft.trim()
-    if (!body && pendingAttachments.length === 0) return
+    if ((!body && pendingAttachments.length === 0) || sendingRef.current) return
+    sendingRef.current = true
     const toSend = pendingAttachments
-    transcriptHandleRef.current?.scrollToBottom()
-    setDraft('')
-    setPendingAttachments([])
     void say(body, toSend)
-  }
+      .then((ok) => {
+        if (ok) {
+          setDraft('')
+          setPendingAttachments([])
+          transcriptHandleRef.current?.scrollToBottom()
+        } else {
+          toast.error(useCloudStore.getState().error ?? t('unknownError'))
+        }
+      })
+      .finally(() => {
+        sendingRef.current = false
+      })
+  }, [draft, pendingAttachments, say, t])
+
+  const handleRetryLast = useCallback(() => {
+    transcriptHandleRef.current?.scrollToBottom()
+    void retryLast()
+  }, [retryLast])
+
+  const handleEditResendLast = useCallback(
+    (nextText: string) => {
+      transcriptHandleRef.current?.scrollToBottom()
+      void editResendLast(nextText)
+    },
+    [editResendLast]
+  )
+
+  const renderedMessages = useMemo(() => {
+    if (!initialized || messages.length === 0) return null
+    let lastUserIndex = -1
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === 'user') {
+        lastUserIndex = i
+        break
+      }
+    }
+    const canRewindNow = !canStopReply && clientState.status === 'open' && lastUserIndex >= 0
+    const roleLabel = activeRoleSummary?.name || 'CLOUD'
+    return messages.map((message, index) => {
+      const isLastUser = index === lastUserIndex
+      const isLastMessage = index === messages.length - 1
+      return (
+        <CloudMessageItem
+          key={message.id}
+          message={message}
+          language={language}
+          assistantLabel={roleLabel}
+          canEdit={canRewindNow && isLastUser}
+          canRetry={canRewindNow && isLastMessage}
+          onRetry={canRewindNow && isLastMessage ? handleRetryLast : undefined}
+          onEditResend={canRewindNow && isLastUser ? handleEditResendLast : undefined}
+          onOpenAttachment={linkBaseUrl ? handleOpenAttachment : undefined}
+        />
+      )
+    })
+  }, [
+    initialized,
+    messages,
+    canStopReply,
+    clientState.status,
+    activeRoleSummary?.name,
+    language,
+    handleRetryLast,
+    handleEditResendLast,
+    linkBaseUrl,
+    handleOpenAttachment,
+  ])
 
   const unpair = async () => {
     if (!(await confirmDialog({ message: t('cloudUnpairConfirm'), danger: true }))) return
@@ -628,6 +779,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   }
 
   return (
+    <StreamdownLinkProvider onOpenExternalLink={handleOpenExternalLink}>
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
       <header className="flex h-11 flex-shrink-0 items-center gap-3 border-b border-rule-divide bg-panel px-4">
         <Button variant="ghost" size="sm" onClick={onBackHome}>
@@ -676,9 +828,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
             <Button variant="ghost" size="sm" onClick={() => setSubtasksOpen(true)}>
               <Cpu size={13} />
               {t('cloudSubtasksSection')}
-              {subagentRuns.some((r) => r.status === 'running')
-                ? ` (${subagentRuns.filter((r) => r.status === 'running').length})`
-                : ''}
+              {runningSubagentCount > 0 ? ` (${runningSubagentCount})` : ''}
             </Button>
           )}
           {linked && (
@@ -789,6 +939,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
               <StreamingTranscript
                 ref={transcriptHandleRef}
                 messageCount={messages.length}
+                tailKey={messages[messages.length - 1]?.id ?? null}
                 scrollToBottomLabel={t('scrollToBottom')}
                 newMessagesLabel={(count) => t('newMessages', { count })}
               >
@@ -825,44 +976,11 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                     }
                   />
                 ) : (
-                  (() => {
-                    let lastUserIndex = -1
-                    for (let i = messages.length - 1; i >= 0; i -= 1) {
-                      if (messages[i].role === 'user') {
-                        lastUserIndex = i
-                        break
-                      }
-                    }
-                    const canRewindNow = !canStopReply && clientState.status === 'open' && lastUserIndex >= 0
-                    const roleLabel = activeRoleSummary?.name || 'CLOUD'
-                    return messages.map((message, index) => {
-                      const isLastUser = index === lastUserIndex
-                      const isLastMessage = index === messages.length - 1
-                      return (
-                        <CloudMessageItem
-                          key={message.id}
-                          message={message}
-                          language={language}
-                          assistantLabel={roleLabel}
-                          canEdit={canRewindNow && isLastUser}
-                          canRetry={canRewindNow && isLastMessage}
-                          onRetry={() => {
-                            transcriptHandleRef.current?.scrollToBottom()
-                            void retryLast()
-                          }}
-                          onEditResend={(nextText) => {
-                            transcriptHandleRef.current?.scrollToBottom()
-                            void editResendLast(nextText)
-                          }}
-                        />
-                      )
-                    })
-                  })()
+                  renderedMessages
                 )}
               </StreamingTranscript>
 
-              {(pendingApprovals.length > 0 ||
-                subagentRuns.some((r) => r.status === 'running')) && (
+              {(pendingApprovals.length > 0 || runningSubagentCount > 0) && (
                 <div className="flex flex-shrink-0 flex-col gap-2 border-t border-rule-divide bg-surface px-4 py-2">
                   {pendingApprovals.map((approval) => (
                     <CloudApprovalCard
@@ -895,7 +1013,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 agentStatus={agentStatus}
                 attachments={pendingAttachments}
                 uploadingAttachments={uploadingAttachments}
-                onSelectFiles={(files) => void handleAttachFiles(files)}
+                onSelectFiles={(files) => handleAttachFiles(files)}
                 onRemoveAttachment={(id) =>
                   setPendingAttachments((prev) => prev.filter((item) => item.id !== id))
                 }
@@ -1024,7 +1142,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       <CloudScheduleModal
         open={schedulesOpen}
         onClose={() => setSchedulesOpen(false)}
-        roles={activeRolesList}
+        roles={roleDetails.length > 0 ? roleDetails : activeRolesList}
         activeRoleId={activeRoleId}
       />
       <CloudKnowledgeModal open={knowledgeOpen} onClose={() => setKnowledgeOpen(false)} />
@@ -1080,6 +1198,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
         }}
       />
     </div>
+    </StreamdownLinkProvider>
   )
 }
 
@@ -1994,12 +2113,10 @@ const CloudSubtasksModal: React.FC<{ open: boolean; onClose: () => void }> = ({
     if (open) void refresh()
   }, [open, refresh])
 
-  const mergedRuns = useMemo(() => {
-    const byId = new Map<string, CloudSubagentRunRow>()
-    for (const run of fetchedRuns) byId.set(run.id, run)
-    for (const run of liveRuns) byId.set(run.id, run)
-    return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt)
-  }, [fetchedRuns, liveRuns])
+  const mergedRuns = useMemo(
+    () => mergeCloudSubagentRuns(fetchedRuns, liveRuns),
+    [fetchedRuns, liveRuns]
+  )
 
   return (
     <Modal

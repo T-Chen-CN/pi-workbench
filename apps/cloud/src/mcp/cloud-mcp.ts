@@ -17,6 +17,7 @@ import {
   type McpTransportType,
 } from 'pi-bridge'
 import {
+  MCP_SECRET_MASK,
   maskMcpSecretRecord,
   mcpServerConfigSchema,
   mcpServerIdSchema,
@@ -210,6 +211,46 @@ export function listCloudMcpStatuses(
   return result
 }
 
+function hasMaskedSecretPlaceholder(record?: Record<string, string>): boolean {
+  if (!record) return false
+  return Object.values(record).some((value) => value === MCP_SECRET_MASK)
+}
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  const listA = a ?? []
+  const listB = b ?? []
+  if (listA.length !== listB.length) return false
+  for (let i = 0; i < listA.length; i += 1) {
+    if (listA[i] !== listB[i]) return false
+  }
+  return true
+}
+
+/**
+ * 判定是否允许将已存储的明文 env/headers 合并到掩码占位符中：
+ * 仅当传输方式与目标安全边界完全未变（HTTP/SSE 同 origin；stdio 同 command/args/cwd）时才允许复用，
+ * 否则阻断利用掩码占位将已存密钥重绑定到新地址/新命令的提权外泄。
+ */
+export function canReuseExistingMcpSecrets(
+  incoming: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd'>,
+  existing: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd'> | null
+): boolean {
+  if (!existing || existing.transport !== incoming.transport) return false
+  if (incoming.transport === 'stdio') {
+    return (
+      (existing.command?.trim() ?? '') === (incoming.command?.trim() ?? '') &&
+      sameStringArray(existing.args, incoming.args) &&
+      (existing.cwd?.trim() ?? '') === (incoming.cwd?.trim() ?? '')
+    )
+  }
+  if (!existing.url || !incoming.url) return false
+  try {
+    return new URL(existing.url).origin === new URL(incoming.url).origin
+  } catch {
+    return false
+  }
+}
+
 export function normalizeCloudMcpSaveInput(
   rawId: string,
   rawBody: unknown,
@@ -228,6 +269,16 @@ export function normalizeCloudMcpSaveInput(
     return { ok: false, error: 'Server id in body must match URL parameter.' }
   }
 
+  const reuseAllowed = canReuseExistingMcpSecrets(data, existing)
+  const incomingSecrets = data.transport === 'stdio' ? data.env : data.headers
+  if (!reuseAllowed && existing && hasMaskedSecretPlaceholder(incomingSecrets)) {
+    return {
+      ok: false,
+      error:
+        'MCP server endpoint or command changed; re-enter masked secrets instead of reusing stored placeholders.',
+    }
+  }
+
   const base: McpServerConfig =
     data.transport === 'stdio'
       ? {
@@ -238,7 +289,7 @@ export function normalizeCloudMcpSaveInput(
           command: data.command?.trim(),
           args: data.args,
           cwd: data.cwd?.trim() || undefined,
-          env: mergeMaskedSecretRecord(data.env, existing?.env),
+          env: mergeMaskedSecretRecord(data.env, reuseAllowed ? existing?.env : undefined),
           timeoutMs: data.timeoutMs,
           source: 'cloud',
         }
@@ -248,7 +299,10 @@ export function normalizeCloudMcpSaveInput(
           enabled: data.enabled,
           transport: data.transport,
           url: data.url?.trim(),
-          headers: mergeMaskedSecretRecord(data.headers, existing?.headers),
+          headers: mergeMaskedSecretRecord(
+            data.headers,
+            reuseAllowed ? existing?.headers : undefined
+          ),
           timeoutMs: data.timeoutMs,
           source: 'cloud',
         }

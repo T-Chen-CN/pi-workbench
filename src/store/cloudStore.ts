@@ -49,7 +49,7 @@ interface CloudState extends CloudSessionState {
   unlink: () => Promise<void>
   reconnect: () => Promise<void>
   openClient: () => Promise<void>
-  say: (text: string, attachments?: CloudAttachmentRow[]) => Promise<void>
+  say: (text: string, attachments?: CloudAttachmentRow[]) => Promise<boolean>
   retryLast: () => Promise<boolean>
   editResendLast: (text: string) => Promise<boolean>
   stopReply: () => Promise<void>
@@ -86,6 +86,12 @@ interface CloudState extends CloudSessionState {
 
 let listenersAttached = false
 const listenerUnsubs: Array<() => void> = []
+let lastMarkReadAttempt: {
+  roleId: string
+  unreadCount: number
+  activeRoleUnread: number
+  at: number
+} | null = null
 
 export function disposeCloudStoreListeners(): void {
   while (listenerUnsubs.length > 0) {
@@ -96,6 +102,7 @@ export function disposeCloudStoreListeners(): void {
     }
   }
   listenersAttached = false
+  lastMarkReadAttempt = null
 }
 
 function messageId(): string {
@@ -239,22 +246,11 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   say: async (text, attachments = []) => {
     const body = text.trim()
     const attachmentIds = attachments.map((item) => item.id).filter(Boolean)
-    if (!body && attachmentIds.length === 0) return
+    if (!body && attachmentIds.length === 0) return false
     const id = messageId()
     const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const displayBody =
       body || (attachments.length > 0 ? attachments.map((a) => `[${a.filename}]`).join(' ') : '')
-    set((state) => ({
-      ...appendCloudRoleOptimisticMessage(pickSessionSlice(state), roleId, {
-        id,
-        role: 'user' as const,
-        text: displayBody,
-        at: Date.now(),
-        traces: [],
-        ...(attachments.length > 0 ? { attachments } : {}),
-      }),
-      awaySummary: null,
-    }))
     const result = await api.cloudClientSend({
       type: 'say',
       text: body,
@@ -263,17 +259,31 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
     if (!result.success) {
-      set((state) =>
-        appendCloudRoleOptimisticMessage(pickSessionSlice(state), roleId, {
-          id: messageId(),
-          role: 'assistant',
-          text: '',
+      set({ error: result.error ?? '消息未送达' })
+      return false
+    }
+    set((state) => {
+      const slice = state.roleChats[roleId]
+      const alreadyEchoed = (slice?.messages ?? (state.activeRoleId === roleId ? state.messages : [])).some(
+        (row) => row.id === id || row.id === `u-${id}`
+      )
+      if (alreadyEchoed) {
+        return { awaySummary: null, error: null }
+      }
+      return {
+        ...appendCloudRoleOptimisticMessage(pickSessionSlice(state), roleId, {
+          id,
+          role: 'user' as const,
+          text: displayBody,
           at: Date.now(),
           traces: [],
-          error: result.error ?? '消息未送达',
-        })
-      )
-    }
+          ...(attachments.length > 0 ? { attachments } : {}),
+        }),
+        awaySummary: null,
+        error: null,
+      }
+    })
+    return true
   },
 
   retryLast: async () => {
@@ -393,6 +403,17 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     const clearableUnread = Math.max(activeRoleUnread, unreadCount - otherRolesUnread)
     // 只在当前角色或全局非角色事件确实存在未读时上报，避免 read_state 广播自身递增 seq 引发风暴
     if (clearableUnread <= 0) return
+    const now = Date.now()
+    if (
+      lastMarkReadAttempt &&
+      lastMarkReadAttempt.roleId === roleId &&
+      lastMarkReadAttempt.unreadCount === unreadCount &&
+      lastMarkReadAttempt.activeRoleUnread === activeRoleUnread &&
+      now - lastMarkReadAttempt.at < 3_000
+    ) {
+      return
+    }
+    lastMarkReadAttempt = { roleId, unreadCount, activeRoleUnread, at: now }
     set((state) => ({
       roles: state.roles.map((role) =>
         role.id === roleId ? { ...role, unreadCount: 0 } : role
@@ -400,7 +421,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       unreadCount: otherRolesUnread,
       lastReadSeq: Math.max(lastReadSeq, lastSeq),
     }))
-    await api.cloudClientSend({ type: 'mark_read', seq: lastSeq, roleId, at: Date.now() })
+    await api.cloudClientSend({ type: 'mark_read', seq: lastSeq, roleId, at: now })
   },
 
   selectRole: (roleId) => {

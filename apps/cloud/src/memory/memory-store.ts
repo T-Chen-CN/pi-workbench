@@ -182,6 +182,27 @@ function sanitizeLegacyDreams(rawDreams: unknown[]): CloudDreamRecord[] {
   return out.sort((a, b) => b.at - a.at).slice(0, MAX_DREAMS)
 }
 
+const fileWriteLocks = new Map<string, Promise<void>>()
+
+/** 按规范路径串行化磁盘文档写入，防止 CloudMemoryStore.writeDoc 与 role-files.ts 反向并发覆写 SOUL.md */
+export async function withCloudFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(filePath).toLowerCase()
+  const prev = fileWriteLocks.get(key) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const settled = next.then(
+    () => undefined,
+    () => undefined
+  )
+  fileWriteLocks.set(key, settled)
+  try {
+    return await next
+  } finally {
+    if (fileWriteLocks.get(key) === settled) {
+      fileWriteLocks.delete(key)
+    }
+  }
+}
+
 export class CloudMemoryStore {
   private readonly dir: string
   private readonly memoriesPath: string
@@ -378,6 +399,22 @@ export class CloudMemoryStore {
     })
   }
 
+  /** 删除角色但保留记忆时，将该角色私有记忆提升为全局共享（roleId = null），避免成为孤儿记录 */
+  async migrateRoleMemoriesToGlobal(roleId: string): Promise<number> {
+    if (this.cloudStore) {
+      return this.cloudStore.migrateMemoriesByRoleToGlobal(roleId)
+    }
+    return this.mutateMemories((items) => {
+      let migrated = 0
+      const next = items.map((item) => {
+        if (item.roleId !== roleId) return item
+        migrated += 1
+        return { ...item, roleId: null }
+      })
+      return { next, result: migrated, changed: migrated > 0 }
+    })
+  }
+
   /**
    * 合并自动抽取候选条目（压缩前调用）：
    * - 按作用域 + 归一化文本去重；
@@ -388,13 +425,18 @@ export class CloudMemoryStore {
     candidates: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>,
     source: 'auto' | 'dream' = 'auto',
     now = Date.now(),
-    roleId: string | null = null
+    roleId: string | null = null,
+    dedupeScope: 'global' | 'role' | 'global_plus_role' = 'global_plus_role'
   ): Promise<CloudMemoryItem[]> {
     const normalizedRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : null
     return this.mutateMemories((items) => {
       const existingKeys = new Set(
         items
-          .filter((item) => (item.roleId ?? null) === normalizedRoleId || !item.roleId)
+          .filter((item) => {
+            if (dedupeScope === 'role') return (item.roleId ?? null) === normalizedRoleId
+            if (dedupeScope === 'global') return !item.roleId
+            return (item.roleId ?? null) === normalizedRoleId || !item.roleId
+          })
           .map((item) => normalizeTextKey(item.content))
       )
       const added: CloudMemoryItem[] = []
@@ -425,7 +467,7 @@ export class CloudMemoryStore {
   }
 
   /**
-   * 应用梦境整理结果：硬保护所有 `source === 'manual'` 条目，绝不允许梦境删除或覆盖手工记忆，
+   * 应用梦境整理结果：硬保护所有 `source === 'manual'` 与 `pinned === true` 条目，
    * 且严格限制在同一作用域（全局或单角色）内整理，绝不跨角色误合并。
    */
   async applyDreamConsolidation(
@@ -436,47 +478,80 @@ export class CloudMemoryStore {
     now = Date.now(),
     scopeRoleId: string | null = null
   ): Promise<{ added: number; removed: number }> {
-    const normalizedScope =
-      typeof scopeRoleId === 'string' && scopeRoleId.trim() ? scopeRoleId.trim() : null
-    return this.mutateMemories((items) => {
-      const removable = new Set(
-        items
-          .filter(
-            (item) => item.source !== 'manual' && (item.roleId ?? null) === normalizedScope
-          )
-          .map((item) => item.id)
-      )
-      const toRemove = new Set(input.removeIds.filter((id) => removable.has(id)))
-      const kept = toRemove.size > 0 ? items.filter((item) => !toRemove.has(item.id)) : items
-      const removed = items.length - kept.length
+    return this.applyMultiScopeDreamConsolidation(
+      [{ scopeRoleId, removeIds: input.removeIds, upsert: input.upsert }],
+      now
+    )
+  }
 
-      const existingKeys = new Set(
-        kept
-          .filter((item) => (item.roleId ?? null) === normalizedScope)
-          .map((item) => normalizeTextKey(item.content))
-      )
-      const added: CloudMemoryItem[] = []
-      for (const candidate of input.upsert) {
-        if (typeof candidate.content !== 'string') continue
-        const content = candidate.content.trim().slice(0, MAX_CONTENT_LEN)
-        const key = normalizeTextKey(content)
-        if (!key || key.length < 4 || existingKeys.has(key)) continue
-        existingKeys.add(key)
-        added.push({
-          id: `mem-${randomBytes(4).toString('hex')}`,
-          kind: normalizeMemoryKind(candidate.kind),
-          content,
-          tags: normalizeTags(candidate.tags),
-          source: 'dream',
-          pinned: false,
-          roleId: normalizedScope,
-          createdAt: now,
-          updatedAt: now,
-        })
+  /** 单事务批量提交多作用域梦境整理，避免部分作用域落盘后中途失败产生半成品 */
+  async applyMultiScopeDreamConsolidation(
+    batches: Array<{
+      scopeRoleId: string | null
+      removeIds: string[]
+      upsert: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>
+    }>,
+    now = Date.now()
+  ): Promise<{ added: number; removed: number }> {
+    if (batches.length === 0) return { added: 0, removed: 0 }
+    return this.mutateMemories((items) => {
+      let working = items
+      let totalAdded = 0
+      let totalRemoved = 0
+
+      for (const batch of batches) {
+        const normalizedScope =
+          typeof batch.scopeRoleId === 'string' && batch.scopeRoleId.trim()
+            ? batch.scopeRoleId.trim()
+            : null
+        const removable = new Set(
+          working
+            .filter(
+              (item) =>
+                item.source !== 'manual' &&
+                !item.pinned &&
+                (item.roleId ?? null) === normalizedScope
+            )
+            .map((item) => item.id)
+        )
+        const toRemove = new Set(batch.removeIds.filter((id) => removable.has(id)))
+        const kept = toRemove.size > 0 ? working.filter((item) => !toRemove.has(item.id)) : working
+        const removed = working.length - kept.length
+
+        const existingKeys = new Set(
+          kept
+            .filter((item) => (item.roleId ?? null) === normalizedScope)
+            .map((item) => normalizeTextKey(item.content))
+        )
+        const added: CloudMemoryItem[] = []
+        for (const candidate of batch.upsert) {
+          if (typeof candidate.content !== 'string') continue
+          const content = candidate.content.trim().slice(0, MAX_CONTENT_LEN)
+          const key = normalizeTextKey(content)
+          if (!key || key.length < 4 || existingKeys.has(key)) continue
+          existingKeys.add(key)
+          added.push({
+            id: `mem-${randomBytes(4).toString('hex')}`,
+            kind: normalizeMemoryKind(candidate.kind),
+            content,
+            tags: normalizeTags(candidate.tags),
+            source: 'dream',
+            pinned: false,
+            roleId: normalizedScope,
+            createdAt: now,
+            updatedAt: now,
+          })
+        }
+        totalRemoved += removed
+        totalAdded += added.length
+        if (removed > 0 || added.length > 0) {
+          working = [...added, ...kept]
+        }
       }
-      const changed = removed > 0 || added.length > 0
-      const next = changed ? trimMemories([...added, ...kept], MAX_MEMORIES) : items
-      return { next, result: { added: added.length, removed }, changed }
+
+      const changed = totalRemoved > 0 || totalAdded > 0
+      const next = changed ? trimMemories(working, MAX_MEMORIES) : items
+      return { next, result: { added: totalAdded, removed: totalRemoved }, changed }
     })
   }
 
@@ -560,18 +635,25 @@ export class CloudMemoryStore {
       throw new Error(`Document exceeds ${CLOUD_DOC_MAX_BYTES} bytes limit`)
     }
     const filePath = path.join(this.dir, name)
-    const tmp = `${filePath}.${randomBytes(4).toString('hex')}.tmp`
-    await this.enqueueWrite(async () => {
-      await fs.mkdir(this.dir, { recursive: true })
-      const handle = await fs.open(tmp, 'w')
-      try {
-        await handle.writeFile(content, 'utf-8')
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      await fs.rename(tmp, filePath)
-    })
+    await withCloudFileLock(filePath, () =>
+      this.enqueueWrite(async () => {
+        await fs.mkdir(this.dir, { recursive: true })
+        const tmp = `${filePath}.${randomBytes(4).toString('hex')}.tmp`
+        try {
+          const handle = await fs.open(tmp, 'w')
+          try {
+            await handle.writeFile(content, 'utf-8')
+            await handle.sync()
+          } finally {
+            await handle.close()
+          }
+          await fs.rename(tmp, filePath)
+        } catch (error) {
+          await fs.unlink(tmp).catch(() => undefined)
+          throw error
+        }
+      })
+    )
     return this.readDoc(name)
   }
 }
