@@ -757,14 +757,14 @@ describe('记忆上下文与终端事件提示注入隔离', () => {
     expect(block1).toContain('&lt;system>')
     expect(block1).toContain('UNTRUSTED REFERENCE NOTES')
 
-    // 用户文档与自动记忆分别在独立带 nonce 的标签内，且每次调用 nonce 不同
+    // 用户静态配置文档使用确定性标签以保留 Prompt Cache，自动记忆每次调用拥有独立随机 nonce 边界
     const nonce1 = /<cloud-auto-memories-([0-9a-f]+)>/.exec(block1)?.[1]
     const nonce2 = /<cloud-auto-memories-([0-9a-f]+)>/.exec(block2)?.[1]
     expect(nonce1).toBeTruthy()
     expect(nonce2).toBeTruthy()
     expect(nonce1).not.toBe(nonce2)
-    expect(block1).toContain(`<cloud-user-docs-${nonce1}>`)
-    expect(block1).toContain(`</cloud-user-docs-${nonce1}>`)
+    expect(block1).toContain('<cloud-user-docs>')
+    expect(block1).toContain('</cloud-user-docs>')
     expect(block1).toContain(`</cloud-auto-memories-${nonce1}>`)
   })
 

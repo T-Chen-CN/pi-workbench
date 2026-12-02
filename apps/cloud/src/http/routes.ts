@@ -83,11 +83,13 @@ import {
   readRoleExamplesFromDisk,
   readRoleExamplesMetaFromDisk,
   readRoleSoulFromDisk,
+  readRoleSoulMetaFromDisk,
   readRoleUserProfileFromDisk,
   readRoleUserProfileMetaFromDisk,
-  writeRoleExamples,
+  saveRoleExamplesDoc,
+  saveRoleSoulDoc,
+  saveRoleUserProfileDoc,
   writeRoleFiles,
-  writeRoleUserProfile,
 } from '../roles/role-files.js'
 import type { CloudRoleWizardDraft, CloudRoleWizardService } from '../roles/role-wizard.js'
 import type { CloudRoleRecord } from '../store/store.js'
@@ -955,22 +957,26 @@ export function buildRouter(deps: RouteDeps): Router {
     }> = baseDocs.map((doc) => ({ ...doc }))
 
     if (role) {
-      const [soulText, roleUserMeta, examplesMeta] = await Promise.all([
-        role.id !== CLOUD_DEFAULT_ROLE_ID
-          ? readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
-          : Promise.resolve(null),
+      const legacySoul =
+        role.id === CLOUD_DEFAULT_ROLE_ID
+          ? mappedDocs.find((doc) => doc.name === 'SOUL.md')
+          : undefined
+      const fallbackSoul =
+        role.id === CLOUD_DEFAULT_ROLE_ID
+          ? (role.systemPrompt || legacySoul?.content || '')
+          : role.systemPrompt
+      const [soulMeta, roleUserMeta, examplesMeta] = await Promise.all([
+        readRoleSoulMetaFromDisk(deps.config.dataDir, role.id, fallbackSoul, role.updatedAt),
         readRoleUserProfileMetaFromDisk(deps.config.dataDir, role.id),
         readRoleExamplesMetaFromDisk(deps.config.dataDir, role.id),
       ])
-      if (soulText !== null) {
-        const soulIdx = mappedDocs.findIndex((doc) => doc.name === 'SOUL.md')
-        if (soulIdx >= 0) {
-          mappedDocs[soulIdx] = {
-            ...mappedDocs[soulIdx],
-            content: soulText,
-            exists: Boolean(soulText),
-            updatedAt: role.updatedAt,
-          }
+      const soulIdx = mappedDocs.findIndex((doc) => doc.name === 'SOUL.md')
+      if (soulIdx >= 0) {
+        mappedDocs[soulIdx] = {
+          name: 'SOUL.md',
+          content: soulMeta.content,
+          exists: soulMeta.exists,
+          updatedAt: soulMeta.updatedAt,
         }
       }
       mappedDocs.push(
@@ -1011,19 +1017,23 @@ export function buildRouter(deps: RouteDeps): Router {
       const meta = await readRoleExamplesMetaFromDisk(deps.config.dataDir, role.id)
       return { doc: { name: 'EXAMPLES.md', ...meta } }
     }
-    if (name === 'SOUL.md' && rawRoleId && rawRoleId !== CLOUD_DEFAULT_ROLE_ID) {
-      const role = deps.store.getRole(rawRoleId)
-      if (!role) throw new HttpError(404, `Role not found: ${rawRoleId}`)
-      const soulText = await readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
-      return {
-        doc: {
-          name: 'SOUL.md',
-          content: soulText,
-          updatedAt: role.updatedAt,
-        },
+    if (name === 'SOUL.md') {
+      const role = deps.store.getRole(effectiveRoleId)
+      if (!role) throw new HttpError(404, `Role not found: ${effectiveRoleId}`)
+      let fallbackSoul = role.systemPrompt
+      if (role.id === CLOUD_DEFAULT_ROLE_ID && !fallbackSoul) {
+        const legacy = await requireMemoryStore().readDoc('SOUL.md')
+        if (legacy.exists && legacy.content) fallbackSoul = legacy.content
       }
+      const meta = await readRoleSoulMetaFromDisk(
+        deps.config.dataDir,
+        role.id,
+        fallbackSoul,
+        role.updatedAt
+      )
+      return { doc: { name: 'SOUL.md', ...meta } }
     }
-    return { doc: await requireMemoryStore().readDoc(name as 'AGENTS.md' | 'SOUL.md' | 'USER.md') }
+    return { doc: await requireMemoryStore().readDoc(name as 'AGENTS.md' | 'USER.md') }
   })
 
   router.put('/v1/cloud-docs/:name', async (ctx) => {
@@ -1041,80 +1051,43 @@ export function buildRouter(deps: RouteDeps): Router {
     const effectiveRoleId = rawRoleId || CLOUD_DEFAULT_ROLE_ID
     try {
       if (name === 'ROLE_USER.md') {
-        if (Buffer.byteLength(body.content, 'utf8') > CLOUD_DOC_MAX_BYTES) {
-          throw new HttpError(400, `Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
-        }
         const role = deps.store.getRole(effectiveRoleId)
         if (!role) throw new HttpError(404, `Role not found: ${effectiveRoleId}`)
-        const written = await writeRoleUserProfile(deps.config.dataDir, role.id, body.content)
-        const now = Date.now()
-        return {
-          doc: {
-            name: 'ROLE_USER.md',
-            content: written,
-            exists: true,
-            updatedAt: now,
-          },
-        }
+        const saved = await saveRoleUserProfileDoc(deps.config.dataDir, role.id, body.content)
+        return { doc: { name: 'ROLE_USER.md', ...saved } }
       }
       if (name === 'EXAMPLES.md') {
-        if (Buffer.byteLength(body.content, 'utf8') > CLOUD_EXAMPLES_MAX_BYTES) {
-          throw new HttpError(400, `Document exceeds the ${CLOUD_EXAMPLES_MAX_BYTES} byte limit`)
-        }
         const role = deps.store.getRole(effectiveRoleId)
         if (!role) throw new HttpError(404, `Role not found: ${effectiveRoleId}`)
-        const written = await writeRoleExamples(deps.config.dataDir, role.id, body.content)
-        const now = Date.now()
-        return {
-          doc: {
-            name: 'EXAMPLES.md',
-            content: written,
-            exists: true,
-            updatedAt: now,
-          },
-        }
+        const saved = await saveRoleExamplesDoc(deps.config.dataDir, role.id, body.content)
+        return { doc: { name: 'EXAMPLES.md', ...saved } }
       }
-      if (name === 'SOUL.md' && rawRoleId && rawRoleId !== CLOUD_DEFAULT_ROLE_ID) {
-        if (Buffer.byteLength(body.content, 'utf8') > CLOUD_DOC_MAX_BYTES) {
-          throw new HttpError(400, `Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
-        }
-        const role = deps.store.getRole(rawRoleId)
-        if (!role) throw new HttpError(404, `Role not found: ${rawRoleId}`)
-        const now = Date.now()
-        const nextRole: CloudRoleRecord = {
-          ...role,
-          systemPrompt: body.content.slice(0, 32_000),
-          updatedAt: now,
-        }
-        deps.store.upsertRole(nextRole)
-        await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, nextRole, { writeSoul: true })
-        deps.onRolesChanged?.()
+      if (name === 'SOUL.md') {
+        const role = deps.store.getRole(effectiveRoleId)
+        if (!role) throw new HttpError(404, `Role not found: ${effectiveRoleId}`)
+        const saved = await saveRoleSoulDoc(
+          {
+            dataDir: deps.config.dataDir,
+            agentDir: deps.config.agentDir,
+            store: deps.store,
+            onRolesChanged: deps.onRolesChanged,
+          },
+          role,
+          body.content
+        )
         return {
           doc: {
             name: 'SOUL.md',
-            content: nextRole.systemPrompt,
-            updatedAt: now,
+            content: saved.content,
+            exists: saved.exists,
+            updatedAt: saved.updatedAt,
           },
         }
       }
       const doc = await requireMemoryStore().writeDoc(
-        name as 'AGENTS.md' | 'SOUL.md' | 'USER.md',
+        name as 'AGENTS.md' | 'USER.md',
         body.content
       )
-      // 向后兼容：通过旧版文档页编辑默认 SOUL.md 时同步回写默认主管家角色人设与磁盘文件
-      if (name === 'SOUL.md') {
-        const defaultRole = deps.store.getRole(CLOUD_DEFAULT_ROLE_ID)
-        if (defaultRole) {
-          const nextRole: CloudRoleRecord = {
-            ...defaultRole,
-            systemPrompt: body.content,
-            updatedAt: Date.now(),
-          }
-          deps.store.upsertRole(nextRole)
-          await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, nextRole).catch(() => undefined)
-          deps.onRolesChanged?.()
-        }
-      }
       return { doc }
     } catch (error) {
       if (error instanceof HttpError) throw error
@@ -1769,13 +1742,25 @@ export function buildRouter(deps: RouteDeps): Router {
       createdAt: now,
       updatedAt: now,
     }
+    if (
+      typeof body?.userProfile === 'string' &&
+      Buffer.byteLength(body.userProfile, 'utf8') > CLOUD_DOC_MAX_BYTES
+    ) {
+      throw new HttpError(400, `Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
+    }
+    if (
+      typeof body?.examples === 'string' &&
+      Buffer.byteLength(body.examples, 'utf8') > CLOUD_EXAMPLES_MAX_BYTES
+    ) {
+      throw new HttpError(400, `Document exceeds the ${CLOUD_EXAMPLES_MAX_BYTES} byte limit`)
+    }
     deps.store.upsertRole(record)
     await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, record)
     if (typeof body?.userProfile === 'string' && body.userProfile.trim()) {
-      await writeRoleUserProfile(deps.config.dataDir, record.id, body.userProfile)
+      await saveRoleUserProfileDoc(deps.config.dataDir, record.id, body.userProfile)
     }
     if (typeof body?.examples === 'string' && body.examples.trim()) {
-      await writeRoleExamples(deps.config.dataDir, record.id, body.examples)
+      await saveRoleExamplesDoc(deps.config.dataDir, record.id, body.examples)
     }
     deps.logger.info(`[cloud] role created: ${record.id} (${record.name})`)
     deps.onRolesChanged?.()
@@ -1924,17 +1909,28 @@ export function buildRouter(deps: RouteDeps): Router {
       updatedAt: Date.now(),
     }
 
+    if (
+      typeof body?.userProfile === 'string' &&
+      Buffer.byteLength(body.userProfile, 'utf8') > CLOUD_DOC_MAX_BYTES
+    ) {
+      throw new HttpError(400, `Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
+    }
+    if (
+      typeof body?.examples === 'string' &&
+      Buffer.byteLength(body.examples, 'utf8') > CLOUD_EXAMPLES_MAX_BYTES
+    ) {
+      throw new HttpError(400, `Document exceeds the ${CLOUD_EXAMPLES_MAX_BYTES} byte limit`)
+    }
     deps.store.upsertRole(updated)
     const hasExplicitPrompt = typeof body?.systemPrompt === 'string'
     await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, updated, {
-      syncLegacySoulDoc: hasExplicitPrompt ? deps.memoryStore : undefined,
       writeSoul: hasExplicitPrompt,
     })
     if (typeof body?.userProfile === 'string') {
-      await writeRoleUserProfile(deps.config.dataDir, updated.id, body.userProfile)
+      await saveRoleUserProfileDoc(deps.config.dataDir, updated.id, body.userProfile)
     }
     if (typeof body?.examples === 'string') {
-      await writeRoleExamples(deps.config.dataDir, updated.id, body.examples)
+      await saveRoleExamplesDoc(deps.config.dataDir, updated.id, body.examples)
     }
     if (!existing.archived && updated.archived) {
       // 归档角色时同步暂停定时任务、取消待审批、中止运行中子任务与撤销授权
@@ -2014,8 +2010,12 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
     const body = await ctx.json<{ content?: unknown }>(CLOUD_DOC_MAX_BYTES + 4 * 1024)
     if (typeof body?.content !== 'string') throw new HttpError(400, 'content must be a string')
-    const content = await writeRoleUserProfile(deps.config.dataDir, id, body.content)
-    return { roleId: id, content }
+    try {
+      const saved = await saveRoleUserProfileDoc(deps.config.dataDir, id, body.content)
+      return { roleId: id, content: saved.content }
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Failed to write document')
+    }
   })
 
   router.get('/v1/roles/:id/examples', async (ctx) => {
@@ -2034,8 +2034,12 @@ export function buildRouter(deps: RouteDeps): Router {
     if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
     const body = await ctx.json<{ content?: unknown }>(CLOUD_EXAMPLES_MAX_BYTES + 4 * 1024)
     if (typeof body?.content !== 'string') throw new HttpError(400, 'content must be a string')
-    const content = await writeRoleExamples(deps.config.dataDir, id, body.content)
-    return { roleId: id, content }
+    try {
+      const saved = await saveRoleExamplesDoc(deps.config.dataDir, id, body.content)
+      return { roleId: id, content: saved.content }
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Failed to write document')
+    }
   })
 
   router.get('/v1/roles/:id/living-state', (ctx) => {

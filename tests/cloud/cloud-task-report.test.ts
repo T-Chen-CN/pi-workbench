@@ -319,13 +319,17 @@ describe('C-03b：脱敏 diff 采集与云端 get_task 按需拉取', () => {
         },
       } as never)
 
-      const getTask = tools.get('get_task')!
-      const withoutDiff = await getTask.execute('call-1', { taskId: 'T-010' })
+      const manageTask = tools.get('manage_task')!
+      const withoutDiff = await manageTask.execute('call-1', { action: 'get', taskId: 'T-010' })
       const textWithout = withoutDiff.content[0].text as string
       expect(textWithout).toContain('includeDiff=true')
       expect(textWithout).not.toContain('+export const v = 2')
 
-      const withDiff = await getTask.execute('call-2', { taskId: 'T-010', includeDiff: true })
+      const withDiff = await manageTask.execute('call-2', {
+        action: 'get',
+        taskId: 'T-010',
+        includeDiff: true,
+      })
       const textWith = withDiff.content[0].text as string
       expect(textWith).toContain('+export const v = 2')
     } finally {

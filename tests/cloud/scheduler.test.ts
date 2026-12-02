@@ -170,7 +170,8 @@ describe('Cloud Scheduler & Reminders (M2a)', () => {
         },
       } as any)
 
-      const created = await tools.get('create_schedule')!.execute('t1', {
+      const created = await tools.get('manage_schedule')!.execute('t1', {
+        action: 'create',
         title: 'Morning check',
         kind: 'cron',
         cronExpr: '0 8 * * *',
@@ -178,20 +179,24 @@ describe('Cloud Scheduler & Reminders (M2a)', () => {
         prompt: 'Check status',
       })
       expect(created.isError).toBe(false)
-      const listRes = await tools.get('list_schedules')!.execute('t2', {})
+      const listRes = await tools.get('manage_schedule')!.execute('t2', { action: 'list' })
       expect(listRes.content[0].text).toContain('Morning check')
 
       const item = scheduler.list()[0]
       expect(item.createdBy).toBe('agent')
 
-      const paused = await tools.get('update_schedule')!.execute('t3', {
+      const paused = await tools.get('manage_schedule')!.execute('t3', {
+        action: 'update',
         id: item.id,
         enabled: false,
       })
       expect(paused.isError).toBe(false)
       expect(scheduler.get(item.id)?.enabled).toBe(false)
 
-      const deleted = await tools.get('delete_schedule')!.execute('t4', { id: item.id })
+      const deleted = await tools.get('manage_schedule')!.execute('t4', {
+        action: 'delete',
+        id: item.id,
+      })
       expect(deleted.isError).toBe(false)
       expect(scheduler.list()).toHaveLength(0)
 

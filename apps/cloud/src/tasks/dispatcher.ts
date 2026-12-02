@@ -559,7 +559,7 @@ export class TaskDispatcher {
         this.reportedToolStalls.add(stallKey)
         const minutes = Math.max(1, Math.round((Number(frame.idleMs) || 0) / 60_000))
         const label = toolName ? `工具 ${toolName}` : '当前操作'
-        const summary = `工单 ${task.id} 的${label}已 ${minutes} 分钟无输出增量，可能已停滞；请用 get_task 查看并告知用户是否需要停止。`
+        const summary = `工单 ${task.id} 的${label}已 ${minutes} 分钟无输出增量，可能已停滞；请用 manage_task(action="get") 查看并告知用户是否需要停止。`
         this.deps.hub.publish({
           type: 'notice',
           level: 'warn',
@@ -1156,7 +1156,7 @@ export class TaskDispatcher {
             await this.wake(
               task,
               'stalled',
-              `工单 ${task.id} 已超过 ${minutes} 分钟无进度事件，请调用 get_task 主动检查状态并向用户汇报。`
+              `工单 ${task.id} 已超过 ${minutes} 分钟无进度事件，请调用 manage_task(action="get") 主动检查状态并向用户汇报。`
             )
           }
         }

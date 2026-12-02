@@ -280,7 +280,7 @@ describe('C-02：云端停滞看门狗（task_stalled / 20 分钟静默巡检 / 
     await dispatcher.sweepTimeouts()
     expect(wakes).toHaveLength(1)
     expect(wakes[0]).toMatchObject({ kind: 'stalled', taskId })
-    expect(wakes[0].summary).toContain('get_task')
+    expect(wakes[0].summary).toContain('manage_task(action="get")')
 
     // 4. 新里程碑到达后重置标记，下一次再静默 20 分钟可再次唤醒
     await dispatcher.handleDeviceFrame('dev-1', {

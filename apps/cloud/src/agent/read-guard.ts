@@ -59,11 +59,11 @@ function normalizeForCompare(target: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-function samePath(a: string, b: string): boolean {
+export function samePath(a: string, b: string): boolean {
   return normalizeForCompare(a) === normalizeForCompare(b)
 }
 
-function relativeInsideDir(dirReal: string, fileReal: string): string | null {
+export function relativeInsideDir(dirReal: string, fileReal: string): string | null {
   const normDir = normalizeForCompare(dirReal)
   const normFile = normalizeForCompare(fileReal)
   const rel = path.relative(normDir, normFile)
@@ -73,7 +73,7 @@ function relativeInsideDir(dirReal: string, fileReal: string): string | null {
 }
 
 /** 与 `pi-bridge/src/read-with-documents.ts` 保持完全一致的前导 `@` / `~` 展开语义 */
-function expandCloudReadPath(rawPath: string, cwd: string): string {
+export function expandCloudReadPath(rawPath: string, cwd: string): string {
   const cleaned = rawPath.startsWith('@') ? rawPath.slice(1) : rawPath
   if (cleaned === '~') return os.homedir()
   if (cleaned.startsWith('~/') || cleaned.startsWith('~\\')) {
@@ -82,7 +82,7 @@ function expandCloudReadPath(rawPath: string, cwd: string): string {
   return path.isAbsolute(cleaned) ? cleaned : path.resolve(cwd, cleaned)
 }
 
-async function resolveDirRealpathBestEffort(dirPath: string): Promise<string> {
+export async function resolveDirRealpathBestEffort(dirPath: string): Promise<string> {
   try {
     return await fs.realpath(dirPath)
   } catch {
@@ -95,7 +95,7 @@ async function resolveDirRealpathBestEffort(dirPath: string): Promise<string> {
  * - 若文件存在：执行 `lstat`（拒绝符号链接与非普通文件、校验大小上限）再取 `realpath`；
  * - 若文件尚不存在（ENOENT）：向上定位最近已存在祖先目录并校验沿途无符号链接，避免创建前探测被误伤或被链接逃逸利用。
  */
-async function resolveTargetSafely(
+export async function resolveTargetSafely(
   candidatePath: string
 ): Promise<{ ok: true; canonicalPath: string } | { ok: false; reason: string }> {
   try {

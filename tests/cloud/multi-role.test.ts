@@ -230,14 +230,14 @@ describe('Multi-Role Schema v9 migration & per-role disk assets', () => {
     const diskSoul = await readRoleSoulFromDisk(dir, CLOUD_DEFAULT_ROLE_ID)
     expect(diskSoul).toContain('Always stay calm.')
 
-    // Edit SOUL.md externally on disk (with mtime newer than DB updatedAt + 1.5s debounce) -> startup sync updates SQLite and mirrors legacy SOUL.md
+    // Edit SOUL.md externally on disk (with mtime newer than DB updatedAt + 1.5s debounce) -> startup sync updates SQLite (roles/default/SOUL.md is canonical; legacy memory/SOUL.md is no longer reverse-mirrored)
     const defaultSoulPath = path.join(resolveRoleDir(dir, CLOUD_DEFAULT_ROLE_ID), 'SOUL.md')
     await fs.writeFile(defaultSoulPath, '# Updated On Disk\nBe concise and structured.', 'utf-8')
     const future = new Date(Date.now() + 5_000)
     await fs.utimes(defaultSoulPath, future, future)
     await syncRoleFilesOnStartup({ dataDir: dir, agentDir, store, memoryStore, logger: silentLogger })
     expect(store.getRole(CLOUD_DEFAULT_ROLE_ID)?.systemPrompt).toContain('Be concise and structured.')
-    expect(await fs.readFile(path.join(legacyMemDir, 'SOUL.md'), 'utf-8')).toContain(
+    expect(await readRoleSoulFromDisk(dir, CLOUD_DEFAULT_ROLE_ID)).toContain(
       'Be concise and structured.'
     )
 
@@ -310,10 +310,11 @@ describe('Role tool policy & read-only Sub-Agent security boundary', () => {
     expect(policy.toolAllowlist).not.toContain('save_knowledge_note')
     expect(policy.toolAllowlist).not.toContain('web_search')
     expect(policy.toolAllowlist).not.toContain('remember')
-    expect(policy.toolAllowlist).not.toContain('create_schedule')
+    expect(policy.toolAllowlist).not.toContain('manage_schedule')
     expect(policy.toolAllowlist).not.toContain('dispatch_task')
-    expect(policy.toolAllowlist).toContain('list_roles')
+    expect(policy.toolAllowlist).not.toContain('list_roles')
     expect(policy.toolAllowlist).toContain('spawn_subtask')
+    expect(policy.toolAllowlist).toContain('manage_subtask')
     expect(policy.allowMcpTools).toBe(true)
     expect(policy.allowedMcpServerIds).toEqual(['notion', 'linear'])
 
@@ -563,8 +564,6 @@ describe('Background specialist delegation (list_roles & spawn_subtask with role
     >()
     createCloudSubagentToolsExtension(runner, {
       callerRoleId: 'default',
-      listDelegatableRoles: () =>
-        store.listRoles({ includeArchived: false }).filter((r) => r.capabilities.allowAsSubagent),
     })({
       registerTool: (def: {
         name: string
@@ -577,11 +576,10 @@ describe('Background specialist delegation (list_roles & spawn_subtask with role
       },
     } as never)
 
-    // list_roles only lists delegatable active roles
-    const listText = (await tools.get('list_roles')!('tc-list', {})).content[0].text
-    expect(listText).toContain('architect')
-    expect(listText).toContain('技术架构师')
-    expect(listText).not.toContain('private-butler')
+    // list_roles removed (delegatable specialist roster is injected directly into static system prompt)
+    expect(tools.has('list_roles')).toBe(false)
+    expect(tools.has('spawn_subtask')).toBe(true)
+    expect(tools.has('manage_subtask')).toBe(true)
 
     // Rejects calling private-butler (allowAsSubagent: false)
     const denied = await tools.get('spawn_subtask')!('tc-deny', {

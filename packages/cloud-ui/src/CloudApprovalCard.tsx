@@ -63,7 +63,10 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
   }
 
   const displayName = approval.rawToolName || approval.toolName
-  const isDocEdit = approval.toolName === 'update_cloud_doc'
+  const isDocEdit =
+    approval.toolName === 'edit' ||
+    approval.toolName === 'write' ||
+    approval.toolName === 'update_cloud_doc'
   const isOnceOnly = approval.onceOnly === true
   const cardTitle = isDocEdit ? t('cloudApprovalDocEditTitle') : t('cloudApprovalTitle')
   const borderClass = approval.destructive ? 'border-danger' : 'border-warning'

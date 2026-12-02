@@ -171,7 +171,8 @@ describe('C-03a: 云端记忆自动抽取、手工保护、留存文档与梦境
     await store.writeDoc('SOUL.md', '保持简洁直接，中文回复。')
     await store.writeDoc('AGENTS.md', '任何涉及发版的工单都必须先跑单测。')
 
-    // 模拟 Pi SDK `before_agent_start` 钩子：下一轮问起「画板开发发布代号」
+    // 模拟 Pi SDK `before_agent_start` + `context` 钩子：
+    // 静态文档走 systemPrompt（保持前缀可缓存），每轮按相关性召回的动态记忆走 context 临时注入
     const handlers = new Map<string, (event: unknown) => Promise<unknown>>()
     const ext = createCloudMemoryExtension(store)
     ext({
@@ -181,16 +182,27 @@ describe('C-03a: 云端记忆自动抽取、手工保护、留存文档与梦境
     } as never)
 
     const beforeStart = handlers.get('before_agent_start')
+    const contextHook = handlers.get('context')
     expect(beforeStart).toBeDefined()
+    expect(contextHook).toBeDefined()
     const injected = (await beforeStart!({
       prompt: '画板开发的发布代号是什么？',
       systemPrompt: 'BASE_SYSTEM_PROMPT',
     })) as { systemPrompt: string }
 
     expect(injected.systemPrompt).toContain('BASE_SYSTEM_PROMPT')
-    expect(injected.systemPrompt).toContain('ORION-942')
     expect(injected.systemPrompt).toContain('保持简洁直接，中文回复。')
     expect(injected.systemPrompt).toContain('任何涉及发版的工单都必须先跑单测。')
+    // 动态记忆不混入静态 systemPrompt，确保 Prompt Cache 前缀稳定
+    expect(injected.systemPrompt).not.toContain('ORION-942')
+
+    const origMsgs = [{ role: 'user', content: '画板开发的发布代号是什么？' }]
+    const ctxRes = (await contextHook!({ messages: origMsgs })) as {
+      messages: Array<{ role: string; content: string }>
+    }
+    expect(ctxRes.messages[0].content).toContain('ORION-942')
+    // 不原地污染输入消息数组
+    expect(origMsgs[0].content).toBe('画板开发的发布代号是什么？')
   })
 
   it('手工记忆永不被自动抽取或梦境整理覆盖/删除', async () => {

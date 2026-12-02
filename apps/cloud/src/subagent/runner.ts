@@ -5,13 +5,15 @@
  * - 基于 Pi SDK 原生 `SessionManager.inMemory()` 同进程隔离运行，绝不污染主会话 JSONL；
  * - 严格只读 + Depth = 1：仅暴露只读联网 / 知识库 / 记忆 / 设备查询 / 只读 MCP 工具，绝不注入 `spawn_subtask` 或任何写/派活工具；
  * - 全站并发上限 3、单次最大 20 次工具调用、最长 5 分钟超时，支持随时中止与重启 `running → interrupted` 恢复；
- * - 长报告（≥2500 字）或显式指定 `saveToKnowledge` 自动归档至个人知识库，完成后异步唤醒主会话汇报精炼摘要。
+ * - 长报告（≥8000 字）或显式指定 `saveToKnowledge` 自动归档至个人知识库，完成后异步唤醒主会话汇报精炼摘要。
  */
 
 import { randomBytes } from 'node:crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_DEFAULT_ROLE_ID,
+  CLOUD_DOC_BUDGETS,
+  clipTextToTokenBudget,
   type CloudSubagentRunSnapshot,
   type EphemeralPromptOptions,
   type EphemeralPromptResult,
@@ -27,14 +29,12 @@ export const DEFAULT_SUBAGENT_MAX_TURNS = 12
 export const DEFAULT_SUBAGENT_MAX_TOOL_CALLS = 40
 export const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60_000
 export const DEFAULT_SUBAGENT_STALL_TIMEOUT_MS = 120_000
-export const AUTO_ARCHIVE_REPORT_CHARS = 2_500
+export const AUTO_ARCHIVE_REPORT_CHARS = 8_000
 const SUMMARY_MAX_CHARS = 1_200
 
 /** 后台 Sub-Agent 严格只读工具白名单（绝不含 spawn_subtask、写操作或本地派活工具） */
 export const SUBAGENT_READONLY_TOOL_NAMES = [
   'list_devices',
-  'list_repos',
-  'get_task',
   ...WEB_SEARCH_TOOL_NAMES,
   'search_memories',
   'search_knowledge',
@@ -392,7 +392,16 @@ export class CloudSubagentRunner {
         ? [
             `You are acting as the configured specialist role "${targetRole.name}" (slug: ${targetRole.slug}).`,
             ...(targetRole.description ? [`Role summary: ${targetRole.description}`] : []),
-            ...(targetRoleSoul.trim() ? ['', '## Specialist Persona', targetRoleSoul.trim().slice(0, 4_000)] : []),
+            ...(targetRoleSoul.trim()
+              ? [
+                  '',
+                  '## Specialist Persona',
+                  clipTextToTokenBudget(
+                    targetRoleSoul.trim(),
+                    CLOUD_DOC_BUDGETS['SOUL.md'].maxTokens
+                  ).text,
+                ]
+              : []),
           ]
         : []
       const effectiveSystemPrompt =

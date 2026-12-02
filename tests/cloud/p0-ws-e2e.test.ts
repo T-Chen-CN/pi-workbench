@@ -404,7 +404,7 @@ describe('P0 Real WebSocket Multi-Client E2E', () => {
     }
 
     // 子任务 2：正常完成产出长报告 -> 自动归档 FTS5 + 唤醒主会话推送回复
-    const longReport = `# Market Analysis\nKey finding: Edge SQLite latency.\n\n${'Evidence paragraph. '.repeat(150)}`
+    const longReport = `# Market Analysis\nKey finding: Edge SQLite latency.\n\n${'Evidence paragraph. '.repeat(420)}`
     expect(longReport.length).toBeGreaterThan(AUTO_ARCHIVE_REPORT_CHARS)
     activePromptHandler = async (opts) => {
       const steps = [

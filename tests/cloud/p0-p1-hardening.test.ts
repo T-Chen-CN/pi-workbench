@@ -277,14 +277,15 @@ describe('Multi-role isolation in dispatcher, tools, approval broker, and memory
     const listRes = await registered.get('list_devices')!('c1', {})
     expect(listRes.content[0].text).not.toContain('auth-coder')
 
-    // 2. get_task / send_task_message / cancel_task deny coder's task
-    const getRes = await registered.get('get_task')!('c2', { taskId: 'T-coder' })
+    // 2. manage_task (get / cancel) denies coder's task
+    const getRes = await registered.get('manage_task')!('c2', { action: 'get', taskId: 'T-coder' })
     expect(getRes.isError).toBe(true)
-    const cancelRes = await registered.get('cancel_task')!('c3', { taskId: 'T-coder' })
+    const cancelRes = await registered.get('manage_task')!('c3', { action: 'cancel', taskId: 'T-coder' })
     expect(cancelRes.isError).toBe(true)
 
-    // 3. create_schedule rejects executionMode: "subagent" when allowSubagentExecution=false
-    const schedRes = await registered.get('create_schedule')!('c4', {
+    // 3. manage_schedule(create) rejects executionMode: "subagent" when allowSubagentExecution=false
+    const schedRes = await registered.get('manage_schedule')!('c4', {
+      action: 'create',
       title: 'Background job',
       kind: 'cron',
       cronExpr: '0 9 * * *',
@@ -299,7 +300,7 @@ describe('Multi-role isolation in dispatcher, tools, approval broker, and memory
     expect(kbRes.content[0].text).toMatch(/<untrusted-knowledge-search-results-[0-9a-f]{12}>/)
     expect(kbRes.content[0].text).toContain('UNTRUSTED DATA')
 
-    // 5. Same role "coder" calling send_task_message on a queued task is rejected
+    // 5. Same role "coder" calling manage_task(message) on a queued task is rejected
     const coderTools = new Map<string, (callId: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>>()
     createCloudToolsExtension({
       roleId: 'coder',
@@ -311,7 +312,8 @@ describe('Multi-role isolation in dispatcher, tools, approval broker, and memory
         coderTools.set(def.name, def.execute)
       },
     } as never)
-    const queuedMsgRes = await coderTools.get('send_task_message')!('c6', {
+    const queuedMsgRes = await coderTools.get('manage_task')!('c6', {
+      action: 'message',
       taskId: 'T-coder',
       text: 'hello',
     })
@@ -355,35 +357,42 @@ describe('Multi-role isolation in dispatcher, tools, approval broker, and memory
       updatedAt: Date.now(),
     })
 
-    const handlersDisabled = new Map<string, (event: unknown, ctx: unknown) => Promise<{ systemPrompt?: string } | undefined>>()
+    const handlersDisabled = new Map<string, (event: unknown, ctx?: unknown) => unknown>()
     createCloudMemoryExtension(memoryStore, {
       resolveRoleContext: () => ({ role: makeRole(false) }),
       logger: silentLogger,
     })({
-      on: (eventName: string, fn: (event: unknown, ctx: unknown) => Promise<{ systemPrompt?: string } | undefined>) => {
+      on: (eventName: string, fn: (event: unknown, ctx?: unknown) => unknown) => {
         handlersDisabled.set(eventName, fn)
       },
     } as never)
-    const disabledRes = await handlersDisabled.get('before_agent_start')!(
+    const disabledRes = (await handlersDisabled.get('before_agent_start')!(
       { systemPrompt: 'BASE_PROMPT', prompt: 'hi' },
       {}
-    )
+    )) as { systemPrompt?: string } | undefined
+    const disabledCtx = handlersDisabled.get('context')!({
+      messages: [{ role: 'user', content: 'hi' }],
+    }) as { messages: Array<{ content: string }> } | undefined
     expect(disabledRes?.systemPrompt ?? '').not.toContain('Secret preference')
+    expect(disabledCtx?.messages?.[0]?.content ?? '').not.toContain('Secret preference')
 
-    const handlersEnabled = new Map<string, (event: unknown, ctx: unknown) => Promise<{ systemPrompt?: string } | undefined>>()
+    const handlersEnabled = new Map<string, (event: unknown, ctx?: unknown) => unknown>()
     createCloudMemoryExtension(memoryStore, {
       resolveRoleContext: () => ({ role: makeRole(true) }),
       logger: silentLogger,
     })({
-      on: (eventName: string, fn: (event: unknown, ctx: unknown) => Promise<{ systemPrompt?: string } | undefined>) => {
+      on: (eventName: string, fn: (event: unknown, ctx?: unknown) => unknown) => {
         handlersEnabled.set(eventName, fn)
       },
     } as never)
-    const enabledRes = await handlersEnabled.get('before_agent_start')!(
+    await handlersEnabled.get('before_agent_start')!(
       { systemPrompt: 'BASE_PROMPT', prompt: 'hi' },
       {}
     )
-    expect(enabledRes?.systemPrompt).toContain('Secret preference')
+    const enabledCtx = handlersEnabled.get('context')!({
+      messages: [{ role: 'user', content: 'hi' }],
+    }) as { messages: Array<{ content: string }> } | undefined
+    expect(enabledCtx?.messages?.[0]?.content ?? '').toContain('Secret preference')
   })
 
   it('cancels pending approval requests by roleId via CloudApprovalBroker.cancelByRole', async () => {

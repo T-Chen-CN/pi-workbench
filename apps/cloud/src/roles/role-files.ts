@@ -33,6 +33,7 @@ const ROLE_EXAMPLES_FILENAME = 'EXAMPLES.md'
 const ROLE_SESSIONS_DIRNAME = 'sessions'
 
 export const CLOUD_EXAMPLES_MAX_BYTES = 16 * 1024
+export const CLOUD_SOUL_DB_MAX_CHARS = 32_000
 
 export interface CloudRoleConfigFile {
   schemaVersion: 1
@@ -133,6 +134,37 @@ async function writeTextAtomic(filePath: string, content: string): Promise<void>
   })
 }
 
+/**
+ * 安全解码截断后的 UTF-8 字节缓冲区：剥离末尾残缺的多字节字符，避免产生 `\uFFFD` 乱码。
+ */
+export function decodeUtf8SafeSlice(buf: Buffer, length = buf.length): string {
+  const safeLen = Math.max(0, Math.min(buf.length, length))
+  if (safeLen === 0) return ''
+  // 最多回溯 3 个续字节（0b10xxxxxx）定位最后一个完整或残缺字符的起始字节
+  let start = safeLen - 1
+  let contCount = 0
+  while (start > 0 && contCount < 3 && (buf[start]! & 0xc0) === 0x80) {
+    start -= 1
+    contCount += 1
+  }
+  const lead = buf[start]!
+  let expectedLen: number
+  if (lead < 0x80) {
+    expectedLen = 1
+  } else if ((lead & 0xe0) === 0xc0) {
+    expectedLen = 2
+  } else if ((lead & 0xf0) === 0xe0) {
+    expectedLen = 3
+  } else if ((lead & 0xf8) === 0xf0) {
+    expectedLen = 4
+  } else {
+    // 非法游离续字节：丢弃该位置及之后残片
+    return buf.subarray(0, start).toString('utf8')
+  }
+  const end = start + expectedLen <= safeLen ? safeLen : start
+  return buf.subarray(0, end).toString('utf8')
+}
+
 async function readTextIfExists(
   filePath: string,
   maxBytes = CLOUD_DOC_MAX_BYTES
@@ -145,7 +177,7 @@ async function readTextIfExists(
       try {
         const buf = Buffer.alloc(maxBytes)
         const { bytesRead } = await handle.read(buf, 0, maxBytes, 0)
-        return { text: buf.subarray(0, bytesRead).toString('utf8'), mtimeMs: stat.mtimeMs }
+        return { text: decodeUtf8SafeSlice(buf, bytesRead), mtimeMs: stat.mtimeMs }
       } finally {
         await handle.close()
       }
@@ -191,12 +223,12 @@ function toConfigFile(
   }
 }
 
-/** 原子落盘单个角色的 `role.json`、（可选）`SOUL.md` 与专属 `sessions/` 目录 */
+/** 原子落盘单个角色的 `role.json`、（可选）规范 `SOUL.md` 与专属 `sessions/` 目录 */
 export async function writeRoleFiles(
   dataDir: string,
   agentDir: string,
   role: CloudRoleRecord,
-  options?: { syncLegacySoulDoc?: CloudMemoryStore; writeSoul?: boolean }
+  options?: { writeSoul?: boolean }
 ): Promise<void> {
   const roleDir = resolveRoleDir(dataDir, role.id)
   await fs.mkdir(roleDir, { recursive: true })
@@ -210,10 +242,29 @@ export async function writeRoleFiles(
   if (options?.writeSoul !== false) {
     const safeSoul = truncateUtf8Bytes(role.systemPrompt, CLOUD_DOC_MAX_BYTES)
     await writeTextAtomic(soulPath, safeSoul)
+  }
+}
 
-    if (role.id === CLOUD_DEFAULT_ROLE_ID && options?.syncLegacySoulDoc) {
-      await options.syncLegacySoulDoc.writeDoc('SOUL.md', safeSoul).catch(() => undefined)
+/** 运行期读取角色规范 `SOUL.md` 及其元数据（`roles/<id>/SOUL.md` 为唯一磁盘真相源，缺省回退 DB systemPrompt） */
+export async function readRoleSoulMetaFromDisk(
+  dataDir: string,
+  roleId: string,
+  fallbackPrompt = '',
+  fallbackUpdatedAt: number | null = null
+): Promise<{ content: string; exists: boolean; updatedAt: number | null }> {
+  try {
+    const soulPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_SOUL_FILENAME)
+    const found = await readTextIfExists(soulPath, CLOUD_DOC_MAX_BYTES)
+    if (found) {
+      return { content: found.text, exists: true, updatedAt: Math.floor(found.mtimeMs) }
     }
+  } catch {
+    // ignore invalid/unreadable path and fall back
+  }
+  return {
+    content: fallbackPrompt,
+    exists: Boolean(fallbackPrompt),
+    updatedAt: fallbackUpdatedAt,
   }
 }
 
@@ -223,14 +274,67 @@ export async function readRoleSoulFromDisk(
   roleId: string,
   fallbackPrompt = ''
 ): Promise<string> {
-  try {
-    const soulPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_SOUL_FILENAME)
-    const found = await readTextIfExists(soulPath)
-    if (!found) return fallbackPrompt
-    return found.text
-  } catch {
-    return fallbackPrompt
+  const meta = await readRoleSoulMetaFromDisk(dataDir, roleId, fallbackPrompt)
+  return meta.content
+}
+
+/** 规范保存角色 `SOUL.md`（统一校验字节与字符上限，同步 SQLite `systemPrompt` 与 `roles/<id>/SOUL.md`） */
+export async function saveRoleSoulDoc(
+  deps: {
+    dataDir: string
+    agentDir: string
+    store: CloudStore
+    onRolesChanged?: () => void
+    now?: () => number
+  },
+  role: CloudRoleRecord,
+  content: string
+): Promise<{ role: CloudRoleRecord; content: string; exists: true; updatedAt: number }> {
+  const bytes = Buffer.byteLength(content, 'utf8')
+  if (bytes > CLOUD_DOC_MAX_BYTES) {
+    throw new Error(`Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
   }
+  if (content.length > CLOUD_SOUL_DB_MAX_CHARS) {
+    throw new Error(`SOUL.md exceeds the ${CLOUD_SOUL_DB_MAX_CHARS} character limit`)
+  }
+  const now = (deps.now ?? Date.now)()
+  const nextRole: CloudRoleRecord = {
+    ...role,
+    systemPrompt: content,
+    updatedAt: now,
+  }
+  deps.store.upsertRole(nextRole)
+  await writeRoleFiles(deps.dataDir, deps.agentDir, nextRole, { writeSoul: true })
+  deps.onRolesChanged?.()
+  return { role: nextRole, content, exists: true, updatedAt: now }
+}
+
+/** 规范保存角色 `USER.md`（统一校验 64 KiB 上限，禁止静默截断） */
+export async function saveRoleUserProfileDoc(
+  dataDir: string,
+  roleId: string,
+  content: string,
+  now = Date.now()
+): Promise<{ content: string; exists: true; updatedAt: number }> {
+  if (Buffer.byteLength(content, 'utf8') > CLOUD_DOC_MAX_BYTES) {
+    throw new Error(`Document exceeds the ${CLOUD_DOC_MAX_BYTES} byte limit`)
+  }
+  const written = await writeRoleUserProfile(dataDir, roleId, content)
+  return { content: written, exists: true, updatedAt: now }
+}
+
+/** 规范保存角色 `EXAMPLES.md`（统一校验 16 KiB 上限，禁止静默截断） */
+export async function saveRoleExamplesDoc(
+  dataDir: string,
+  roleId: string,
+  content: string,
+  now = Date.now()
+): Promise<{ content: string; exists: true; updatedAt: number }> {
+  if (Buffer.byteLength(content, 'utf8') > CLOUD_EXAMPLES_MAX_BYTES) {
+    throw new Error(`Document exceeds the ${CLOUD_EXAMPLES_MAX_BYTES} byte limit`)
+  }
+  const written = await writeRoleExamples(dataDir, roleId, content)
+  return { content: written, exists: true, updatedAt: now }
 }
 
 /** 运行期读取角色 `USER.md` 及其元数据（供 /v1/cloud-docs 返回真实 exists 与 updatedAt） */
@@ -479,9 +583,6 @@ export async function syncRoleFilesOnStartup(input: {
             parsed.slug = parsed.id
           }
           store.upsertRole(parsed)
-          if (parsed.id === CLOUD_DEFAULT_ROLE_ID) {
-            await memoryStore.writeDoc('SOUL.md', parsed.systemPrompt).catch(() => undefined)
-          }
           logger?.info(`[cloud] synced role "${parsed.id}" from disk files`)
         }
       }

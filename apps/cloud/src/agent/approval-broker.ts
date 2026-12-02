@@ -73,6 +73,7 @@ export interface CloudApprovalBrokerDeps {
     toolCallId: string
     args: unknown
     roleId?: string
+    cwd?: string
   }) => Promise<CloudPreparedApproval | null | undefined>
   /** 查询已发现的 MCP 工具元信息（只读 / 破坏性注解 / 服务器名） */
   getMcpToolInfo: (qualifiedName: string) => McpToolInfo | null
@@ -318,7 +319,7 @@ export class CloudApprovalBroker {
         turnInteractiveOverride = null
       })
 
-      pi.on('tool_call', async (event: unknown, ctx?: { signal?: AbortSignal }) => {
+      pi.on('tool_call', async (event: unknown, ctx?: { cwd?: string; signal?: AbortSignal }) => {
         try {
           const ev = (event ?? {}) as {
             toolName?: unknown
@@ -365,6 +366,7 @@ export class CloudApprovalBroker {
               toolCallId,
               args: toolArgs,
               roleId,
+              ...(ctx?.cwd ? { cwd: ctx.cwd } : {}),
             })
             if (candidate && !candidate.ok) {
               return { block: true, reason: candidate.blockReason }

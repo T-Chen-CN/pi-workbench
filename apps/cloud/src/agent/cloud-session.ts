@@ -40,32 +40,24 @@ import type { AuthorizationRecord } from '../tasks/authorization.js'
 import { escapeUntrustedXmlTags } from '../memory/memory-engine.js'
 import type { CloudAttachmentStore } from '../knowledge/attachments.js'
 
-/** 云端会话可用的工具白名单（D-03：禁止 fs / bash / git；仅放行派活控制、只读联网、主动记忆、定时、知识库与后台子任务工具） */
+/** 云端会话可用的工具白名单（D-03：禁止无沙盒 fs / bash / git；仅放行派活控制、只读联网、主动记忆、定时、知识库、后台子任务与白名单文档读写工具） */
 export const CLOUD_TOOL_NAMES = [
   'list_devices',
-  'list_repos',
   'dispatch_task',
-  'get_task',
-  'send_task_message',
-  'cancel_task',
+  'manage_task',
   ...WEB_SEARCH_TOOL_NAMES,
   'remember',
   'search_memories',
   'forget_memory',
-  'create_schedule',
-  'list_schedules',
-  'update_schedule',
-  'delete_schedule',
+  'manage_schedule',
   'search_knowledge',
   'read_knowledge_doc',
   'save_knowledge_note',
-  'list_roles',
   'spawn_subtask',
-  'list_subtasks',
-  'get_subtask',
-  'cancel_subtask',
+  'manage_subtask',
   'read',
-  'update_cloud_doc',
+  'edit',
+  'write',
 ] as const
 
 export interface CloudSessionDeps {

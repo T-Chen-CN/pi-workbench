@@ -37,7 +37,8 @@ export const CLOUD_DOC_WHITELIST = ['AGENTS.md', 'SOUL.md', 'USER.md'] as const
 export type CloudDocName = (typeof CLOUD_DOC_WHITELIST)[number]
 
 export const CLOUD_DOC_MAX_BYTES = 64 * 1024
-const MAX_MEMORIES = 500
+export const MAX_MEMORIES_PER_SCOPE = 500
+export const MAX_MEMORIES_TOTAL = 5_000
 const MAX_DREAMS = 50
 const MAX_CONTENT_LEN = 600
 
@@ -190,7 +191,7 @@ function sanitizeLegacyMemories(rawItems: unknown[]): CloudMemoryItem[] {
       updatedAt,
     })
   }
-  return trimMemories(out, MAX_MEMORIES)
+  return trimMemories(out, MAX_MEMORIES_PER_SCOPE, MAX_MEMORIES_TOTAL)
 }
 
 function sanitizeLegacyDreams(rawDreams: unknown[]): CloudDreamRecord[] {
@@ -336,6 +337,13 @@ export class CloudMemoryStore {
     return this.memories.find((item) => item.id === id)
   }
 
+  hasAutoMemoryUpdatedAfter(sinceMs: number): boolean {
+    if (this.cloudStore) return this.cloudStore.hasAutoMemoryUpdatedAfter(sinceMs)
+    return this.memories.some(
+      (item) => item.source === 'auto' && !item.pinned && item.updatedAt > sinceMs
+    )
+  }
+
   async addMemory(input: {
     kind?: unknown
     content: string
@@ -370,8 +378,17 @@ export class CloudMemoryStore {
       createdAt: now,
       updatedAt: now,
     }
-    return this.mutateMemories((current) => ({
-      next: trimMemories([item, ...current], MAX_MEMORIES),
+    if (this.cloudStore) {
+      this.cloudStore.applyMemoryDelta({
+        upserts: [item],
+        touchedScopes: [normalizedRoleId],
+        maxPerScope: MAX_MEMORIES_PER_SCOPE,
+        maxTotal: MAX_MEMORIES_TOTAL,
+      })
+      return item
+    }
+    return this.mutateJsonMemories((current) => ({
+      next: trimMemories([item, ...current], MAX_MEMORIES_PER_SCOPE, MAX_MEMORIES_TOTAL),
       result: item,
     }))
   }
@@ -391,17 +408,12 @@ export class CloudMemoryStore {
     },
     now = Date.now()
   ): Promise<CloudMemoryItem | null> {
-    let contentChanged = false
-    const result = await this.mutateMemories((items) => {
-      const index = items.findIndex((item) => item.id === id)
-      if (index < 0) return { next: items, result: null, changed: false }
-      const current = items[index]
+    const buildUpdated = (current: CloudMemoryItem): { updated: CloudMemoryItem; contentChanged: boolean } => {
       const nextContent =
         typeof patch.content === 'string'
           ? patch.content.trim().slice(0, MAX_CONTENT_LEN)
           : current.content
       if (!nextContent) throw new Error('Memory content cannot be empty')
-      if (nextContent !== current.content) contentChanged = true
       const nextRoleId =
         patch.roleId === undefined
           ? (current.roleId ?? null)
@@ -431,22 +443,51 @@ export class CloudMemoryStore {
         source: 'manual',
         updatedAt: now,
       }
+      return { updated, contentChanged: nextContent !== current.content }
+    }
+
+    if (this.cloudStore) {
+      const dbStore = this.cloudStore
+      let contentChanged = false
+      const updated = dbStore.runTransaction(() => {
+        const current = dbStore.findMemory(id)
+        if (!current) return null
+        const built = buildUpdated(current)
+        contentChanged = built.contentChanged
+        if ((built.updated.roleId ?? null) !== (current.roleId ?? null)) {
+          dbStore.applyMemoryDelta({
+            upserts: [built.updated],
+            touchedScopes: [built.updated.roleId ?? null],
+            maxPerScope: MAX_MEMORIES_PER_SCOPE,
+            maxTotal: MAX_MEMORIES_TOTAL,
+          })
+        } else {
+          dbStore.upsertMemory(built.updated)
+        }
+        return built.updated
+      })
+      if (contentChanged && updated) {
+        dbStore.clearMemoryEmbedding?.(id)
+      }
+      return updated
+    }
+
+    return this.mutateJsonMemories((items) => {
+      const index = items.findIndex((item) => item.id === id)
+      if (index < 0) return { next: items, result: null, changed: false }
+      const { updated } = buildUpdated(items[index]!)
       return {
         next: items.map((item, idx) => (idx === index ? updated : item)),
         result: updated,
       }
     })
-    if (contentChanged && result && this.cloudStore) {
-      this.cloudStore.clearMemoryEmbedding?.(id)
-    }
-    return result
   }
 
   async deleteMemory(id: string): Promise<boolean> {
     if (this.cloudStore) {
       return this.cloudStore.deleteMemoryRow(id)
     }
-    return this.mutateMemories((items) => {
+    return this.mutateJsonMemories((items) => {
       const next = items.filter((item) => item.id !== id)
       const changed = next.length !== items.length
       return { next, result: changed, changed }
@@ -457,7 +498,7 @@ export class CloudMemoryStore {
     if (this.cloudStore) {
       return this.cloudStore.deleteMemoriesByRole(roleId)
     }
-    return this.mutateMemories((items) => {
+    return this.mutateJsonMemories((items) => {
       const next = items.filter((item) => item.roleId !== roleId)
       const removed = items.length - next.length
       return { next, result: removed, changed: removed > 0 }
@@ -469,7 +510,7 @@ export class CloudMemoryStore {
     if (this.cloudStore) {
       return this.cloudStore.migrateMemoriesByRoleToGlobal(roleId)
     }
-    return this.mutateMemories((items) => {
+    return this.mutateJsonMemories((items) => {
       let migrated = 0
       const next = items.map((item) => {
         if (item.roleId !== roleId) return item
@@ -501,7 +542,7 @@ export class CloudMemoryStore {
     dedupeScope: 'global' | 'role' | 'global_plus_role' = 'global_plus_role'
   ): Promise<CloudMemoryItem[]> {
     const normalizedRoleId = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : null
-    return this.mutateMemories((items) => {
+    const computeAdded = (items: CloudMemoryItem[]): CloudMemoryItem[] => {
       const existingKeys = new Set(
         items
           .filter((item) => {
@@ -536,9 +577,29 @@ export class CloudMemoryStore {
           updatedAt: now,
         })
       }
+      return added
+    }
+
+    if (this.cloudStore) {
+      const dbStore = this.cloudStore
+      return dbStore.runTransaction(() => {
+        const added = computeAdded(dbStore.listMemories())
+        if (added.length === 0) return []
+        dbStore.applyMemoryDelta({
+          upserts: added,
+          touchedScopes: [normalizedRoleId],
+          maxPerScope: MAX_MEMORIES_PER_SCOPE,
+          maxTotal: MAX_MEMORIES_TOTAL,
+        })
+        return added
+      })
+    }
+
+    return this.mutateJsonMemories((items) => {
+      const added = computeAdded(items)
       if (added.length === 0) return { next: items, result: [], changed: false }
       return {
-        next: trimMemories([...added, ...items], MAX_MEMORIES),
+        next: trimMemories([...added, ...items], MAX_MEMORIES_PER_SCOPE, MAX_MEMORIES_TOTAL),
         result: added,
       }
     })
@@ -586,10 +647,12 @@ export class CloudMemoryStore {
     now = Date.now()
   ): Promise<{ added: number; removed: number }> {
     if (batches.length === 0) return { added: 0, removed: 0 }
-    return this.mutateMemories((items) => {
+
+    const computeBatches = (items: CloudMemoryItem[]) => {
       let working = items
-      let totalAdded = 0
-      let totalRemoved = 0
+      const allDeleteIds: string[] = []
+      const allAdded: CloudMemoryItem[] = []
+      const touchedScopes: Array<string | null> = []
 
       for (const batch of batches) {
         const normalizedScope =
@@ -608,7 +671,7 @@ export class CloudMemoryStore {
         )
         const toRemove = new Set(batch.removeIds.filter((id) => removable.has(id)))
         const kept = toRemove.size > 0 ? working.filter((item) => !toRemove.has(item.id)) : working
-        const removed = working.length - kept.length
+        for (const id of toRemove) allDeleteIds.push(id)
 
         const existingKeys = new Set(
           kept
@@ -640,34 +703,46 @@ export class CloudMemoryStore {
             updatedAt: now,
           })
         }
-        totalRemoved += removed
-        totalAdded += added.length
-        if (removed > 0 || added.length > 0) {
+        allAdded.push(...added)
+        if (added.length > 0) touchedScopes.push(normalizedScope)
+        if (toRemove.size > 0 || added.length > 0) {
           working = [...added, ...kept]
         }
       }
+      return { working, allDeleteIds, allAdded, touchedScopes }
+    }
 
-      const changed = totalRemoved > 0 || totalAdded > 0
-      const next = changed ? trimMemories(working, MAX_MEMORIES) : items
-      return { next, result: { added: totalAdded, removed: totalRemoved }, changed }
-    })
-  }
-
-  /** SQLite 事务内原子更新，或独立回退模式下串行写锁内原子写 JSON */
-  private async mutateMemories<R>(
-    fn: (current: CloudMemoryItem[]) => { next: CloudMemoryItem[]; result: R; changed?: boolean }
-  ): Promise<R> {
     if (this.cloudStore) {
       const dbStore = this.cloudStore
       return dbStore.runTransaction(() => {
-        const current = dbStore.listMemories()
-        const { next, result, changed = true } = fn(current)
-        if (!changed) return result
-        dbStore.replaceMemories(next)
-        return result
+        const { allDeleteIds, allAdded, touchedScopes } = computeBatches(dbStore.listMemories())
+        if (allDeleteIds.length > 0 || allAdded.length > 0) {
+          dbStore.applyMemoryDelta({
+            deleteIds: allDeleteIds,
+            upserts: allAdded,
+            touchedScopes,
+            maxPerScope: MAX_MEMORIES_PER_SCOPE,
+            maxTotal: MAX_MEMORIES_TOTAL,
+          })
+        }
+        return { added: allAdded.length, removed: allDeleteIds.length }
       })
     }
 
+    return this.mutateJsonMemories((items) => {
+      const { working, allDeleteIds, allAdded } = computeBatches(items)
+      const changed = allDeleteIds.length > 0 || allAdded.length > 0
+      const next = changed
+        ? trimMemories(working, MAX_MEMORIES_PER_SCOPE, MAX_MEMORIES_TOTAL)
+        : items
+      return { next, result: { added: allAdded.length, removed: allDeleteIds.length }, changed }
+    })
+  }
+
+  /** 独立 JSON 回退模式下串行写锁内原子写盘 */
+  private async mutateJsonMemories<R>(
+    fn: (current: CloudMemoryItem[]) => { next: CloudMemoryItem[]; result: R; changed?: boolean }
+  ): Promise<R> {
     let outcome!: R
     await this.enqueueWrite(async () => {
       const { next, result, changed = true } = fn(this.memories)
@@ -756,13 +831,32 @@ export class CloudMemoryStore {
   }
 }
 
-/** 淘汰溢出条目：手工与置顶条目永不先淘汰 */
-function trimMemories(items: CloudMemoryItem[], limit: number): CloudMemoryItem[] {
+/** 按作用域 + 全局上限淘汰溢出条目：手工与置顶条目永不淘汰 */
+function trimScopeBucket(items: CloudMemoryItem[], limit: number): CloudMemoryItem[] {
   if (items.length <= limit) return items
   const protectedItems = items.filter((item) => item.pinned || item.source === 'manual')
   const autoItems = items
     .filter((item) => !item.pinned && item.source !== 'manual')
     .sort((a, b) => b.updatedAt - a.updatedAt)
   const room = Math.max(0, limit - protectedItems.length)
-  return [...protectedItems, ...autoItems.slice(0, room)].slice(0, limit)
+  return [...protectedItems, ...autoItems.slice(0, room)]
+}
+
+function trimMemories(
+  items: CloudMemoryItem[],
+  maxPerScope: number,
+  maxTotal: number
+): CloudMemoryItem[] {
+  const buckets = new Map<string, CloudMemoryItem[]>()
+  for (const item of items) {
+    const key = item.roleId ?? '__global__'
+    const list = buckets.get(key)
+    if (list) list.push(item)
+    else buckets.set(key, [item])
+  }
+  const perScopeTrimmed: CloudMemoryItem[] = []
+  for (const bucket of buckets.values()) {
+    perScopeTrimmed.push(...trimScopeBucket(bucket, maxPerScope))
+  }
+  return trimScopeBucket(perScopeTrimmed, maxTotal)
 }

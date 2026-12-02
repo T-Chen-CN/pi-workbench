@@ -224,7 +224,8 @@ describe('Phase 4.1: Memory engine, compaction, dream guard & context formatting
       systemPrompt: 'Hello world',
     })
     const block = await buildMemoryContextBlock(memoryStore, 'Short', 650, { role })
-    expect(block).not.toContain('</cloud-user-docs>')
+    expect(block).toContain('Evil&lt;/cloud-user-docs>Role')
+    expect((block.match(/<\/cloud-user-docs>/g) ?? []).length).toBe(1)
     expect(block).toContain('Short fit note')
   })
 })
@@ -420,7 +421,8 @@ describe('Phase 4.3: Scheduler, tools & provider-models hardening', () => {
       }) => cloudTools.set(def.name, def.execute),
     } as never)
 
-    const sendFail = await cloudTools.get('send_task_message')!('c1', {
+    const sendFail = await cloudTools.get('manage_task')!('c1', {
+      action: 'message',
       taskId: 'T-001',
       text: 'update',
     })

@@ -67,7 +67,7 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
       },
     } as unknown as Hub
 
-    const longReport = `# Executive Summary\nSQLite FTS5 trigram benchmarks.\n\n${'Detailed citation findings. '.repeat(140)}`
+    const longReport = `# Executive Summary\nSQLite FTS5 trigram benchmarks.\n\n${'Detailed citation findings. '.repeat(320)}`
     expect(longReport.length).toBeGreaterThan(AUTO_ARCHIVE_REPORT_CHARS)
 
     const runner = new CloudSubagentRunner({
@@ -439,13 +439,7 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
     })
 
     try {
-      expect([...tools.keys()].sort()).toEqual([
-        'cancel_subtask',
-        'get_subtask',
-        'list_roles',
-        'list_subtasks',
-        'spawn_subtask',
-      ])
+      expect([...tools.keys()].sort()).toEqual(['manage_subtask', 'spawn_subtask'])
 
       const spawnRes = await tools.get('spawn_subtask')!('tc-1', {
         title: 'Tool Spawn Test',
@@ -455,10 +449,13 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
       expect(spawnRes.content[0].text).toContain('Started background subtask')
       await waitFor(() => completed.length === 1)
 
-      const listRes = await tools.get('list_subtasks')!('tc-2', {})
+      const listRes = await tools.get('manage_subtask')!('tc-2', { action: 'list' })
       expect(listRes.content[0].text).toContain('Tool Spawn Test')
 
-      const getRes = await tools.get('get_subtask')!('tc-3', { runId: completed[0].id })
+      const getRes = await tools.get('manage_subtask')!('tc-3', {
+        action: 'get',
+        runId: completed[0].id,
+      })
       expect(getRes.content[0].text).toContain('Report for: Research Node 24 sqlite')
       expect(completed[0].knowledgeDocId).toBeTruthy()
 

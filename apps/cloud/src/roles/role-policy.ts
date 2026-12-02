@@ -21,34 +21,16 @@ import {
 import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
 import type { CloudRoleRecord } from '../store/store.js'
 
-const DESKTOP_DISPATCH_TOOLS = [
-  'list_devices',
-  'list_repos',
-  'dispatch_task',
-  'get_task',
-  'send_task_message',
-  'cancel_task',
-] as const
+const DESKTOP_DISPATCH_TOOLS = ['list_devices', 'dispatch_task', 'manage_task'] as const
 
-const DESKTOP_READONLY_TOOLS = ['list_devices', 'list_repos', 'get_task'] as const
+const DESKTOP_READONLY_TOOLS = ['list_devices'] as const
 const MEMORY_RW_TOOLS = ['remember', 'search_memories', 'forget_memory'] as const
-const SCHEDULE_TOOLS = [
-  'create_schedule',
-  'list_schedules',
-  'update_schedule',
-  'delete_schedule',
-] as const
+const SCHEDULE_TOOLS = ['manage_schedule'] as const
 const KNOWLEDGE_READ_TOOLS = ['search_knowledge', 'read_knowledge_doc'] as const
 const KNOWLEDGE_WRITE_TOOLS = ['save_knowledge_note'] as const
-const SUBAGENT_ORCHESTRATION_TOOLS = [
-  'list_roles',
-  'spawn_subtask',
-  'list_subtasks',
-  'get_subtask',
-  'cancel_subtask',
-] as const
+const SUBAGENT_ORCHESTRATION_TOOLS = ['spawn_subtask', 'manage_subtask'] as const
 const CLOUD_SANDBOX_READ_TOOLS = ['read'] as const
-const CLOUD_CONFIG_DOC_WRITE_TOOLS = ['update_cloud_doc'] as const
+const CLOUD_CONFIG_DOC_WRITE_TOOLS = ['edit', 'write'] as const
 
 /** 将角色结构化能力编译为 `pi-bridge` 按会话工具策略 */
 export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy {
@@ -62,7 +44,7 @@ export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy 
   if (caps.knowledgeWrite) allowlist.push(...KNOWLEDGE_WRITE_TOOLS)
   if (caps.subagents) allowlist.push(...SUBAGENT_ORCHESTRATION_TOOLS)
   // 所有角色（助理与陪伴模式）均放行带路径白名单沙盒的标准 read 工具；
-  // 写配置文档（update_cloud_doc）仅限助理角色，陪伴模式彻底禁止。
+  // 写配置文档（edit / write）仅限助理角色，陪伴模式彻底禁止。
   allowlist.push(...CLOUD_SANDBOX_READ_TOOLS)
   if (!isCompanionModeConfig(role.companionConfig)) {
     allowlist.push(...CLOUD_CONFIG_DOC_WRITE_TOOLS)

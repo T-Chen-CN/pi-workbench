@@ -309,7 +309,7 @@ describe('Bug 4 & Bug 5: 令牌边界与已撤销设备过滤', () => {
     const body = (await clientOk.json()) as { devices: Array<{ id: string }> }
     expect(body.devices.map((d) => d.id)).toEqual(['dev-active'])
 
-    // list_devices 与 list_repos 工具同样屏蔽已撤销设备
+    // list_devices 工具同样屏蔽已撤销设备（list_repos 已合并入 list_devices）
     const tools = new Map<string, { execute: (id: string, params: Record<string, unknown>) => Promise<any> }>()
     const ext = createCloudToolsExtension({
       store: srv.store,
@@ -321,9 +321,7 @@ describe('Bug 4 & Bug 5: 令牌边界与已撤销设备过滤', () => {
     const listed = await tools.get('list_devices')!.execute('c1', {})
     expect(listed.content[0].text).toContain('dev-active')
     expect(listed.content[0].text).not.toContain('dev-revoked')
-
-    const reposRes = await tools.get('list_repos')!.execute('c2', { deviceId: 'dev-revoked' })
-    expect(reposRes.isError).toBe(true)
+    expect(tools.has('list_repos')).toBe(false)
   })
 })
 

@@ -61,10 +61,11 @@ import {
   normalizeCloudApprovalDecision,
 } from './agent/approval-broker.js'
 import {
-  CLOUD_DOC_UPDATE_TOOL_NAME,
+  CLOUD_FILE_WRITE_TOOL_NAMES,
   CloudDocApprovalGuard,
-  createCloudDocToolsExtension,
-  prepareCloudDocUpdateApproval,
+  createCloudFileWriteToolsExtension,
+  isCloudFileWriteToolName,
+  prepareCloudFileWriteApproval,
 } from './agent/doc-tools.js'
 import { createCloudReadGuardExtension } from './agent/read-guard.js'
 import {
@@ -650,9 +651,10 @@ export async function createCloudServer(
     memoryStore,
     dataDir: config.dataDir,
     agentDir: config.agentDir,
+    workspaceDir: config.workspaceDir,
     onRolesChanged: broadcastRolesUpdated,
   }
-  const alwaysAskBuiltinCloudTools = new Set<string>([CLOUD_DOC_UPDATE_TOOL_NAME])
+  const alwaysAskBuiltinCloudTools = new Set<string>(CLOUD_FILE_WRITE_TOOL_NAMES)
   const builtinCloudToolSet = new Set<string>(
     CLOUD_TOOL_NAMES.filter((name) => !alwaysAskBuiltinCloudTools.has(name))
   )
@@ -662,12 +664,14 @@ export async function createCloudServer(
     logger,
     isBuiltinAllowedTool: (name) => builtinCloudToolSet.has(name),
     isAlwaysAskBuiltinTool: (name) => alwaysAskBuiltinCloudTools.has(name),
-    prepareApproval: async ({ toolName, toolCallId, args, roleId }) => {
-      if (toolName === CLOUD_DOC_UPDATE_TOOL_NAME) {
-        return prepareCloudDocUpdateApproval(cloudDocToolsDeps, docApprovalGuard, {
+    prepareApproval: async ({ toolName, toolCallId, args, roleId, cwd }) => {
+      if (isCloudFileWriteToolName(toolName)) {
+        return prepareCloudFileWriteApproval(cloudDocToolsDeps, docApprovalGuard, {
+          toolName,
           toolCallId,
           args,
           roleId,
+          cwd,
         })
       }
       return null
@@ -718,11 +722,14 @@ export async function createCloudServer(
         }),
         createCloudMemoryToolsExtension(
           memoryStore,
-          effectiveMemoryCtx
-            ? {
-                getRoleContext: () => effectiveMemoryCtx,
-              }
-            : {}
+          {
+            scoreQuery: (query) => embeddingService.scoreMemoriesForQuery(query),
+            ...(effectiveMemoryCtx
+              ? {
+                  getRoleContext: () => effectiveMemoryCtx,
+                }
+              : {}),
+          }
         ),
         createCloudKnowledgeToolsExtension(knowledge, {
           allowWrite: false,
@@ -1898,6 +1905,7 @@ export async function createCloudServer(
           createCloudReadGuardExtension(readGuardDeps, { roleId }),
           createCloudToolsExtension({ store, hub, dispatcher, roleId }),
           createCloudMemoryToolsExtension(memoryStore, {
+            scoreQuery: (query) => embeddingService.scoreMemoriesForQuery(query),
             getRoleContext: () => {
               const role = store.getRole(roleId)
               return {
@@ -1917,9 +1925,8 @@ export async function createCloudServer(
           }),
           createCloudSubagentToolsExtension(subagents, {
             callerRoleId: roleId,
-            listDelegatableRoles: () => store.listRoles({ includeArchived: false }),
           }),
-          createCloudDocToolsExtension(cloudDocToolsDeps, {
+          createCloudFileWriteToolsExtension(cloudDocToolsDeps, {
             roleId,
             approvalGuard: docApprovalGuard,
           }),
@@ -2196,7 +2203,9 @@ export async function createCloudServer(
   }
 
   const ATTACHMENT_PRUNE_INTERVAL_MS = 6 * 60 * 60_000
+  const DREAM_CHECK_INTERVAL_MS = 60_000
   let lastAttachmentPruneAt = Date.now()
+  let lastDreamCheckAt = 0
 
   const sweeper = setInterval(() => {
     void dispatcher.sweepTimeouts().catch((error) => logger.warn('[cloud] sweeper failed:', error))
@@ -2220,29 +2229,33 @@ export async function createCloudServer(
         }
       }
     }
-    const lastDreamAnchor = Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt)
-    const hasFreshAutoMemory = memoryStore
-      .listMemories()
-      .some((item) => item.source === 'auto' && !item.pinned && item.updatedAt > lastDreamAnchor)
-    const hasFreshCompanionLiving = store
-      .listRoles({ includeArchived: false })
-      .some(
-        (role) =>
-          isCompanionModeConfig(role.companionConfig) &&
-          (store.getRoleLivingState(role.id)?.updatedAt ?? 0) > lastDreamAnchor
-      )
+    // 先检查零开销内存条件与 60s 节流，仅在满足闲置窗口时再查 SQLite，避免每 5s 全表扫描
     if (
       agentReady &&
       !dreamRunning &&
-      !sessionPool.hasAnyBusy() &&
-      !subagents.hasActiveRuns() &&
-      !hasActiveTasks() &&
       now >= dreamBackoffUntil &&
+      now - lastDreamCheckAt >= DREAM_CHECK_INTERVAL_MS &&
       now - lastActivityAt >= CLOUD_DREAM_IDLE_MS &&
-      lastActivityAt > lastDreamAnchor &&
-      (hasFreshAutoMemory || hasFreshCompanionLiving)
+      !sessionPool.hasAnyBusy() &&
+      !subagents.hasActiveRuns()
     ) {
-      void triggerDream('idle')
+      lastDreamCheckAt = now
+      const lastDreamAnchor = Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt)
+      if (lastActivityAt > lastDreamAnchor && !hasActiveTasks()) {
+        const hasFreshAutoMemory = memoryStore.hasAutoMemoryUpdatedAfter(lastDreamAnchor)
+        const hasFreshCompanionLiving =
+          !hasFreshAutoMemory &&
+          store
+            .listRoles({ includeArchived: false })
+            .some(
+              (role) =>
+                isCompanionModeConfig(role.companionConfig) &&
+                (store.getRoleLivingState(role.id)?.updatedAt ?? 0) > lastDreamAnchor
+            )
+        if (hasFreshAutoMemory || hasFreshCompanionLiving) {
+          void triggerDream('idle')
+        }
+      }
     }
   }, 5_000)
   sweeper.unref?.()

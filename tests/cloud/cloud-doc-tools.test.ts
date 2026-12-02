@@ -17,10 +17,13 @@ import { buildMemoryContextBlock } from '../../apps/cloud/src/memory/memory-engi
 import { CloudApprovalBroker } from '../../apps/cloud/src/agent/approval-broker.js'
 import { CLOUD_TOOL_NAMES } from '../../apps/cloud/src/agent/cloud-session.js'
 import {
-  CLOUD_DOC_UPDATE_TOOL_NAME,
+  CLOUD_FILE_EDIT_TOOL_NAME,
+  CLOUD_FILE_WRITE_TOOL_NAME,
+  CLOUD_FILE_WRITE_TOOL_NAMES,
   CloudDocApprovalGuard,
-  createCloudDocToolsExtension,
-  prepareCloudDocUpdateApproval,
+  createCloudFileWriteToolsExtension,
+  isCloudFileWriteToolName,
+  prepareCloudFileWriteApproval,
   type CloudDocToolsDeps,
 } from '../../apps/cloud/src/agent/doc-tools.js'
 import {
@@ -79,13 +82,16 @@ type RegisteredTool = {
   name: string
   execute: (
     toolCallId: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onUpdate?: unknown,
+    ctx?: { cwd?: string }
   ) => Promise<{ content: Array<{ type: string; text?: string }>; details?: unknown }>
 }
 
 type ToolCallHandler = (
   event: { toolName: string; toolCallId: string; input?: unknown },
-  ctx?: { signal?: AbortSignal }
+  ctx?: { cwd?: string; signal?: AbortSignal }
 ) => Promise<{ block: boolean; reason?: string } | undefined>
 
 function collectTools(
@@ -94,7 +100,7 @@ function collectTools(
   approvalGuard?: CloudDocApprovalGuard
 ): Map<string, RegisteredTool> {
   const tools = new Map<string, RegisteredTool>()
-  const factory = createCloudDocToolsExtension(deps, { roleId, approvalGuard })
+  const factory = createCloudFileWriteToolsExtension(deps, { roleId, approvalGuard })
   factory({
     registerTool: (tool: RegisteredTool) => {
       tools.set(tool.name, tool)
@@ -115,7 +121,9 @@ function attachApprovalHook(broker: CloudApprovalBroker, roleId: string): ToolCa
   return handler
 }
 
-function makeRole(overrides: Partial<CloudRoleRecord> & { id: string; slug: string; name: string }): CloudRoleRecord {
+function makeRole(
+  overrides: Partial<CloudRoleRecord> & { id: string; slug: string; name: string }
+): CloudRoleRecord {
   const now = Date.now()
   return {
     id: overrides.id,
@@ -150,8 +158,8 @@ function makeRole(overrides: Partial<CloudRoleRecord> & { id: string; slug: stri
   }
 }
 
-describe('Cloud Agent Markdown Document Tools', () => {
-  it('allows sandboxed read for assistant & companion roles while restricting update_cloud_doc to assistant roles only', () => {
+describe('Cloud Agent Sandboxed edit / write Tools', () => {
+  it('allows sandboxed read for assistant & companion roles while restricting edit/write to assistant roles only', () => {
     const assistantRole = makeRole({
       id: 'role-assistant',
       slug: 'research',
@@ -166,18 +174,21 @@ describe('Cloud Agent Markdown Document Tools', () => {
 
     const assistantPolicy = compileRoleToolPolicy(assistantRole)
     expect(assistantPolicy.toolAllowlist).toContain('read')
-    expect(assistantPolicy.toolAllowlist).toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
+    expect(assistantPolicy.toolAllowlist).toContain(CLOUD_FILE_EDIT_TOOL_NAME)
+    expect(assistantPolicy.toolAllowlist).toContain(CLOUD_FILE_WRITE_TOOL_NAME)
 
     const companionPolicy = compileRoleToolPolicy(companionRole)
     expect(companionPolicy.toolAllowlist).toContain('read')
-    expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
+    expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_FILE_EDIT_TOOL_NAME)
+    expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_FILE_WRITE_TOOL_NAME)
 
     const subagentPolicy = compileRoleSubagentPolicy(assistantRole)
     expect(subagentPolicy.allowedToolNames).not.toContain('read')
-    expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
+    expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_EDIT_TOOL_NAME)
+    expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_WRITE_TOOL_NAME)
   })
 
-  it('enforces role boundaries, companion runtime block, and pre-approval validation without spurious cards', async () => {
+  it('enforces role boundaries, path sandbox, companion runtime block, and pre-approval validation without spurious cards', async () => {
     const dir = await makeTempDir('pi-cloud-doc-scope-')
     const agentDir = path.join(dir, 'agent')
     const store = await CloudStore.open(dir)
@@ -219,7 +230,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
 
     const guard = new CloudDocApprovalGuard()
     const deps: CloudDocToolsDeps = { store, memoryStore, dataDir: dir, agentDir }
-    const alwaysAsk = new Set<string>([CLOUD_DOC_UPDATE_TOOL_NAME])
+    const alwaysAsk = new Set<string>(CLOUD_FILE_WRITE_TOOL_NAMES)
     const builtinAllowed = new Set<string>(
       CLOUD_TOOL_NAMES.filter((name) => !alwaysAsk.has(name))
     )
@@ -229,25 +240,33 @@ describe('Cloud Agent Markdown Document Tools', () => {
       logger: silentLogger,
       isBuiltinAllowedTool: (name) => builtinAllowed.has(name),
       isAlwaysAskBuiltinTool: (name) => alwaysAsk.has(name),
-      prepareApproval: async ({ toolName, toolCallId, args, roleId }) =>
-        toolName === CLOUD_DOC_UPDATE_TOOL_NAME
-          ? prepareCloudDocUpdateApproval(deps, guard, { toolCallId, args, roleId })
+      prepareApproval: async ({ toolName, toolCallId, args, roleId, cwd }) =>
+        isCloudFileWriteToolName(toolName)
+          ? prepareCloudFileWriteApproval(deps, guard, { toolName, toolCallId, args, roleId, cwd })
           : null,
       getMcpToolInfo: () => null,
       isInteractiveTurn: () => true,
     })
 
+    const globalUserPath = path.join(dir, 'memory', 'USER.md')
+    const legacySoulPath = path.join(dir, 'memory', 'SOUL.md')
+    const partnerSoulPath = path.join(dir, 'roles', companionRole.id, 'SOUL.md')
+    const partnerExamplesPath = path.join(dir, 'roles', companionRole.id, 'EXAMPLES.md')
+    const archivedSoulPath = path.join(dir, 'roles', archivedRole.id, 'SOUL.md')
+    const roleJsonPath = path.join(dir, 'roles', assistantRole.id, 'role.json')
+    const dbPath = path.join(dir, 'cloud.db')
+
     // 1. 陪伴模式运行时强拦截写工具
     const companionTools = collectTools(deps, companionRole.id, guard)
     const compDirectWrite = await companionTools
-      .get(CLOUD_DOC_UPDATE_TOOL_NAME)!
-      .execute('tc-comp-direct', { scope: 'role', doc: 'SOUL.md', mode: 'append', content: '新增' })
+      .get(CLOUD_FILE_WRITE_TOOL_NAME)!
+      .execute('tc-comp-direct', { path: partnerSoulPath, content: '新增' })
     expect(compDirectWrite.content[0]?.text).toContain('disabled in companion mode')
     const compHook = attachApprovalHook(broker, companionRole.id)
     const compBlocked = await compHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-comp-write',
-      input: { scope: 'role', doc: 'SOUL.md', mode: 'append', content: '新增' },
+      input: { path: partnerSoulPath, content: '新增' },
     })
     expect(compBlocked?.block).toBe(true)
     expect(compBlocked?.reason).toContain('companion mode')
@@ -255,80 +274,78 @@ describe('Cloud Agent Markdown Document Tools', () => {
     // 2. 普通助理只能改自己，越权请求在弹审批卡前拦截
     const assistantHook = attachApprovalHook(broker, assistantRole.id)
     const blockGlobal = await assistantHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-asst-gwrite',
-      input: { scope: 'global', doc: 'USER.md', mode: 'append', content: '越权' },
+      input: { path: globalUserPath, content: '越权' },
     })
     expect(blockGlobal?.block).toBe(true)
     expect(blockGlobal?.reason).toContain('Only the default chief role')
 
     const blockOtherRole = await assistantHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-asst-other',
-      input: {
-        scope: 'role',
-        targetRole: 'partner',
-        doc: 'SOUL.md',
-        mode: 'append',
-        content: '越权',
-      },
+      input: { path: partnerSoulPath, content: '越权' },
     })
     expect(blockOtherRole?.block).toBe(true)
-    expect(blockOtherRole?.reason).toContain('only update its own')
+    expect(blockOtherRole?.reason).toContain('only edit its own')
 
-    // 3. 主管家前置错误（已归档、patch 未命中、patch 重复、超限、无变更）均不弹审批卡
+    // 3. 非白名单文件（role.json / cloud.db / legacy memory/SOUL.md / 路径穿越）均前置拦截
     const chiefHook = attachApprovalHook(broker, CLOUD_DEFAULT_ROLE_ID)
+    for (const badPath of [roleJsonPath, dbPath, legacySoulPath, path.join(dir, '..', 'outside.md')]) {
+      const blocked = await chiefHook({
+        toolName: CLOUD_FILE_WRITE_TOOL_NAME,
+        toolCallId: `tc-bad-${badPath}`,
+        input: { path: badPath, content: 'evil' },
+      })
+      expect(blocked?.block).toBe(true)
+    }
+
+    // 4. 主管家前置错误（已归档、edit 未命中、edit 重叠、无变更、超限）均不弹审批卡
     const blockArchived = await chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-arch',
-      input: {
-        scope: 'role',
-        targetRole: 'old-bot',
-        doc: 'SOUL.md',
-        mode: 'replace',
-        content: 'hello',
-      },
+      input: { path: archivedSoulPath, content: 'hello' },
     })
     expect(blockArchived?.block).toBe(true)
     expect(blockArchived?.reason).toContain('archived')
 
-    const blockMissingPatch = await chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
-      toolCallId: 'tc-patch-miss',
+    const blockMissingEdit = await chiefHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-edit-miss',
       input: {
-        scope: 'global',
-        doc: 'USER.md',
-        mode: 'patch',
-        oldText: '不存在的句子',
-        newText: '替换',
+        path: globalUserPath,
+        edits: [{ oldText: '不存在的句子', newText: '替换' }],
       },
     })
-    expect(blockMissingPatch?.block).toBe(true)
-    expect(blockMissingPatch?.reason).toContain('was not found')
+    expect(blockMissingEdit?.block).toBe(true)
+    expect(blockMissingEdit?.reason).toContain('was not found')
+
+    const blockOverlap = await chiefHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-edit-overlap',
+      input: {
+        path: globalUserPath,
+        edits: [
+          { oldText: '全局用户：叫我', newText: 'A' },
+          { oldText: '叫我阿明', newText: 'B' },
+        ],
+      },
+    })
+    expect(blockOverlap?.block).toBe(true)
+    expect(blockOverlap?.reason).toContain('overlap')
 
     const blockNoop = await chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-noop',
-      input: {
-        scope: 'global',
-        doc: 'USER.md',
-        mode: 'replace',
-        content: '全局用户：叫我阿明',
-      },
+      input: { path: globalUserPath, content: '全局用户：叫我阿明' },
     })
     expect(blockNoop?.block).toBe(true)
     expect(blockNoop?.reason).toContain('unchanged')
 
     const blockOversize = await chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-oversize',
-      input: {
-        scope: 'role',
-        targetRole: 'partner',
-        doc: 'EXAMPLES.md',
-        mode: 'replace',
-        content: 'A'.repeat(CLOUD_EXAMPLES_MAX_BYTES + 10),
-      },
+      input: { path: partnerExamplesPath, content: 'A'.repeat(CLOUD_EXAMPLES_MAX_BYTES + 10) },
     })
     expect(blockOversize?.block).toBe(true)
     expect(blockOversize?.reason).toContain('exceeds')
@@ -339,7 +356,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
     store.close()
   })
 
-  it('requires one-time approval with diff preview, syncs disk/DB/memory, blocks allow-tool persistence, and guards TOCTOU', async () => {
+  it('requires one-time approval with diff preview for edit & write, supports multi-hunk edit, syncs disk/DB, blocks allow-tool persistence, and guards TOCTOU', async () => {
     const dir = await makeTempDir('pi-cloud-doc-flow-')
     const agentDir = path.join(dir, 'agent')
     const store = await CloudStore.open(dir)
@@ -357,7 +374,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
       id: 'role-partner',
       slug: 'partner',
       name: '专属伴侣',
-      systemPrompt: '你是温和的伴侣。\n喜欢轻松聊天。',
+      systemPrompt: '你是温和的伴侣。\n平时称呼自然。\n喜欢轻松聊天。',
       companionConfig: normalizeCloudRoleCompanionConfig({ mode: 'companion' }),
     })
     store.upsertRole(companionRole)
@@ -374,7 +391,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
       agentDir,
       onRolesChanged,
     }
-    const alwaysAsk = new Set<string>([CLOUD_DOC_UPDATE_TOOL_NAME])
+    const alwaysAsk = new Set<string>(CLOUD_FILE_WRITE_TOOL_NAMES)
     const builtinAllowed = new Set<string>(
       CLOUD_TOOL_NAMES.filter((name) => !alwaysAsk.has(name))
     )
@@ -384,9 +401,9 @@ describe('Cloud Agent Markdown Document Tools', () => {
       logger: silentLogger,
       isBuiltinAllowedTool: (name) => builtinAllowed.has(name),
       isAlwaysAskBuiltinTool: (name) => alwaysAsk.has(name),
-      prepareApproval: async ({ toolName, toolCallId, args, roleId }) =>
-        toolName === CLOUD_DOC_UPDATE_TOOL_NAME
-          ? prepareCloudDocUpdateApproval(deps, guard, { toolCallId, args, roleId })
+      prepareApproval: async ({ toolName, toolCallId, args, roleId, cwd }) =>
+        isCloudFileWriteToolName(toolName)
+          ? prepareCloudFileWriteApproval(deps, guard, { toolName, toolCallId, args, roleId, cwd })
           : null,
       getMcpToolInfo: () => null,
       isInteractiveTurn: () => interactive,
@@ -395,30 +412,35 @@ describe('Cloud Agent Markdown Document Tools', () => {
     const chiefTools = collectTools(deps, CLOUD_DEFAULT_ROLE_ID, guard)
     const chiefHook = attachApprovalHook(broker, CLOUD_DEFAULT_ROLE_ID)
 
-    // 1. 主管家修改陪伴角色 SOUL.md（patch），即使伪造 allow-tool 也只降级为 allow-once 且绝不写策略表
-    const patchArgs = {
-      scope: 'role',
-      targetRole: 'partner',
-      doc: 'SOUL.md',
-      mode: 'patch',
-      oldText: '喜欢轻松聊天。',
-      newText: '喜欢轻松聊天，偶尔开点小玩笑。',
-      reason: '用户要求增加轻松幽默感',
+    const partnerSoulPath = path.join(dir, 'roles', companionRole.id, 'SOUL.md')
+    const partnerUserPath = path.join(dir, 'roles', companionRole.id, 'USER.md')
+    const partnerExamplesPath = path.join(dir, 'roles', companionRole.id, 'EXAMPLES.md')
+    const defaultSoulPath = path.join(dir, 'roles', CLOUD_DEFAULT_ROLE_ID, 'SOUL.md')
+    const globalAgentsPath = path.join(dir, 'memory', 'AGENTS.md')
+    const globalUserPath = path.join(dir, 'memory', 'USER.md')
+
+    // 1. 多处精准 edit 修改陪伴角色 SOUL.md，伪造 allow-tool 降级为 allow-once 且绝不落策略表
+    const editArgs = {
+      path: partnerSoulPath,
+      edits: [
+        { oldText: '你是温和的伴侣。', newText: '你是温柔体贴的伴侣。' },
+        { oldText: '喜欢轻松聊天。', newText: '喜欢轻松聊天，偶尔开点小玩笑。' },
+      ],
     }
-    const pendingPatchPromise = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
-      toolCallId: 'tc-patch-soul',
-      input: patchArgs,
+    const pendingEditPromise = chiefHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-edit-soul',
+      input: editArgs,
     })
 
     const reqEvent1 = await waitForApprovalRequest(published, 0)
     expect(reqEvent1.approval.onceOnly).toBe(true)
     expect(reqEvent1.approval.rawToolName).toContain('专属伴侣')
     expect(reqEvent1.approval.rawToolName).toContain('SOUL.md')
+    expect(reqEvent1.approval.summary).toContain('局部编辑（2 处）')
     expect(reqEvent1.approval.argsPreview).toContain('- 喜欢轻松聊天。')
     expect(reqEvent1.approval.argsPreview).toContain('+ 喜欢轻松聊天，偶尔开点小玩笑。')
 
-    // 验证 cloud-ui frameReducer 正确透传 onceOnly: true
     const uiReduced = applyCloudFrame(INITIAL_CLOUD_SESSION_STATE, {
       v: 1,
       type: 'event',
@@ -427,39 +449,32 @@ describe('Cloud Agent Markdown Document Tools', () => {
     })
     expect(uiReduced.state.pendingApprovals[0]?.onceOnly).toBe(true)
 
-    // 模拟伪造 allow-tool 响应
     expect(broker.respond(reqEvent1.approval.requestId, { action: 'allow-tool' })).toBe(true)
-    const hookResult1 = await pendingPatchPromise
-    expect(hookResult1).toBeUndefined()
+    expect(await pendingEditPromise).toBeUndefined()
 
-    // 验证服务端降级为 allow-once 且未写入策略表
     const resolved1 = published.find(
       (ev) => ev.type === 'approval_resolved' && ev.requestId === reqEvent1.approval.requestId
     )
     expect(resolved1?.type === 'approval_resolved' && resolved1.action).toBe('allow-once')
-    expect(store.getToolApprovalPolicy(CLOUD_DOC_UPDATE_TOOL_NAME)).toBeNull()
-    expect(broker.resolvePolicy(CLOUD_DOC_UPDATE_TOOL_NAME)).toBe('ask')
+    expect(store.getToolApprovalPolicy(CLOUD_FILE_EDIT_TOOL_NAME)).toBeNull()
+    expect(broker.resolvePolicy(CLOUD_FILE_EDIT_TOOL_NAME)).toBe('ask')
 
-    // 执行写入并验证磁盘、DB 与广播同步
-    const exec1 = await chiefTools
-      .get(CLOUD_DOC_UPDATE_TOOL_NAME)!
-      .execute('tc-patch-soul', patchArgs)
+    const exec1 = await chiefTools.get(CLOUD_FILE_EDIT_TOOL_NAME)!.execute('tc-edit-soul', editArgs)
     expect(exec1.content[0]?.text).toContain('Updated 专属伴侣')
-    expect(await readRoleSoulFromDisk(dir, companionRole.id)).toContain('偶尔开点小玩笑')
+    const updatedPartnerSoul = await readRoleSoulFromDisk(dir, companionRole.id)
+    expect(updatedPartnerSoul).toContain('温柔体贴的伴侣')
+    expect(updatedPartnerSoul).toContain('偶尔开点小玩笑')
     expect(store.getRole(companionRole.id)?.systemPrompt).toContain('偶尔开点小玩笑')
     expect(onRolesChanged).toHaveBeenCalledTimes(1)
 
-    // 3. 修改全局 AGENTS.md（append）必须再次弹审批卡，且标记 destructive=true
+    // 2. edit 修改全局 AGENTS.md 必须再次弹审批卡，且标记 destructive=true
     const agentsArgs = {
-      scope: 'global',
-      doc: 'AGENTS.md',
-      mode: 'append',
-      content: '- 修改配置前先复述要点',
-      reason: '用户新增全局约定',
+      path: globalAgentsPath,
+      edits: [{ oldText: '- 默认中文回复', newText: '- 默认中文回复\n- 修改配置前先复述要点' }],
     }
     const pendingAgentsPromise = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
-      toolCallId: 'tc-append-agents',
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-edit-agents',
       input: agentsArgs,
     })
     const reqEvent2 = await waitForApprovalRequest(published, 1)
@@ -468,22 +483,18 @@ describe('Cloud Agent Markdown Document Tools', () => {
     broker.respond(reqEvent2.approval.requestId, { action: 'allow-once' })
     expect(await pendingAgentsPromise).toBeUndefined()
 
-    await chiefTools.get(CLOUD_DOC_UPDATE_TOOL_NAME)!.execute('tc-append-agents', agentsArgs)
-    const updatedAgents = await memoryStore.readDoc('AGENTS.md')
-    expect(updatedAgents.content).toContain('修改配置前先复述要点')
-    // 下一轮上下文注入立即读到最新内容
+    await chiefTools.get(CLOUD_FILE_EDIT_TOOL_NAME)!.execute('tc-edit-agents', agentsArgs)
+    expect((await memoryStore.readDoc('AGENTS.md')).content).toContain('修改配置前先复述要点')
     const ctxBlock = await buildMemoryContextBlock(memoryStore, '你好')
     expect(ctxBlock).toContain('修改配置前先复述要点')
 
-    // 4. 用户拒绝修改全局 USER.md：磁盘零改动
+    // 3. 用户拒绝修改全局 USER.md：磁盘零改动
     const denyArgs = {
-      scope: 'global',
-      doc: 'USER.md',
-      mode: 'append',
-      content: '- 误加条目',
+      path: globalUserPath,
+      edits: [{ oldText: '- 城市：上海', newText: '- 城市：上海\n- 误加条目' }],
     }
     const pendingDenyPromise = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
       toolCallId: 'tc-deny-user',
       input: denyArgs,
     })
@@ -494,99 +505,81 @@ describe('Cloud Agent Markdown Document Tools', () => {
     expect(denyResult?.reason).toContain('这条不对')
     expect((await memoryStore.readDoc('USER.md')).content).not.toContain('误加条目')
 
-    // 5. 角色专属 USER.md、EXAMPLES.md 与默认角色 SOUL.md 同步落盘且不污染全局 USER.md
+    // 4. write 创建/覆写角色专属 USER.md、EXAMPLES.md 与规范 roles/default/SOUL.md
     const roleUserArgs = {
-      scope: 'role',
-      targetRole: 'partner',
-      doc: 'USER.md',
-      mode: 'replace',
+      path: partnerUserPath,
       content: '在伴侣眼里：叫我小宇，晚上 11 点后常失眠。',
     }
     const pRoleUser = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-role-user',
       input: roleUserArgs,
     })
     const reqEvent4 = await waitForApprovalRequest(published, 3)
     broker.respond(reqEvent4.approval.requestId, { action: 'allow-once' })
     expect(await pRoleUser).toBeUndefined()
-    await chiefTools.get(CLOUD_DOC_UPDATE_TOOL_NAME)!.execute('tc-role-user', roleUserArgs)
+    await chiefTools.get(CLOUD_FILE_WRITE_TOOL_NAME)!.execute('tc-role-user', roleUserArgs)
     expect(await readRoleUserProfileFromDisk(dir, companionRole.id)).toContain('叫我小宇')
     expect((await memoryStore.readDoc('USER.md')).content).not.toContain('叫我小宇')
 
     const examplesArgs = {
-      scope: 'role',
-      targetRole: 'partner',
-      doc: 'EXAMPLES.md',
-      mode: 'replace',
+      path: partnerExamplesPath,
       content: 'User: 累死了\nAssistant: 先瘫一会儿，别硬撑啦。',
     }
     const pExamples = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-examples',
       input: examplesArgs,
     })
     const reqEvent5 = await waitForApprovalRequest(published, 4)
     broker.respond(reqEvent5.approval.requestId, { action: 'allow-once' })
     expect(await pExamples).toBeUndefined()
-    await chiefTools.get(CLOUD_DOC_UPDATE_TOOL_NAME)!.execute('tc-examples', examplesArgs)
+    await chiefTools.get(CLOUD_FILE_WRITE_TOOL_NAME)!.execute('tc-examples', examplesArgs)
     expect(await readRoleExamplesFromDisk(dir, companionRole.id)).toContain('别硬撑啦')
 
     const defaultSoulArgs = {
-      scope: 'role',
-      doc: 'SOUL.md',
-      mode: 'replace',
+      path: defaultSoulPath,
       content: '你是沉稳高效的云端主管家。',
     }
     const pDefaultSoul = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-default-soul',
       input: defaultSoulArgs,
     })
     const reqEventDefaultSoul = await waitForApprovalRequest(published, 5)
     broker.respond(reqEventDefaultSoul.approval.requestId, { action: 'allow-once' })
     expect(await pDefaultSoul).toBeUndefined()
-    await chiefTools.get(CLOUD_DOC_UPDATE_TOOL_NAME)!.execute('tc-default-soul', defaultSoulArgs)
+    await chiefTools.get(CLOUD_FILE_WRITE_TOOL_NAME)!.execute('tc-default-soul', defaultSoulArgs)
     expect(await readRoleSoulFromDisk(dir, CLOUD_DEFAULT_ROLE_ID)).toBe('你是沉稳高效的云端主管家。')
-    expect((await memoryStore.readDoc('SOUL.md')).content).toBe('你是沉稳高效的云端主管家。')
     expect(store.getRole(CLOUD_DEFAULT_ROLE_ID)?.systemPrompt).toBe('你是沉稳高效的云端主管家。')
 
-    // 6. TOCTOU 并发防覆盖校验：等待审批期间文件被手动修改，批准后拒绝静默覆盖
+    // 5. TOCTOU 并发防覆盖校验：等待审批期间文件被手动修改，批准后拒绝静默覆盖
     const toctouArgs = {
-      scope: 'role',
-      targetRole: 'partner',
-      doc: 'USER.md',
-      mode: 'append',
-      content: '追加一条可能冲突的内容',
+      path: partnerUserPath,
+      edits: [{ oldText: '叫我小宇', newText: '叫我阿宇' }],
     }
     const pToctou = chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
       toolCallId: 'tc-toctou',
       input: toctouArgs,
     })
     const reqEvent6 = await waitForApprovalRequest(published, 6)
-    // 模拟用户在审批卡打开期间在文档管理器手改了该文件
     await writeRoleUserProfile(dir, companionRole.id, '用户刚刚手工改写的新内容')
     broker.respond(reqEvent6.approval.requestId, { action: 'allow-once' })
     expect(await pToctou).toBeUndefined()
     const conflictRes = await chiefTools
-      .get(CLOUD_DOC_UPDATE_TOOL_NAME)!
+      .get(CLOUD_FILE_EDIT_TOOL_NAME)!
       .execute('tc-toctou', toctouArgs)
     expect(conflictRes.content[0]?.text).toContain('was modified on disk while waiting for approval')
     expect(await readRoleUserProfileFromDisk(dir, companionRole.id)).toBe('用户刚刚手工改写的新内容')
 
-    // 7. 非交互轮次（定时任务 / 后台唤醒）直接 fail-closed 拦截，绝不弹审批卡
+    // 6. 非交互轮次直接 fail-closed 拦截，绝不弹审批卡
     interactive = false
     const beforeNonInteractiveCount = published.filter((ev) => ev.type === 'approval_request').length
     const nonInteractiveBlocked = await chiefHook({
-      toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-non-interactive',
-      input: {
-        scope: 'global',
-        doc: 'USER.md',
-        mode: 'append',
-        content: '定时任务试图改档案',
-      },
+      input: { path: globalUserPath, content: '定时任务试图改档案' },
     })
     expect(nonInteractiveBlocked?.block).toBe(true)
     expect(nonInteractiveBlocked?.reason).toContain('interactive user approval')

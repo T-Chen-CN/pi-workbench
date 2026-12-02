@@ -197,15 +197,19 @@ export function normalizeWizardDraftPatch(
       ...(next.capabilities ?? {}),
     }
     const normalizedCaps = normalizeCloudRoleCapabilities(rawCaps, conservativeBase)
-    // 防向导默认打开高危桌面派活或全量 MCP：仅当调用方表单显式已开或补丁明确要求时保留，新草稿保守关闭
-    next.capabilities = {
-      ...normalizedCaps,
-      desktopDispatch: base.capabilities?.desktopDispatch === true ? normalizedCaps.desktopDispatch : false,
-      mcpMode:
-        base.capabilities?.mcpMode && base.capabilities.mcpMode !== 'none'
-          ? normalizedCaps.mcpMode
-          : 'none',
-    }
+    // 陪伴角色严格禁止向导误开桌面派活与 MCP；助理角色保留向导按用户显式要求生成的草稿（仍由用户在表单二次确认后创建）
+    const isCompanionDraft = next.companionConfig?.mode === 'companion'
+    next.capabilities = isCompanionDraft
+      ? {
+          ...normalizedCaps,
+          desktopDispatch:
+            base.capabilities?.desktopDispatch === true ? normalizedCaps.desktopDispatch : false,
+          mcpMode:
+            base.capabilities?.mcpMode && base.capabilities.mcpMode !== 'none'
+              ? normalizedCaps.mcpMode
+              : 'none',
+        }
+      : normalizedCaps
   } else if (!next.capabilities && next.companionConfig?.mode === 'companion') {
     next.capabilities = {
       ...DEFAULT_CLOUD_ROLE_CAPABILITIES,
@@ -483,7 +487,7 @@ export class CloudRoleWizardService {
     })
 
     const rawReply = await this.deps.completeChat(systemPrompt, session.messages, {
-      maxTokens: 2048,
+      maxTokens: 4096,
       temperature: 0.6,
       timeoutMs: 60_000,
       signal: input.signal,

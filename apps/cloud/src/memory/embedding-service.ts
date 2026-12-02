@@ -428,7 +428,7 @@ export class CloudEmbeddingService {
     }
 
     if (cfg.provider === 'remote') {
-      return this.embedRemote(cfg, texts)
+      return this.embedRemote(cfg, texts, timeoutMs)
     }
 
     if (this.disableLocalDownload) return null
@@ -454,7 +454,8 @@ export class CloudEmbeddingService {
 
   private async embedRemote(
     cfg: CloudEmbeddingConfigRecord,
-    texts: string[]
+    texts: string[],
+    timeoutMs = REMOTE_TIMEOUT_MS
   ): Promise<Float32Array[] | null> {
     if (!cfg.remoteBaseUrl || !cfg.remoteModel) return null
     let apiKey = ''
@@ -468,6 +469,7 @@ export class CloudEmbeddingService {
         ? `${base}/embeddings`
         : `${base}/v1/embeddings`
     const fetchFn = this.options.fetchImpl ?? fetch
+    const effectiveTimeoutMs = Math.max(100, Math.min(REMOTE_TIMEOUT_MS, Math.floor(timeoutMs)))
     const response = await fetchFn(url, {
       method: 'POST',
       headers: {
@@ -475,7 +477,7 @@ export class CloudEmbeddingService {
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({ model: cfg.remoteModel, input: texts }),
-      signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     })
     if (!response.ok) {
       const msg = `Remote embedding HTTP ${response.status}`

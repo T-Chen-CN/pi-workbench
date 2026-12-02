@@ -389,14 +389,21 @@ describe('Phase 2: C-10 Subagent policy intersection & P1 #5 tool ownership', ()
     }
     createCloudScheduleToolsExtension(scheduler, { defaultRoleId: 'alpha' })(fakePi as never)
 
-    const listed = await tools.get('list_schedules')!('t1', {})
+    const listed = await tools.get('manage_schedule')!('t1', { action: 'list' })
     expect(listed.content[0].text).toContain('Alpha Job')
     expect(listed.content[0].text).not.toContain('Beta Job')
 
-    const deniedUpdate = await tools.get('update_schedule')!('t2', { id: sBeta.schedule.id, enabled: false })
+    const deniedUpdate = await tools.get('manage_schedule')!('t2', {
+      action: 'update',
+      id: sBeta.schedule.id,
+      enabled: false,
+    })
     expect(deniedUpdate.content[0].text).toContain('belongs to another role')
 
-    const deniedDelete = await tools.get('delete_schedule')!('t3', { id: sBeta.schedule.id })
+    const deniedDelete = await tools.get('manage_schedule')!('t3', {
+      action: 'delete',
+      id: sBeta.schedule.id,
+    })
     expect(deniedDelete.content[0].text).toContain('belongs to another role')
 
     // Subtasks ownership check
@@ -458,14 +465,20 @@ describe('Phase 2: C-10 Subagent policy intersection & P1 #5 tool ownership', ()
       },
     } as never)
 
-    const subList = await subTools.get('list_subtasks')!('s1', {})
+    const subList = await subTools.get('manage_subtask')!('s1', { action: 'list' })
     expect(subList.content[0].text).toContain('sub-a')
     expect(subList.content[0].text).not.toContain('sub-b')
 
-    const subGetDenied = await subTools.get('get_subtask')!('s2', { runId: 'sub-b' })
+    const subGetDenied = await subTools.get('manage_subtask')!('s2', {
+      action: 'get',
+      runId: 'sub-b',
+    })
     expect(subGetDenied.content[0].text).toContain('belongs to another role')
 
-    const subCancelDenied = await subTools.get('cancel_subtask')!('s3', { runId: 'sub-b' })
+    const subCancelDenied = await subTools.get('manage_subtask')!('s3', {
+      action: 'cancel',
+      runId: 'sub-b',
+    })
     expect(subCancelDenied.content[0].text).toContain('belongs to another role')
     expect(fakeSubagents.cancel).not.toHaveBeenCalled()
 

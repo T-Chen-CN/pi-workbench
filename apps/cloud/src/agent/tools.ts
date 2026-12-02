@@ -17,7 +17,7 @@ import {
 } from 'pi-bridge'
 import { CLOUD_TOOL_NAMES } from './cloud-session.js'
 import { toolError, toolText } from './cloud-session.js'
-import type { CloudRoleRecord, CloudStore } from '../store/store.js'
+import type { CloudStore } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 import {
@@ -93,7 +93,7 @@ function summarizeTask(
       )
     } else {
       lines.push(
-        `diff: available (${diff.bytes} bytes; call get_task with includeDiff=true only when code review or follow-up coordination requires it)`
+        `diff: available (${diff.bytes} bytes; call manage_task with action="get" and includeDiff=true only when code review or follow-up coordination requires it)`
       )
     }
   }
@@ -106,16 +106,23 @@ export function createCloudToolsExtension(deps: CloudToolsDeps): ExtensionFactor
       name: 'list_devices',
       label: 'List devices',
       description:
-        'List paired devices with online state and their registered repositories. Use it before proposing a plan.',
-      promptSnippet: 'list_devices: paired devices, online state, repositories',
-      parameters: { type: 'object', properties: {}, required: [] } as any,
+        'List paired devices with online state, all registered workspaces/repositories (including git status), and active user-confirmed authorizations. Use it before proposing a plan.',
+      promptSnippet: 'list_devices: paired devices, online state, repositories, and active authorizations',
+      parameters: { type: 'object', properties: {}, required: [] } as never,
       async execute() {
         const devices = deps.dispatcher.deviceSnapshots()
         if (devices.length === 0) return toolText('No device has been paired yet.')
         const lines = devices.map((device) => {
-          const repos = device.workspaces
-            .filter((workspace) => workspace.isGit)
-            .map((workspace) => `  - ${workspace.name} (${workspace.path})${workspace.defaultBranch ? ` [${workspace.defaultBranch}]` : ''}`)
+          const repos = device.workspaces.map(
+            (workspace) =>
+              `  - ${workspace.name} (${workspace.path})${
+                workspace.isGit
+                  ? workspace.defaultBranch
+                    ? ` [${workspace.defaultBranch}]`
+                    : ''
+                  : ' — not a git repository, cannot accept tasks'
+              }`
+          )
           return [
             `${device.id} · ${device.name} · ${device.platform} · ${device.online ? 'online' : 'offline'}`,
             repoOrEmpty(repos),
@@ -146,29 +153,6 @@ export function createCloudToolsExtension(deps: CloudToolsDeps): ExtensionFactor
           )
         }
         return toolText(lines.join('\n\n'))
-      },
-    })
-
-    pi.registerTool({
-      name: 'list_repos',
-      label: 'List repositories',
-      description: 'List the repositories registered on one device, with git status.',
-      promptSnippet: 'list_repos: repositories on a device',
-      parameters: {
-        type: 'object',
-        properties: { deviceId: { type: 'string', description: 'Paired device id' } },
-        required: ['deviceId'],
-      } as any,
-      async execute(_id: string, params: { deviceId?: string }) {
-        const device = params.deviceId ? deps.store.findDevice(params.deviceId) : undefined
-        if (!device || device.revokedAt !== null) {
-          return toolError(`Unknown device: ${String(params.deviceId)}`)
-        }
-        const lines = device.workspaces.map(
-          (workspace) =>
-            `- ${workspace.name} (${workspace.path})${workspace.isGit ? '' : ' — not a git repository, cannot accept tasks'}`
-        )
-        return toolText(lines.length ? lines.join('\n') : 'No repository registered on that device.')
       },
     })
 
@@ -269,109 +253,102 @@ export function createCloudToolsExtension(deps: CloudToolsDeps): ExtensionFactor
     })
 
     pi.registerTool({
-      name: 'get_task',
-      label: 'Get task',
+      name: 'manage_task',
+      label: 'Manage dispatched task',
       description:
-        'Read the live snapshot of one task (no cache; never blocks). Set includeDiff=true only when you need to inspect the sanitized code diff (e.g. reviewing changes, verifying attention files, or writing follow-up tasks in the same unit).',
-      promptSnippet: 'get_task: live task snapshot (optional includeDiff=true for sanitized diff)',
+        'Inspect, message, or cancel a dispatched terminal task: action="get" reads the live snapshot (optional includeDiff=true for sanitized diff), action="message" sends a follow-up instruction or answers waiting_human, action="cancel" stops the task (changes stay in worktree).',
+      promptSnippet: 'manage_task: get status/diff, send follow-up message, or cancel a dispatched task',
       promptGuidelines: [
-        'Leave includeDiff false for trivial or read-only tasks to keep the single cloud session concise.',
-        'Pass includeDiff=true when you need to verify code quality, inspect attention-flagged changes, or align follow-up tasks in the same work unit.',
+        'Use action="get" with includeDiff=true only when reviewing code changes, checking attention-flagged files, or coordinating follow-up tasks in the same unit.',
+        'Do not use action="message" to change the task goal — that needs a new plan.',
       ],
       parameters: {
         type: 'object',
         properties: {
-          taskId: { type: 'string' },
+          action: {
+            type: 'string',
+            enum: ['get', 'message', 'cancel'],
+            description: 'Operation: "get" snapshot, "message" running/waiting task, or "cancel" task',
+          },
+          taskId: { type: 'string', description: 'Dispatched task id' },
           includeDiff: {
             type: 'boolean',
-            description: 'Include sanitized diff excerpt when available (default false)',
+            description: 'For action="get": include sanitized diff excerpt when available (default false)',
+          },
+          text: {
+            type: 'string',
+            description: 'For action="message": additional instruction or answer to send to the task',
           },
         },
-        required: ['taskId'],
-      } as any,
-      async execute(_id: string, params: { taskId?: string; includeDiff?: boolean }) {
+        required: ['action', 'taskId'],
+      } as never,
+      async execute(
+        _id: string,
+        params: {
+          action?: 'get' | 'message' | 'cancel'
+          taskId?: string
+          includeDiff?: boolean
+          text?: string
+        }
+      ) {
+        const action = params?.action
         const effectiveRoleId = deps.roleId ?? CLOUD_DEFAULT_ROLE_ID
-        const task = params.taskId ? deps.store.findTask(params.taskId) : undefined
-        if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
-          return toolError(`Unknown task: ${String(params.taskId)}`)
-        }
-        const diff =
-          (typeof deps.store.loadTaskDiff === 'function'
-            ? await deps.store.loadTaskDiff(task.id)
-            : undefined) ?? task.progress.diff
-        return toolText(summarizeTask(task, { includeDiff: params.includeDiff === true, diff }))
-      },
-    })
-
-    pi.registerTool({
-      name: 'send_task_message',
-      label: 'Send task message',
-      description:
-        'Send an additional instruction to a running task on the device. Do not use it to change the goal — that needs a new plan.',
-      promptSnippet: 'send_task_message: pass an instruction to the running task',
-      parameters: {
-        type: 'object',
-        properties: {
-          taskId: { type: 'string' },
-          text: { type: 'string' },
-        },
-        required: ['taskId', 'text'],
-      } as any,
-      async execute(_id: string, params: { taskId?: string; text?: string }) {
-        const effectiveRoleId = deps.roleId ?? CLOUD_DEFAULT_ROLE_ID
-        const task = params.taskId ? deps.store.findTask(params.taskId) : undefined
-        if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
-          return toolError(`Unknown task: ${String(params.taskId)}`)
-        }
-        if (['done', 'failed', 'cancelled', 'expired', 'rejected', 'interrupted'].includes(task.status)) {
-          return toolError(`Task ${task.id} is already ${task.status}.`)
-        }
-        if (task.status === 'queued') {
-          return toolError(`Task ${task.id} is still queued and has not started on the device yet.`)
-        }
-        const text = String(params.text ?? '').trim()
-        if (!text) return toolError('text is required.')
-        const online = deps.hub.isDeviceOnline(task.spec.deviceId)
-        if (!online) return toolError('The device is offline; the instruction was not delivered.')
-        // 若工单正处于 waiting_human，走 task_answer 把状态推进回 running，避免撞死状态机
-        if (task.status === 'waiting_human') {
-          const answered = await deps.dispatcher.answerTask(task.id, text, task.question?.id)
-          if (!answered) return toolError(`Task ${task.id} could not accept an answer right now.`)
-          return toolText(`Answer delivered to ${task.id}.`)
-        }
-        const delivered = deps.hub.sendToDevice(
-          task.spec.deviceId,
-          { v: 1, type: 'task_message', seq: 0, taskId: task.id, text, at: Date.now() },
-          task.id
-        )
-        if (!delivered) {
-          return toolError(`Failed to deliver instruction to ${task.id}; device connection unavailable.`)
-        }
-        return toolText(`Instruction delivered to ${task.id}.`)
-      },
-    })
-
-    pi.registerTool({
-      name: 'cancel_task',
-      label: 'Cancel task',
-      description: 'Cancel a task on the device. Already-made changes stay in the worktree.',
-      promptSnippet: 'cancel_task: stop a task (does not roll back changes)',
-      parameters: {
-        type: 'object',
-        properties: { taskId: { type: 'string' } },
-        required: ['taskId'],
-      } as any,
-      async execute(_id: string, params: { taskId?: string }) {
-        const effectiveRoleId = deps.roleId ?? CLOUD_DEFAULT_ROLE_ID
-        const taskId = String(params.taskId ?? '')
+        const taskId = String(params?.taskId ?? '').trim()
         const task = taskId ? deps.store.findTask(taskId) : undefined
-        if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
-          return toolError(`Task ${taskId} was not cancellable (unknown or already terminal).`)
+
+        if (action === 'get') {
+          if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
+            return toolError(`Unknown task: ${String(params?.taskId)}`)
+          }
+          const diff =
+            (typeof deps.store.loadTaskDiff === 'function'
+              ? await deps.store.loadTaskDiff(task.id)
+              : undefined) ?? task.progress.diff
+          return toolText(summarizeTask(task, { includeDiff: params?.includeDiff === true, diff }))
         }
-        const cancelled = await deps.dispatcher.cancelTask(taskId, 'user-cancel')
-        return cancelled
-          ? toolText(`Task ${taskId} is cancelled. Changes stay in the worktree.`)
-          : toolError(`Task ${taskId} was not cancellable (unknown or already terminal).`)
+
+        if (action === 'message') {
+          if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
+            return toolError(`Unknown task: ${String(params?.taskId)}`)
+          }
+          if (['done', 'failed', 'cancelled', 'expired', 'rejected', 'interrupted'].includes(task.status)) {
+            return toolError(`Task ${task.id} is already ${task.status}.`)
+          }
+          if (task.status === 'queued') {
+            return toolError(`Task ${task.id} is still queued and has not started on the device yet.`)
+          }
+          const text = String(params?.text ?? '').trim()
+          if (!text) return toolError('text is required for action="message".')
+          const online = deps.hub.isDeviceOnline(task.spec.deviceId)
+          if (!online) return toolError('The device is offline; the instruction was not delivered.')
+          // 若工单正处于 waiting_human，走 task_answer 把状态推进回 running，避免撞死状态机
+          if (task.status === 'waiting_human') {
+            const answered = await deps.dispatcher.answerTask(task.id, text, task.question?.id)
+            if (!answered) return toolError(`Task ${task.id} could not accept an answer right now.`)
+            return toolText(`Answer delivered to ${task.id}.`)
+          }
+          const delivered = deps.hub.sendToDevice(
+            task.spec.deviceId,
+            { v: 1, type: 'task_message', seq: 0, taskId: task.id, text, at: Date.now() },
+            task.id
+          )
+          if (!delivered) {
+            return toolError(`Failed to deliver instruction to ${task.id}; device connection unavailable.`)
+          }
+          return toolText(`Instruction delivered to ${task.id}.`)
+        }
+
+        if (action === 'cancel') {
+          if (!task || (task.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID) !== effectiveRoleId) {
+            return toolError(`Task ${taskId} was not cancellable (unknown or already terminal).`)
+          }
+          const cancelled = await deps.dispatcher.cancelTask(taskId, 'user-cancel')
+          return cancelled
+            ? toolText(`Task ${taskId} is cancelled. Changes stay in the worktree.`)
+            : toolError(`Task ${taskId} was not cancellable (unknown or already terminal).`)
+        }
+
+        return toolError('action must be one of: "get", "message", or "cancel".')
       },
     })
   }
@@ -390,6 +367,8 @@ function normalizeMemoryDedupKey(text: string): string {
 
 export interface CloudMemoryToolsOptions {
   now?: () => number
+  /** 可选语义检索打分器（接入 CloudEmbeddingService.scoreMemoriesForQuery） */
+  scoreQuery?: (query: string) => Promise<ReadonlyMap<string, number> | undefined>
   /** 当前会话角色上下文（用于分层记忆可见域与写入作用域判定） */
   getRoleContext?: () => {
     roleId: string
@@ -435,7 +414,8 @@ export function createCloudMemoryToolsExtension(
           kind: {
             type: 'string',
             enum: [...CLOUD_MEMORY_KINDS],
-            description: 'Memory category: fact, preference, project, decision, or todo (default: fact)',
+            description:
+              'Memory category: fact, preference, project, decision, todo, episode, milestone, boundary, or relationship (default: fact)',
           },
           content: {
             type: 'string',
@@ -452,12 +432,34 @@ export function createCloudMemoryToolsExtension(
             description:
               'Optional memory scope: "global" (shared across roles) or "role" (private to this role). Defaults to "global" for the chief role and "role" for specialist roles.',
           },
+          eventAt: {
+            type: 'string',
+            description:
+              'Optional ISO-8601 date/timestamp (or epoch ms) for a milestone or dated event (e.g. birthday, deadline, anniversary)',
+          },
+          expiresAt: {
+            type: 'string',
+            description:
+              'Optional ISO-8601 timestamp (or epoch ms) when a temporary note/episode expires automatically',
+          },
+          salience: {
+            type: 'number',
+            description: 'Optional importance weight (0.5–2.0, default 1.0)',
+          },
         },
         required: ['content'],
-      } as any,
+      } as never,
       async execute(
         _id: string,
-        params: { kind?: string; content?: string; tags?: string[]; scope?: 'global' | 'role' }
+        params: {
+          kind?: string
+          content?: string
+          tags?: string[]
+          scope?: 'global' | 'role'
+          eventAt?: string | number
+          expiresAt?: string | number
+          salience?: number
+        }
       ) {
         const content = String(params?.content ?? '').trim()
         if (!content) return toolError('content is required.')
@@ -500,6 +502,9 @@ export function createCloudMemoryToolsExtension(
           source: 'auto',
           pinned: false,
           roleId: targetRoleId,
+          ...(params?.eventAt !== undefined ? { eventAt: params.eventAt } : {}),
+          ...(params?.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
+          ...(params?.salience !== undefined ? { salience: params.salience } : {}),
           now: options.now?.(),
         })
         const scopeLabel = item.roleId ? `role:${item.roleId}` : 'global'
@@ -565,15 +570,21 @@ export function createCloudMemoryToolsExtension(
               item.content.toLowerCase().includes(lower) ||
               item.tags.some((tag) => tag.toLowerCase().includes(lower))
           )
-          const scored = selectRelevantMemories(pool, query, limit)
-          // 优先返回字面子串命中，再补充分词高分条目，去重保序
+          const semanticScores = options.scoreQuery
+            ? await options.scoreQuery(query).catch(() => undefined)
+            : undefined
+          const scored = selectRelevantMemories(pool, query, limit, {
+            now: options.now?.(),
+            semanticScores,
+          })
+          // 优先返回字面子串命中，再补充语义与分词高分条目，去重保序
           const seen = new Set<string>()
           const combined = [...direct, ...scored].filter((item) => {
             if (seen.has(item.id)) return false
             seen.add(item.id)
             return true
           })
-          // 若没有任何字面命中且查询长度 >= 2，按英文词 + 中文 2-gram 模糊召回，过滤掉纯新近度兜底条目
+          // 若无字面命中，保留英文词 / 中文 2-gram 模糊命中或语义相似度高分命中，过滤纯新近度兜底条目
           if (direct.length === 0) {
             const queryTokens = new Set<string>()
             for (const part of lower.split(/\s+/)) {
@@ -592,7 +603,9 @@ export function createCloudMemoryToolsExtension(
             const tokenList = [...queryTokens]
             const loose = combined.filter((item) => {
               const hay = `${item.content} ${item.tags.join(' ')}`.toLowerCase()
-              return tokenList.some((part) => hay.includes(part))
+              const lexicalHit = tokenList.some((part) => hay.includes(part))
+              const semanticHit = (semanticScores?.get(item.id) ?? 0) >= 0.45
+              return lexicalHit || semanticHit
             })
             matched = loose
           } else {
@@ -671,21 +684,34 @@ export function createCloudScheduleToolsExtension(
     isChief || (ownerRoleId || CLOUD_DEFAULT_ROLE_ID) === defaultRoleId
   return (pi) => {
     pi.registerTool({
-      name: 'create_schedule',
-      label: 'Create schedule',
+      name: 'manage_schedule',
+      label: 'Manage schedules',
       description:
-        'Create a recurring cron job or one-shot reminder that wakes the Cloud Agent automatically at the scheduled time.',
-      promptSnippet: 'create_schedule: create a recurring cron task or one-shot reminder',
+        'List, create, update (pause/resume/edit), or delete recurring cron jobs and one-shot reminders that wake the Cloud Agent automatically.',
+      promptSnippet: 'manage_schedule: list, create, update, or delete recurring cron jobs and one-shot reminders',
       promptGuidelines: [
-        'Use kind="cron" with a standard 5-part cronExpr (e.g. "0 9 * * *" for 09:00 daily; minimum interval 5 minutes) or kind="once" with an ISO-8601 runAt timestamp (e.g. "2026-12-01T15:00:00+08:00").',
+        'For action="create", use kind="cron" with a 5-part cronExpr (e.g. "0 9 * * *"; min 5 min interval) or kind="once" with an ISO-8601 runAt timestamp.',
         'Default timezone to "Asia/Shanghai" unless the user specified another IANA timezone.',
-        'Write a clear, self-contained prompt describing what you should do when woken up.',
+        'Write a clear, self-contained prompt describing what to do when woken up; use executionMode="subagent" for read-only briefings/monitoring.',
       ],
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: 'Short display title for the schedule' },
-          kind: { type: 'string', enum: ['cron', 'once'], description: 'Recurring cron or one-shot reminder' },
+          action: {
+            type: 'string',
+            enum: ['list', 'create', 'update', 'delete'],
+            description: 'Operation: "list", "create", "update", or "delete"',
+          },
+          id: {
+            type: 'string',
+            description: 'Schedule id (e.g. sch-...), required for action="update" or "delete"',
+          },
+          title: { type: 'string', description: 'Short display title (required for action="create")' },
+          kind: {
+            type: 'string',
+            enum: ['cron', 'once'],
+            description: 'For action="create": recurring cron or one-shot reminder',
+          },
           cronExpr: {
             type: 'string',
             description: '5-part cron expression (required when kind="cron"), e.g. "0 9 * * 1-5"',
@@ -700,20 +726,26 @@ export function createCloudScheduleToolsExtension(
           },
           prompt: {
             type: 'string',
-            description: 'Self-contained instruction to execute when the schedule fires',
+            description: 'Self-contained instruction to execute when the schedule fires (required for action="create")',
           },
           executionMode: {
             type: 'string',
             enum: ['main', 'subagent'],
             description:
-              '"main" (default) wakes the role chat session directly; "subagent" runs read-only research in an isolated background sub-agent first and delivers only the concise summary + archived knowledge doc back to the role session (recommended for daily briefings / monitoring).',
+              '"main" (default) wakes the role chat directly; "subagent" runs read-only research in a background sub-agent first and delivers a concise summary + archived doc.',
+          },
+          enabled: {
+            type: 'boolean',
+            description: 'For action="update": enable (true) or pause (false) the schedule',
           },
         },
-        required: ['title', 'kind', 'prompt'],
-      } as any,
+        required: ['action'],
+      } as never,
       async execute(
         _id: string,
         params: {
+          action?: 'list' | 'create' | 'update' | 'delete'
+          id?: string
           title?: string
           kind?: 'cron' | 'once'
           cronExpr?: string
@@ -721,136 +753,105 @@ export function createCloudScheduleToolsExtension(
           timezone?: string
           prompt?: string
           executionMode?: 'main' | 'subagent'
-        }
-      ) {
-        const requestedMode = params?.executionMode === 'subagent' ? 'subagent' : 'main'
-        if (requestedMode === 'subagent' && options.allowSubagentExecution && !options.allowSubagentExecution()) {
-          return toolError(
-            'This role does not have subagent capability enabled; use executionMode="main" instead.'
-          )
-        }
-        const created = scheduler.create({
-          roleId: defaultRoleId,
-          title: String(params?.title ?? ''),
-          kind: params?.kind === 'once' ? 'once' : 'cron',
-          cronExpr: params?.cronExpr ?? null,
-          runAt: params?.runAt ?? null,
-          timezone: params?.timezone || DEFAULT_SCHEDULE_TIMEZONE,
-          prompt: String(params?.prompt ?? ''),
-          executionMode: requestedMode,
-          enabled: true,
-          createdBy: 'agent',
-        })
-        if (!created.ok) return toolError(created.error)
-        const s = created.schedule
-        const nextText = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'
-        return toolText(
-          `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, role=${s.roleId ?? defaultRoleId}, mode=${s.executionMode}, tz=${s.timezone}, nextRun=${nextText})`
-        )
-      },
-    })
-
-    pi.registerTool({
-      name: 'list_schedules',
-      label: 'List schedules',
-      description: 'List all configured recurring schedules and one-shot reminders with status and next run time.',
-      promptSnippet: 'list_schedules: list configured schedules and reminders',
-      parameters: { type: 'object', properties: {}, required: [] } as any,
-      async execute() {
-        const items = scheduler.list().filter((s) => canAccessSchedule(s.roleId))
-        if (items.length === 0) return toolText('No schedules configured.')
-        const lines = items.map((s) => {
-          const spec = s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${s.runAt ? new Date(s.runAt).toISOString() : '?'}`
-          const next = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'disabled'
-          const last = s.lastRunAt ? `${new Date(s.lastRunAt).toISOString()} (${s.lastStatus ?? '?'})` : 'never'
-          return `- [${s.id}] ${s.enabled ? 'ENABLED' : 'PAUSED'} "${s.title}" · ${spec} · mode=${s.executionMode} · tz=${s.timezone} · next=${next} · last=${last}\n  prompt: ${s.prompt}`
-        })
-        return toolText(lines.join('\n'))
-      },
-    })
-
-    pi.registerTool({
-      name: 'update_schedule',
-      label: 'Update schedule',
-      description: 'Enable, pause, or update an existing schedule or reminder by id.',
-      promptSnippet: 'update_schedule: pause, resume, or edit a schedule by id',
-      parameters: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', description: 'Schedule id (e.g. sch-...)' },
-          title: { type: 'string' },
-          enabled: { type: 'boolean' },
-          cronExpr: { type: 'string' },
-          runAt: { type: 'string' },
-          timezone: { type: 'string' },
-          prompt: { type: 'string' },
-          executionMode: { type: 'string', enum: ['main', 'subagent'] },
-        },
-        required: ['id'],
-      } as any,
-      async execute(
-        _id: string,
-        params: {
-          id?: string
-          title?: string
           enabled?: boolean
-          cronExpr?: string
-          runAt?: string | number
-          timezone?: string
-          prompt?: string
-          executionMode?: 'main' | 'subagent'
         }
       ) {
-        const id = String(params?.id ?? '').trim()
-        if (!id) return toolError('id is required.')
-        const existing = scheduler.list().find((s) => s.id === id)
-        if (existing && !canAccessSchedule(existing.roleId)) {
-          return toolError(
-            `Schedule ${id} belongs to another role and cannot be modified from role "${defaultRoleId}".`
-          )
+        const action = params?.action
+        if (action === 'list') {
+          const items = scheduler.list().filter((s) => canAccessSchedule(s.roleId))
+          if (items.length === 0) return toolText('No schedules configured.')
+          const lines = items.map((s) => {
+            const spec = s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${s.runAt ? new Date(s.runAt).toISOString() : '?'}`
+            const next = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'disabled'
+            const last = s.lastRunAt ? `${new Date(s.lastRunAt).toISOString()} (${s.lastStatus ?? '?'})` : 'never'
+            return `- [${s.id}] ${s.enabled ? 'ENABLED' : 'PAUSED'} "${s.title}" · ${spec} · mode=${s.executionMode} · tz=${s.timezone} · next=${next} · last=${last}\n  prompt: ${s.prompt}`
+          })
+          return toolText(lines.join('\n'))
         }
-        const updated = scheduler.update(id, {
-          ...(params?.title !== undefined ? { title: params.title } : {}),
-          ...(typeof params?.enabled === 'boolean' ? { enabled: params.enabled } : {}),
-          ...(params?.cronExpr !== undefined ? { cronExpr: params.cronExpr } : {}),
-          ...(params?.runAt !== undefined ? { runAt: params.runAt } : {}),
-          ...(params?.timezone !== undefined ? { timezone: params.timezone } : {}),
-          ...(params?.prompt !== undefined ? { prompt: params.prompt } : {}),
-          ...(params?.executionMode !== undefined
-            ? { executionMode: params.executionMode === 'subagent' ? 'subagent' : 'main' }
-            : {}),
-        })
-        if (!updated.ok) return toolError(updated.error)
-        const s = updated.schedule
-        return toolText(
-          `Updated schedule ${s.id}: "${s.title}" (${s.enabled ? 'enabled' : 'paused'}, nextRun=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'})`
-        )
-      },
-    })
 
-    pi.registerTool({
-      name: 'delete_schedule',
-      label: 'Delete schedule',
-      description: 'Permanently delete a schedule or reminder by id.',
-      promptSnippet: 'delete_schedule: delete a schedule by id',
-      parameters: {
-        type: 'object',
-        properties: { id: { type: 'string', description: 'Schedule id (e.g. sch-...)' } },
-        required: ['id'],
-      } as any,
-      async execute(_id: string, params: { id?: string }) {
-        const id = String(params?.id ?? '').trim()
-        if (!id) return toolError('id is required.')
-        const existing = scheduler.list().find((s) => s.id === id)
-        if (existing && !canAccessSchedule(existing.roleId)) {
-          return toolError(
-            `Schedule ${id} belongs to another role and cannot be deleted from role "${defaultRoleId}".`
+        if (action === 'create') {
+          const requestedMode = params?.executionMode === 'subagent' ? 'subagent' : 'main'
+          if (
+            requestedMode === 'subagent' &&
+            options.allowSubagentExecution &&
+            !options.allowSubagentExecution()
+          ) {
+            return toolError(
+              'This role does not have subagent capability enabled; use executionMode="main" instead.'
+            )
+          }
+          const created = scheduler.create({
+            roleId: defaultRoleId,
+            title: String(params?.title ?? ''),
+            kind: params?.kind === 'once' ? 'once' : 'cron',
+            cronExpr: params?.cronExpr ?? null,
+            runAt: params?.runAt ?? null,
+            timezone: params?.timezone || DEFAULT_SCHEDULE_TIMEZONE,
+            prompt: String(params?.prompt ?? ''),
+            executionMode: requestedMode,
+            enabled: true,
+            createdBy: 'agent',
+          })
+          if (!created.ok) return toolError(created.error)
+          const s = created.schedule
+          const nextText = s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'
+          return toolText(
+            `Created schedule ${s.id}: "${s.title}" (${s.kind === 'cron' ? `cron "${s.cronExpr}"` : `once ${nextText}`}, role=${s.roleId ?? defaultRoleId}, mode=${s.executionMode}, tz=${s.timezone}, nextRun=${nextText})`
           )
         }
-        const deleted = scheduler.remove(id)
-        return deleted
-          ? toolText(`Deleted schedule ${id}.`)
-          : toolError(`Schedule not found: ${id}`)
+
+        if (action === 'update') {
+          const id = String(params?.id ?? '').trim()
+          if (!id) return toolError('id is required for action="update".')
+          if (
+            params?.executionMode === 'subagent' &&
+            options.allowSubagentExecution &&
+            !options.allowSubagentExecution()
+          ) {
+            return toolError(
+              'This role does not have subagent capability enabled; use executionMode="main" instead.'
+            )
+          }
+          const existing = scheduler.list().find((s) => s.id === id)
+          if (existing && !canAccessSchedule(existing.roleId)) {
+            return toolError(
+              `Schedule ${id} belongs to another role and cannot be modified from role "${defaultRoleId}".`
+            )
+          }
+          const updated = scheduler.update(id, {
+            ...(params?.title !== undefined ? { title: params.title } : {}),
+            ...(typeof params?.enabled === 'boolean' ? { enabled: params.enabled } : {}),
+            ...(params?.cronExpr !== undefined ? { cronExpr: params.cronExpr } : {}),
+            ...(params?.runAt !== undefined ? { runAt: params.runAt } : {}),
+            ...(params?.timezone !== undefined ? { timezone: params.timezone } : {}),
+            ...(params?.prompt !== undefined ? { prompt: params.prompt } : {}),
+            ...(params?.executionMode !== undefined
+              ? { executionMode: params.executionMode === 'subagent' ? 'subagent' : 'main' }
+              : {}),
+          })
+          if (!updated.ok) return toolError(updated.error)
+          const s = updated.schedule
+          return toolText(
+            `Updated schedule ${s.id}: "${s.title}" (${s.enabled ? 'enabled' : 'paused'}, nextRun=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : 'none'})`
+          )
+        }
+
+        if (action === 'delete') {
+          const id = String(params?.id ?? '').trim()
+          if (!id) return toolError('id is required for action="delete".')
+          const existing = scheduler.list().find((s) => s.id === id)
+          if (existing && !canAccessSchedule(existing.roleId)) {
+            return toolError(
+              `Schedule ${id} belongs to another role and cannot be deleted from role "${defaultRoleId}".`
+            )
+          }
+          const deleted = scheduler.remove(id)
+          return deleted
+            ? toolText(`Deleted schedule ${id}.`)
+            : toolError(`Schedule not found: ${id}`)
+        }
+
+        return toolError('action must be one of: "list", "create", "update", or "delete".')
       },
     })
   }
@@ -872,35 +873,67 @@ export function createCloudKnowledgeToolsExtension(
       name: 'search_knowledge',
       label: 'Search knowledge base',
       description:
-        'Full-text search across the user personal knowledge base (uploaded PDFs, Word/Excel/PPT/EPUB documents, and saved notes). Returns ranked snippets with docId and chunkIndex.',
-      promptSnippet: 'search_knowledge: search personal uploaded documents and notes',
+        'Full-text search across the user personal knowledge base (uploaded PDFs, Word/Excel/PPT/EPUB documents, and saved notes), or omit query to list recent / tag-filtered documents.',
+      promptSnippet: 'search_knowledge: search or list personal uploaded documents and notes',
       promptGuidelines: [
-        'Use search_knowledge when the user asks about personal documents, notes, contracts, manuals, or reference material they uploaded.',
+        'Use search_knowledge when the user asks about personal documents, notes, contracts, manuals, or reference material they uploaded. Omit query to browse recent or tag-filtered documents.',
         'If a snippet needs surrounding context, call read_knowledge_doc with the returned docId and chunkIndex.',
       ],
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Search query (Chinese or English keywords/phrases)' },
+          query: {
+            type: 'string',
+            description: 'Optional search query (Chinese or English keywords/phrases); omit to list recent documents',
+          },
           tag: { type: 'string', description: 'Optional exact tag filter' },
-          limit: { type: 'number', description: 'Max chunks to return (1–20, default 6)' },
+          limit: { type: 'number', description: 'Max chunks/docs to return (1–20, default 6)' },
         },
-        required: ['query'],
-      } as any,
+        required: [],
+      } as never,
       async execute(_id: string, params: { query?: string; tag?: string; limit?: number }) {
         const query = String(params?.query ?? '').trim()
-        if (!query) return toolError('query is required.')
         const limit =
           typeof params?.limit === 'number' && Number.isFinite(params.limit)
             ? Math.min(20, Math.max(1, Math.floor(params.limit)))
             : 6
         const explicitTag = typeof params?.tag === 'string' && params.tag.trim() ? params.tag.trim() : undefined
         const preferredTags = !explicitTag ? (options.getPreferredTags?.() ?? []) : []
+        const preferredSet = new Set(preferredTags.map((t) => t.toLowerCase()))
+
+        if (!query) {
+          let docs = knowledge.list()
+          if (explicitTag) {
+            const targetTag = explicitTag.toLowerCase()
+            docs = docs.filter((doc) => doc.tags.some((t) => t.toLowerCase() === targetTag))
+          } else if (preferredSet.size > 0) {
+            docs = [...docs].sort((a, b) => {
+              const aPref = a.tags.some((t) => preferredSet.has(t.toLowerCase())) ? 1 : 0
+              const bPref = b.tags.some((t) => preferredSet.has(t.toLowerCase())) ? 1 : 0
+              return bPref - aPref
+            })
+          }
+          const sliced = docs.slice(0, limit)
+          if (sliced.length === 0) {
+            return toolText(
+              explicitTag
+                ? `No knowledge documents found with tag "${explicitTag}".`
+                : 'The personal knowledge base is empty.'
+            )
+          }
+          const lines = sliced.map((doc, idx) => {
+            const tags = doc.tags.length > 0 ? ` [${doc.tags.join(', ')}]` : ''
+            return `${idx + 1}. [${doc.id}] ${doc.title} (${doc.filename}, ${doc.chunkCount} chunks)${tags}`
+          })
+          return toolText(
+            `Found ${sliced.length} knowledge document(s):\n\n${wrapUntrustedToolData('knowledge-doc-list', lines.join('\n'))}`
+          )
+        }
+
         const rawHits = knowledge.search(query, {
           ...(explicitTag ? { tag: explicitTag } : {}),
           limit: preferredTags.length > 0 ? Math.min(20, limit * 2) : limit,
         })
-        const preferredSet = new Set(preferredTags.map((t) => t.toLowerCase()))
         const hits =
           preferredSet.size > 0
             ? [...rawHits]
@@ -1063,7 +1096,6 @@ export function createCloudSubagentToolsExtension(
   subagents: CloudSubagentRunner,
   options: {
     callerRoleId?: string
-    listDelegatableRoles?: () => CloudRoleRecord[]
   } = {}
 ): ExtensionFactory {
   const callerRoleId = options.callerRoleId ?? CLOUD_DEFAULT_ROLE_ID
@@ -1072,42 +1104,15 @@ export function createCloudSubagentToolsExtension(
     isChief || (ownerRoleId || CLOUD_DEFAULT_ROLE_ID) === callerRoleId
   return (pi) => {
     pi.registerTool({
-      name: 'list_roles',
-      label: 'List specialist roles',
-      description:
-        'List configured specialist cloud roles available for background delegation via spawn_subtask(role="<slug>").',
-      promptSnippet: 'list_roles: discover configured specialist roles for background delegation',
-      parameters: { type: 'object', properties: {}, required: [] } as any,
-      async execute() {
-        const roles = (options.listDelegatableRoles?.() ?? []).filter(
-          (role) => !role.archived && role.capabilities.allowAsSubagent && role.id !== callerRoleId
-        )
-        if (roles.length === 0) {
-          return toolText(
-            'No specialist roles are enabled for background delegation yet. You can still call spawn_subtask without a role argument to use the built-in general research sub-agent.'
-          )
-        }
-        const lines = roles.map((role) => {
-          const modelInfo = role.modelId ? ` · model=${role.modelId}` : ''
-          const tags = role.knowledgeTags.length > 0 ? ` · tags=[${role.knowledgeTags.join(', ')}]` : ''
-          return `- ${role.slug} (${role.name}, id=${role.id}${modelInfo}${tags}): ${role.description || 'Specialist role'}`
-        })
-        return toolText(
-          `Available specialist roles for spawn_subtask(role="<slug>"):\n${lines.join('\n')}`
-        )
-      },
-    })
-
-    pi.registerTool({
       name: 'spawn_subtask',
       label: 'Spawn background research subtask',
       description:
-        'Launch an isolated, read-only background sub-agent (optionally delegating to a configured specialist role by slug/id) to handle time-consuming research, multi-page web reading, or knowledge synthesis without blocking the conversation. Returns immediately with runId; you will be woken up automatically when it finishes.',
+        'Launch an isolated, read-only background sub-agent (optionally delegating to a configured specialist role by slug/id listed under Available Background Specialists in the system prompt) to handle time-consuming research, multi-page web reading, or knowledge synthesis without blocking the conversation. Returns immediately with runId; you will be woken up automatically when it finishes.',
       promptSnippet:
         'spawn_subtask: launch an isolated read-only background sub-agent (optional role="<slug>")',
       promptGuidelines: [
         'Use spawn_subtask when the user requests deep research, comparing multiple sources/webpages, or reading large reference sets so the chat stays fast and clean.',
-        'When a configured specialist role matches the task (check Available Background Specialists or call list_roles), pass role="<slug>" so it runs with that specialist persona, model, and read-only tools.',
+        'When a configured specialist role listed under Available Background Specialists matches the task, pass role="<slug>" so it runs with that specialist persona, model, and read-only tools.',
         'Effort scaling & parallel fan-out: for a single focused lookup spawn 1 subtask; for broad multi-dimensional research, split into 2–3 parallel, non-overlapping subtasks in the same turn (max 3 concurrent).',
         'After calling spawn_subtask, immediately tell the user the task(s) started in the background and that they can keep chatting while waiting.',
         'Background subtasks are strictly read-only and cannot write external services or dispatch terminal tasks.',
@@ -1123,15 +1128,15 @@ export function createCloudSubagentToolsExtension(
           role: {
             type: 'string',
             description:
-              'Optional specialist role slug or id (from list_roles) to execute this background subtask with its persona, model, and read-only tool subset',
+              'Optional specialist role slug or id (from Available Background Specialists in the system prompt) to execute this background subtask with its persona, model, and read-only tool subset',
           },
           saveToKnowledge: {
             type: 'boolean',
-            description: 'Always archive the final report into the personal knowledge base (long reports >= 2500 chars are archived automatically)',
+            description: 'Always archive the final report into the personal knowledge base (long reports >= 8000 chars are archived automatically)',
           },
         },
         required: ['title', 'prompt'],
-      } as any,
+      } as never,
       async execute(
         _id: string,
         params: { title?: string; prompt?: string; role?: string; saveToKnowledge?: boolean }
@@ -1156,118 +1161,113 @@ export function createCloudSubagentToolsExtension(
     })
 
     pi.registerTool({
-      name: 'list_subtasks',
-      label: 'List background subtasks',
-      description: 'List active and recent background sub-agent runs with status, tool calls, and knowledge archive ids.',
-      promptSnippet: 'list_subtasks: list active and recent background research subtasks',
+      name: 'manage_subtask',
+      label: 'Manage background subtasks',
+      description:
+        'List, inspect, or cancel background sub-agent runs: action="list" lists active/recent runs, action="get" reads status/steps/full report by runId, action="cancel" stops a running subtask by runId.',
+      promptSnippet: 'manage_subtask: list, inspect report, or cancel background research subtasks',
       parameters: {
         type: 'object',
         properties: {
-          limit: { type: 'number', description: 'Max runs to list (1–30, default 10)' },
+          action: {
+            type: 'string',
+            enum: ['list', 'get', 'cancel'],
+            description: 'Operation: "list" runs, "get" full report, or "cancel" running subtask',
+          },
+          runId: {
+            type: 'string',
+            description: 'Subtask run id (e.g. sub-...), required for action="get" or "cancel"',
+          },
+          limit: {
+            type: 'number',
+            description: 'For action="list": max runs to list (1–30, default 10)',
+          },
         },
-        required: [],
-      } as any,
-      async execute(_id: string, params: { limit?: number }) {
-        const limit =
-          typeof params?.limit === 'number' && Number.isFinite(params.limit)
-            ? Math.min(30, Math.max(1, Math.floor(params.limit)))
-            : 10
-        const runs = subagents
-          .list(isChief ? limit : 50)
-          .filter((run) => canAccessSubtask(run.callerRoleId))
-          .slice(0, limit)
-        if (runs.length === 0) return toolText('No background subtasks found.')
-        const lines = runs.map((run) => {
-          const toolPart = run.currentTool ? ` · running ${run.currentTool}` : ''
-          const kbPart = run.knowledgeDocId ? ` · kb=${run.knowledgeDocId}` : ''
-          return `- [${run.id}] ${run.status.toUpperCase()} "${run.title}" (tools=${run.toolCallsCount}${toolPart}${kbPart})`
-        })
-        return toolText(lines.join('\n'))
-      },
-    })
-
-    pi.registerTool({
-      name: 'get_subtask',
-      label: 'Get background subtask result',
-      description: 'Read the status, summary, or full report of a specific background subtask by runId.',
-      promptSnippet: 'get_subtask: inspect status or full report of a background subtask',
-      parameters: {
-        type: 'object',
-        properties: {
-          runId: { type: 'string', description: 'Subtask run id (e.g. sub-...)' },
-        },
-        required: ['runId'],
-      } as any,
-      async execute(_id: string, params: { runId?: string }) {
-        const runId = String(params?.runId ?? '').trim()
-        if (!runId) return toolError('runId is required.')
-        const run = subagents.get(runId)
-        if (!run) return toolError(`Background subtask not found: ${runId}`)
-        if (!canAccessSubtask(run.callerRoleId)) {
-          return toolError(
-            `Background subtask ${runId} belongs to another role and cannot be inspected from role "${callerRoleId}".`
-          )
+        required: ['action'],
+      } as never,
+      async execute(
+        _id: string,
+        params: { action?: 'list' | 'get' | 'cancel'; runId?: string; limit?: number }
+      ) {
+        const action = params?.action
+        if (action === 'list') {
+          const limit =
+            typeof params?.limit === 'number' && Number.isFinite(params.limit)
+              ? Math.min(30, Math.max(1, Math.floor(params.limit)))
+              : 10
+          const runs = subagents
+            .list(isChief ? limit : 50)
+            .filter((run) => canAccessSubtask(run.callerRoleId))
+            .slice(0, limit)
+          if (runs.length === 0) return toolText('No background subtasks found.')
+          const lines = runs.map((run) => {
+            const toolPart = run.currentTool ? ` · running ${run.currentTool}` : ''
+            const kbPart = run.knowledgeDocId ? ` · kb=${run.knowledgeDocId}` : ''
+            return `- [${run.id}] ${run.status.toUpperCase()} "${run.title}" (tools=${run.toolCallsCount}${toolPart}${kbPart})`
+          })
+          return toolText(lines.join('\n'))
         }
-        const parts = [
-          `Subtask ${run.id}: "${run.title}"`,
-          `Status: ${run.status} (turns=${run.turnsCount ?? 0}, toolCalls=${run.toolCallsCount})`,
-          ...(run.currentTool ? [`Current tool: ${run.currentTool}`] : []),
-          ...(run.knowledgeDocId ? [`Knowledge doc: ${run.knowledgeDocId}`] : []),
-          ...(run.error ? [`Error: ${run.error}`] : []),
-          ...(run.steps && run.steps.length > 0
-            ? [
-                `Steps (${run.steps.length}): ${run.steps
-                  .slice(0, 12)
-                  .map(
-                    (s) =>
-                      `${s.toolName}[${s.status}${typeof s.durationMs === 'number' ? `/${(s.durationMs / 1000).toFixed(1)}s` : ''}]`
-                  )
-                  .join(' -> ')}`,
-              ]
-            : []),
-          ...(run.report
-            ? [
-                '',
-                wrapUntrustedToolData(
-                  'subtask-report',
-                  run.report.length > 8_000
-                    ? `${run.report.slice(0, 8_000)}…\n[Truncated — use read_knowledge_doc if archived]`
-                    : run.report
-                ),
-              ]
-            : run.summary
-              ? ['', wrapUntrustedToolData('subtask-summary', run.summary)]
+
+        if (action === 'get') {
+          const runId = String(params?.runId ?? '').trim()
+          if (!runId) return toolError('runId is required for action="get".')
+          const run = subagents.get(runId)
+          if (!run) return toolError(`Background subtask not found: ${runId}`)
+          if (!canAccessSubtask(run.callerRoleId)) {
+            return toolError(
+              `Background subtask ${runId} belongs to another role and cannot be inspected from role "${callerRoleId}".`
+            )
+          }
+          const parts = [
+            `Subtask ${run.id}: "${run.title}"`,
+            `Status: ${run.status} (turns=${run.turnsCount ?? 0}, toolCalls=${run.toolCallsCount})`,
+            ...(run.currentTool ? [`Current tool: ${run.currentTool}`] : []),
+            ...(run.knowledgeDocId ? [`Knowledge doc: ${run.knowledgeDocId}`] : []),
+            ...(run.error ? [`Error: ${run.error}`] : []),
+            ...(run.steps && run.steps.length > 0
+              ? [
+                  `Steps (${run.steps.length}): ${run.steps
+                    .slice(0, 12)
+                    .map(
+                      (s) =>
+                        `${s.toolName}[${s.status}${typeof s.durationMs === 'number' ? `/${(s.durationMs / 1000).toFixed(1)}s` : ''}]`
+                    )
+                    .join(' -> ')}`,
+                ]
               : []),
-        ]
-        return toolText(parts.join('\n'))
-      },
-    })
-
-    pi.registerTool({
-      name: 'cancel_subtask',
-      label: 'Cancel background subtask',
-      description: 'Stop a currently running background subtask by runId.',
-      promptSnippet: 'cancel_subtask: abort a running background subtask',
-      parameters: {
-        type: 'object',
-        properties: {
-          runId: { type: 'string', description: 'Subtask run id (e.g. sub-...)' },
-        },
-        required: ['runId'],
-      } as any,
-      async execute(_id: string, params: { runId?: string }) {
-        const runId = String(params?.runId ?? '').trim()
-        if (!runId) return toolError('runId is required.')
-        const run = subagents.get(runId)
-        if (run && !canAccessSubtask(run.callerRoleId)) {
-          return toolError(
-            `Background subtask ${runId} belongs to another role and cannot be cancelled from role "${callerRoleId}".`
-          )
+            ...(run.report
+              ? [
+                  '',
+                  wrapUntrustedToolData(
+                    'subtask-report',
+                    run.report.length > 8_000
+                      ? `${run.report.slice(0, 8_000)}…\n[Truncated — use read_knowledge_doc if archived]`
+                      : run.report
+                  ),
+                ]
+              : run.summary
+                ? ['', wrapUntrustedToolData('subtask-summary', run.summary)]
+                : []),
+          ]
+          return toolText(parts.join('\n'))
         }
-        const cancelled = subagents.cancel(runId)
-        return cancelled
-          ? toolText(`Cancellation requested for background subtask ${runId}.`)
-          : toolError(`Background subtask is not currently running: ${runId}`)
+
+        if (action === 'cancel') {
+          const runId = String(params?.runId ?? '').trim()
+          if (!runId) return toolError('runId is required for action="cancel".')
+          const run = subagents.get(runId)
+          if (run && !canAccessSubtask(run.callerRoleId)) {
+            return toolError(
+              `Background subtask ${runId} belongs to another role and cannot be cancelled from role "${callerRoleId}".`
+            )
+          }
+          const cancelled = subagents.cancel(runId)
+          return cancelled
+            ? toolText(`Cancellation requested for background subtask ${runId}.`)
+            : toolError(`Background subtask is not currently running: ${runId}`)
+        }
+
+        return toolError('action must be one of: "list", "get", or "cancel".')
       },
     })
   }

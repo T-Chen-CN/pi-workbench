@@ -1123,6 +1123,13 @@ interface PreparedStatements {
   listMemories: SqliteStatementSync
   getMemory: SqliteStatementSync
   countMemories: SqliteStatementSync
+  countProtectedMemoriesGlobal: SqliteStatementSync
+  countProtectedMemoriesByRole: SqliteStatementSync
+  countProtectedMemoriesAll: SqliteStatementSync
+  pruneOverflowMemoriesGlobal: SqliteStatementSync
+  pruneOverflowMemoriesByRole: SqliteStatementSync
+  pruneOverflowMemoriesAll: SqliteStatementSync
+  hasAutoMemoryUpdatedAfter: SqliteStatementSync
   upsertMemory: SqliteStatementSync
   deleteMemory: SqliteStatementSync
   deleteMemoriesByRole: SqliteStatementSync
@@ -1223,7 +1230,8 @@ interface PreparedStatements {
 
   listProactiveLogs: SqliteStatementSync
   insertProactiveLog: SqliteStatementSync
-  pruneProactiveLogs: SqliteStatementSync
+  pruneProactiveSentLogs: SqliteStatementSync
+  pruneProactiveOtherLogs: SqliteStatementSync
   countProactiveSentSince: SqliteStatementSync
   listRecentProactiveSent: SqliteStatementSync
   deleteProactiveLogsByRole: SqliteStatementSync
@@ -1368,6 +1376,27 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'SELECT id, kind, content, tags_json, source, pinned, role_id, event_at, expires_at, salience, created_at, updated_at FROM memories WHERE id = ?'
     ),
     countMemories: db.prepare('SELECT COUNT(*) AS cnt FROM memories'),
+    countProtectedMemoriesGlobal: db.prepare(
+      "SELECT COUNT(*) AS cnt FROM memories WHERE role_id IS NULL AND (pinned = 1 OR source = 'manual')"
+    ),
+    countProtectedMemoriesByRole: db.prepare(
+      "SELECT COUNT(*) AS cnt FROM memories WHERE role_id = ? AND (pinned = 1 OR source = 'manual')"
+    ),
+    countProtectedMemoriesAll: db.prepare(
+      "SELECT COUNT(*) AS cnt FROM memories WHERE pinned = 1 OR source = 'manual'"
+    ),
+    pruneOverflowMemoriesGlobal: db.prepare(
+      "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE role_id IS NULL AND pinned = 0 AND source != 'manual' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)"
+    ),
+    pruneOverflowMemoriesByRole: db.prepare(
+      "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE role_id = ? AND pinned = 0 AND source != 'manual' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)"
+    ),
+    pruneOverflowMemoriesAll: db.prepare(
+      "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE pinned = 0 AND source != 'manual' ORDER BY updated_at DESC LIMIT -1 OFFSET ?)"
+    ),
+    hasAutoMemoryUpdatedAfter: db.prepare(
+      "SELECT 1 AS hit FROM memories WHERE source = 'auto' AND pinned = 0 AND updated_at > ? LIMIT 1"
+    ),
     upsertMemory: db.prepare(
       'INSERT INTO memories (id, kind, content, tags_json, source, pinned, role_id, event_at, expires_at, salience, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content, tags_json = excluded.tags_json, source = excluded.source, pinned = excluded.pinned, role_id = excluded.role_id, event_at = excluded.event_at, expires_at = excluded.expires_at, salience = excluded.salience, created_at = excluded.created_at, updated_at = excluded.updated_at'
     ),
@@ -1605,8 +1634,11 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     insertProactiveLog: db.prepare(
       'INSERT INTO proactive_logs (id, role_id, at, status, trigger, reason, preview) VALUES (?, ?, ?, ?, ?, ?, ?)'
     ),
-    pruneProactiveLogs: db.prepare(
-      'DELETE FROM proactive_logs WHERE role_id = ? AND id NOT IN (SELECT id FROM proactive_logs WHERE role_id = ? ORDER BY at DESC LIMIT ?)'
+    pruneProactiveSentLogs: db.prepare(
+      "DELETE FROM proactive_logs WHERE role_id = ? AND status = 'sent' AND id NOT IN (SELECT id FROM proactive_logs WHERE role_id = ? AND status = 'sent' ORDER BY at DESC LIMIT ?)"
+    ),
+    pruneProactiveOtherLogs: db.prepare(
+      "DELETE FROM proactive_logs WHERE role_id = ? AND status != 'sent' AND id NOT IN (SELECT id FROM proactive_logs WHERE role_id = ? AND status != 'sent' ORDER BY at DESC LIMIT ?)"
     ),
     countProactiveSentSince: db.prepare(
       "SELECT COUNT(*) AS cnt FROM proactive_logs WHERE role_id = ? AND status = 'sent' AND at >= ?"
@@ -3516,6 +3548,79 @@ export class CloudStore {
     })
   }
 
+  /**
+   * 增量事务写入记忆并按作用域与全局总上限裁剪溢出非置顶自动/梦境条目（绝不整表 DELETE + 全量重插）。
+   */
+  applyMemoryDelta(delta: {
+    upserts?: readonly CloudMemoryItem[]
+    deleteIds?: readonly string[]
+    touchedScopes?: ReadonlyArray<string | null>
+    maxPerScope: number
+    maxTotal: number
+  }): void {
+    const upserts = delta.upserts ?? []
+    const deleteIds = delta.deleteIds ?? []
+    if (upserts.length === 0 && deleteIds.length === 0) return
+
+    this.runTransaction(() => {
+      for (const id of deleteIds) {
+        this.stmts.deleteMemoryEmbedding.run(id)
+        this.stmts.deleteMemory.run(id)
+      }
+      for (const item of upserts) {
+        this.stmts.upsertMemory.run(
+          item.id,
+          item.kind,
+          item.content,
+          JSON.stringify(item.tags),
+          item.source,
+          item.pinned ? 1 : 0,
+          item.roleId ?? null,
+          item.eventAt ?? null,
+          item.expiresAt ?? null,
+          typeof item.salience === 'number' && Number.isFinite(item.salience) ? item.salience : 1.0,
+          item.createdAt,
+          item.updatedAt
+        )
+      }
+
+      let pruned = 0
+      if (upserts.length > 0) {
+        const scopes = new Set<string | null>(
+          delta.touchedScopes ?? upserts.map((item) => item.roleId ?? null)
+        )
+        for (const scope of scopes) {
+          if (scope === null) {
+            const row = this.stmts.countProtectedMemoriesGlobal.get() as { cnt?: number } | undefined
+            const room = Math.max(0, delta.maxPerScope - Number(row?.cnt ?? 0))
+            const info = this.stmts.pruneOverflowMemoriesGlobal.run(room)
+            pruned += Number(info.changes ?? 0)
+          } else {
+            const row = this.stmts.countProtectedMemoriesByRole.get(scope) as { cnt?: number } | undefined
+            const room = Math.max(0, delta.maxPerScope - Number(row?.cnt ?? 0))
+            const info = this.stmts.pruneOverflowMemoriesByRole.run(scope, room)
+            pruned += Number(info.changes ?? 0)
+          }
+        }
+        if (this.countMemories() > delta.maxTotal) {
+          const row = this.stmts.countProtectedMemoriesAll.get() as { cnt?: number } | undefined
+          const room = Math.max(0, delta.maxTotal - Number(row?.cnt ?? 0))
+          const info = this.stmts.pruneOverflowMemoriesAll.run(room)
+          pruned += Number(info.changes ?? 0)
+        }
+      }
+
+      if (pruned > 0) {
+        this.stmts.pruneOrphanMemoryEmbeddings.run()
+      }
+    })
+  }
+
+  hasAutoMemoryUpdatedAfter(sinceMs: number): boolean {
+    if (this.closed) return false
+    return this.stmts.hasAutoMemoryUpdatedAfter.get(sinceMs) !== undefined
+  }
+
   deleteMemoryRow(id: string): boolean {
     return this.runTransaction(() => {
       this.stmts.deleteMemoryEmbedding.run(id)
@@ -4354,7 +4459,12 @@ export class CloudStore {
         log.reason.slice(0, 300),
         log.preview ? log.preview.slice(0, 200) : null
       )
-      this.stmts.pruneProactiveLogs.run(log.roleId, log.roleId, MAX_PROACTIVE_LOGS_PER_ROLE)
+      // sent 与非 sent 分桶裁剪，防止高频 suppressed/skipped 心跳挤掉 sent 记录并破坏无回复退避护栏
+      if (log.status === 'sent') {
+        this.stmts.pruneProactiveSentLogs.run(log.roleId, log.roleId, MAX_PROACTIVE_LOGS_PER_ROLE)
+      } else {
+        this.stmts.pruneProactiveOtherLogs.run(log.roleId, log.roleId, MAX_PROACTIVE_LOGS_PER_ROLE)
+      }
     })
   }
 
