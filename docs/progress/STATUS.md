@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role + 陪伴模式 + 技能全生命周期管理与受控云端 Bash：Node 24 `node:sqlite` (WAL) v14 关系化索引 + 18 个内置工具（沙盒 `read`/`edit`/`write` + 脱敏受控 `bash` + 聚合管理）+ 按角色 `disabledSkillIds` 技能剔除与显式运行时重启 + 静态/易变双层 Prompt Cache 注入 + 陪伴 Living State/主动关怀/受控日记闭环 + `@pi-workbench/cloud-ui` 单源协议复导出**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role + 陪伴模式 + 技能管理与 P0–P3 全面加固：Node 24 `node:sqlite` (WAL) v15 关系化与热路径索引 + Pi SDK 原生 `bash`（按角色 `capabilities.bash` 开关控制与 Sub-Agent 交集继承）+ 24K 上下文预算与 3K 易变层保底 + 定时任务连续失败自动暂停与所属角色主动汇报 + 7 天附件/语音缓存清理 + 桌面端高危附件 Agent 初检放行 + 终端工单 `utilityProcess` 进程隔离 + 双端共享 `CloudChatPane` 与服务端/IPC 模块化拆分**；剩余仅 P2（`P-02` 云端 OAuth、`C-08` 主动关怀 `skip` 冷却与跨角色错峰） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Agent P0–P3 全面优化与深度加固（2026-12-03）**：8 阶段全栈收口——① 彻底移除定制受控 `bash-tool.ts`，主会话与 Sub-Agent 统一改用 Pi SDK 原生 `bash`（按角色 `capabilities.bash` 开关与 `caller ∩ target` 交集控制，`sanitizeAgentShellEnv` 清洗敏感环境）；② SQLite 升级至 Schema v15（`tasks.work_unit_id/dispatched_at`、`attachments.role_id`、`schedules.consecutive_failures`、`tool_approval_policies.server_id` 及热路径索引）、`pi-cloud.service` V8 堆帽收紧至 `640M`、`backup.sh` 排除 `./models` 与 `./voice-cache`、已用附件 7 天自动清理 + 删角色级联清附件、`voice-cache/` 7 天/200 MiB LRU 清理；③ 上下文总预算抬升至 24K tokens（3K 易变层保底）、定时任务连续失败默认 5 次自动暂停熔断并唤醒创建角色主动汇报、主动关怀锁屏推送脱敏通用化、桌面端受信任源音频录制放行与高危附件拦截交由活跃云端 Agent 初检；④ 终端 `task-guard` fail-closed 强化、派发/心跳/收口修复与 `CloudTaskRunner` 迁入独立 Electron `utilityProcess`（`task-agent-worker.ts` / `task-agent-client.ts`，安全凭证 RPC + 崩溃自动 `interrupted` 与自愈）；⑤ 前端/音频/PWA 修复与补齐 UI（角色级语音覆写、主动关怀审计与手动检查面板、音频手动重转写、API Key 清空按钮、第 5 反应 `bookmark`、Web Toast 与乐观气泡、有界 Audio LRU 缓存）；⑥ 双端共享 `CloudChatPane`/`CloudChatMessageRow` 去重 ~1,000 行，以及 `store.ts`/`routes.ts`/`main.ts`/`cloud-session.ts`/`electron/ipc/cloud.ts` 模块化拆解；主动关怀 `skip` 冷却与跨角色错峰登记至 `BACKLOG`（`C-08`）。
 
 - **Cloud Agent Skills 全生命周期管理与受控云端 Bash（2026-12-02）**：零新增 npm 依赖、零新增 SQLite 表——① 文件系统唯一真相源的 `CloudSkillService`（支持只读 `bundled`/`agent` 与可读写 `${dataDir}/skills`，在线创建/编辑 `SKILL.md` 及附属文本/脚本文件，复用 `pi-bridge/documents` `ZipArchive` 支持 ≤1 MiB `.zip` 技能包导入与越界/软链/Zip Bomb 防护）；② 显式运行时重启机制：技能变更仅递增 `skillsRevision` 标脏，双端共享 `CloudSkillsManager` 展示警告条与「重启 Agent 运行时」按钮（`POST /v1/runtime/restart` + `cloud:runtime:restart` IPC），忙时返回 `409 Conflict`、空闲时平滑重建并广播通知；③ 按角色剔除清单 `disabledSkillIds`（默认全选、取消勾选剔除、下一轮免重启生效）与陪伴模式一等技能支持（`before_agent_start` 实时过滤并向陪伴 `staticPrompt` 注入 `<available_skills>`，`read-guard` 放开附属脚本扩展名）；④ 受控脱敏云端 `bash` 工具（白名单清洗剥离 `PI_CLOUD_*` 与密钥、固定 `${dataDir}/workspace`、超时与进程树清理、64 KiB 截断与脱敏；助理角色默认开启、陪伴角色默认关闭可手开）；⑤ 后台 Sub-Agent 自动继承目标角色 Skills（配 `skillsOnly` 沙盒 `read`）与 `caller ∩ target` 交集 `bash` 能力。
 
@@ -67,4 +69,4 @@
 ---
 
 **维护者**: Pi Workbench Team
-**最后更新**: 2026-12-01（0.12.4 发版）
+**最后更新**: 2026-12-03（Cloud Agent P0–P3 全面加固）

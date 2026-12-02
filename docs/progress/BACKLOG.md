@@ -25,6 +25,7 @@
 | P-03 | 供应商预设的真实凭证手工验收（发布前必做） | P1 | ⬜ 未做（清单见 [provider-presets §11.2](../architecture/provider-presets.md)）：8 家 × api_key 各一次；4 条 OAuth（含验证 `openai` 粘贴回调 `client_id` 换 token 与各家订阅策略）；下调上下文/输出上限在**轮次边界**生效且不打断；换模型档位自动降级；会话模型回落不弹提示；云端配置页 Key 只回掩码 |
 | S-01 | 工作区级 `.pi/extensions` / `.pi/settings.json` 显式信任机制 | P2 | ⬜ 未做：阶段 0 已默认以 `projectTrusted: false` + `noExtensions: true` 封堵打开不可信仓库即执行扩展的 RCE 风险；后续按需评估是否增加类似 VS Code Workspace Trust 的按工作区显式弹窗授权与持久化信任开关 |
 | D-02 | 托管工作树存放位置（仓库内 `.pi-workbench/worktrees/` vs 仓库外独立缓存目录） | P2 | ⬜ 待单独讨论：暂保持 `.pi-workbench/worktrees/` 不变（兼顾项目所在盘空间与直观查找）；后续按需评估是否开放目录选项 |
+| C-08 | 陪伴模式主动关怀 `skip` 冷却退避与跨角色发送间隔 | P2 | ⬜ 未做（2026-12-03 延后至待办）：评估主动关怀判定 `skipped` 后的冷却策略与多陪伴角色之间的跨角色错峰发送间隔，避免短时间重复触发或连环推送 |
 | V-01 | macOS 手动验收（universal dmg） | 发布前 | ⬜ 未做 |
 | V-02 | Linux 手动验收（AppImage） | 发布前 | ⬜ 未做 |
 
@@ -79,4 +80,4 @@
 ---
 
 **维护者**: Pi Workbench Team
-**最后更新**: 2026-12-01
+**最后更新**: 2026-12-03
