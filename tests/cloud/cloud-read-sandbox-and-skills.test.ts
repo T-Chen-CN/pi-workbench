@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -292,9 +293,12 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     expect(assistantSkillNames).toContain('daily-journal')
 
     // 陪伴角色：通过 skillsOverride 仅保留用户目录 Skills，排除内置工程类 Skills
-    const norm = (p: string) =>
-      process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p)
-    const userSkillsReal = norm(await fs.realpath(userSkillsDir))
+    // 两侧必须统一做 realpath，避免 macOS（/var → /private/var）与 Windows 8.3 短路径（RUNNER~1）失配
+    const normReal = (p: string) => {
+      const resolved = realpathSync(p)
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const userSkillsReal = normReal(userSkillsDir)
     const companionLoader = new DefaultResourceLoader({
       cwd: workspaceDir,
       agentDir,
@@ -303,7 +307,7 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
       additionalSkillPaths: [bundledSkillsDir, userSkillsDir],
       skillsOverride: (base) => ({
         skills: base.skills.filter((skill) => {
-          const rel = path.relative(userSkillsReal, norm(skill.filePath))
+          const rel = path.relative(userSkillsReal, normReal(skill.filePath))
           return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
         }),
         diagnostics: base.diagnostics,
