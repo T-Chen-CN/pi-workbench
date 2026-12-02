@@ -239,6 +239,8 @@ export interface AgentConfig {
   mcpOutputRedactor?: (text: string) => string
   /** MCP stdio 服务器未指定 cwd 时的默认工作目录（缺省为 workspaceDir） */
   mcpCwd?: string
+  /** 可选自定义基础系统提示词（传入时替换 Pi SDK 默认编码助手基础提示词，供云端个人助理瘦身使用） */
+  systemPrompt?: string
 }
 
 export interface SessionSummary {

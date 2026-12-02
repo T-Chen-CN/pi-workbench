@@ -189,11 +189,22 @@ export async function extractDocumentTextFromBuffer(
     throw new DocumentError(`不支持的二进制文件格式：${filename}`, 'unsupported')
   }
 
-  const rawText = bytes.toString('utf-8').replace(/^\uFEFF/, '')
+  // 大纯文本文件（如 15MB 日志）先按估算字节上限切片再 UTF-8 解码，避免分配超大中间字符串
+  const maxDecodeBytes = Math.min(bytes.length, Math.max(4096, maxChars * 4 + 64))
+  let sliceEnd = maxDecodeBytes
+  if (sliceEnd < bytes.length) {
+    // 避免把末尾多字节 UTF-8 字符从中间腰斩（回退连续字节 10xxxxxx 及截断起始字节）
+    let tail = sliceEnd
+    while (tail > 0 && (bytes[tail - 1] & 0xc0) === 0x80) tail -= 1
+    if (tail > 0 && (bytes[tail - 1] & 0x80) !== 0) tail -= 1
+    if (tail > 0) sliceEnd = tail
+  }
+  const sliced = sliceEnd < bytes.length ? bytes.subarray(0, sliceEnd) : bytes
+  const rawText = sliced.toString('utf-8').replace(/^\uFEFF/, '')
   const clipped = truncateText(rawText.trim(), maxChars)
   return {
     format: 'text',
     text: clipped.text,
-    truncated: clipped.truncated,
+    truncated: clipped.truncated || sliceEnd < bytes.length,
   }
 }

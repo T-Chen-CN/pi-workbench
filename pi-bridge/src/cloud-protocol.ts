@@ -17,6 +17,7 @@ export {
   CLOUD_COMPANION_CONTEXT_MAX_TOKENS,
   CLOUD_DOC_BUDGETS,
   CLOUD_MEMORY_CONTEXT_MAX_TOKENS,
+  CLOUD_VOLATILE_MEMORY_RESERVE_TOKENS,
   clipTextToTokenBudget,
   estimateCloudPromptTokens,
   evaluateCloudDocBudget,
@@ -248,7 +249,98 @@ export function normalizeCloudRoleCompanionConfig(
   }
 }
 
-/** 将陪伴模式回复按 `<<SPLIT>>` 切分为连续短气泡；流式态隐藏尾部未闭合分隔符前缀防止闪屏 */
+/** 扫描文本中不在 Markdown 围栏/行内代码内的 `<<SPLIT>>` 分隔位置（忽略大小写） */
+function findCompanionSplitSpans(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = []
+  const marker = CLOUD_COMPANION_BUBBLE_SPLIT_MARKER
+  const markerLen = marker.length
+  const upper = text.toUpperCase()
+  let inFence = false
+  let fenceChar = ''
+  let fenceLen = 0
+  let inlineTicks = 0
+  let lineStart = true
+
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i]
+
+    if (ch === '\n' || ch === '\r') {
+      lineStart = true
+      i += 1
+      continue
+    }
+
+    if (lineStart && inlineTicks === 0) {
+      let j = i
+      while (j < text.length && text[j] === ' ' && j - i < 3) j += 1
+      const c = text[j]
+      if (c === '`' || c === '~') {
+        let k = j
+        while (k < text.length && text[k] === c) k += 1
+        const run = k - j
+        if (run >= 3) {
+          if (!inFence) {
+            inFence = true
+            fenceChar = c
+            fenceLen = run
+          } else if (c === fenceChar && run >= fenceLen) {
+            let tail = k
+            while (tail < text.length && (text[tail] === ' ' || text[tail] === '\t')) tail += 1
+            if (tail >= text.length || text[tail] === '\n' || text[tail] === '\r') {
+              inFence = false
+              fenceChar = ''
+              fenceLen = 0
+            }
+          }
+          lineStart = false
+          i = k
+          continue
+        }
+      }
+      if (ch !== ' ' && ch !== '\t') lineStart = false
+    } else if (ch !== ' ' && ch !== '\t') {
+      lineStart = false
+    }
+
+    if (inFence) {
+      i += 1
+      continue
+    }
+
+    if (ch === '`') {
+      let k = i
+      while (k < text.length && text[k] === '`') k += 1
+      const run = k - i
+      if (inlineTicks === 0) {
+        inlineTicks = run
+      } else if (inlineTicks === run) {
+        inlineTicks = 0
+      }
+      i = k
+      continue
+    }
+
+    if (
+      inlineTicks === 0 &&
+      i + markerLen <= text.length &&
+      upper.startsWith(marker, i)
+    ) {
+      let start = i
+      while (start > 0 && /\s/.test(text[start - 1])) start -= 1
+      let end = i + markerLen
+      while (end < text.length && /\s/.test(text[end])) end += 1
+      spans.push({ start, end })
+      i = end
+      continue
+    }
+
+    i += 1
+  }
+
+  return spans
+}
+
+/** 将陪伴模式回复按 `<<SPLIT>>` 切分为连续短气泡；代码块内不拆分，流式态隐藏尾部未闭合 `<<...` 前缀防闪屏 */
 export function splitCompanionReplyBubbles(
   rawText: string,
   options?: { streaming?: boolean }
@@ -257,25 +349,46 @@ export function splitCompanionReplyBubbles(
   if (options?.streaming && text.length > 0) {
     const marker = CLOUD_COMPANION_BUBBLE_SPLIT_MARKER
     const upper = text.toUpperCase()
-    for (let len = marker.length - 1; len >= 1; len -= 1) {
+    // 仅在尾部至少匹配 `<<`（len >= 2）时暂抑，避免普通单个 `<` 在流式首字触发空数组导致 StreamdownView 重挂载
+    for (let len = marker.length - 1; len >= 2; len -= 1) {
       if (upper.endsWith(marker.slice(0, len))) {
         text = text.slice(0, -len)
         break
       }
     }
   }
-  const parts = text
-    .split(/\s*<<SPLIT>>\s*/gi)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0)
+  const spans = findCompanionSplitSpans(text)
+  if (spans.length === 0) {
+    const trimmed = text.trim()
+    return trimmed ? [trimmed] : []
+  }
+  const parts: string[] = []
+  let cursor = 0
+  for (const span of spans) {
+    const seg = text.slice(cursor, span.start).trim()
+    if (seg.length > 0) parts.push(seg)
+    cursor = span.end
+  }
+  const tail = text.slice(cursor).trim()
+  if (tail.length > 0) parts.push(tail)
   if (parts.length > 0) return parts
   const fallback = text.trim()
   return fallback ? [fallback] : []
 }
 
-/** 清理回复中的 `<<SPLIT>>` 标记为自然段落（用于预览摘要与 Markdown 导出） */
+/** 清理回复中的 `<<SPLIT>>` 标记为自然段落（代码块内保持原样；用于预览摘要、历史搜索与 Markdown 导出） */
 export function stripCompanionSplitMarkers(rawText: string): string {
-  return rawText.replace(/\s*<<SPLIT>>\s*/gi, '\n\n').trim()
+  const spans = findCompanionSplitSpans(rawText)
+  if (spans.length === 0) return rawText.trim()
+  let out = ''
+  let cursor = 0
+  for (const span of spans) {
+    out += rawText.slice(cursor, span.start)
+    out += '\n\n'
+    cursor = span.end
+  }
+  out += rawText.slice(cursor)
+  return out.trim()
 }
 
 /** 标准 Skill 目录/标识符校验（对齐 agentskills.io：小写字母/数字/连字符，≤64 字符，不以连字符起止） */
@@ -698,14 +811,22 @@ const cloudTaskTestsSchema = z.object({
   excerpt: z.string().max(16_000).optional(),
 })
 
+/** 终端上行工单各文本字段的协议字符上限（设备侧裁剪与服务端 Zod 共用单一真相源） */
+export const CLOUD_TASK_SUMMARY_MAX_CHARS = 32_000
+export const CLOUD_TASK_NOTES_MAX_CHARS = 8_000
+export const CLOUD_TASK_ERROR_MAX_CHARS = 8_000
+export const CLOUD_TASK_MILESTONE_MAX_CHARS = 8_000
+export const CLOUD_TASK_QUESTION_MAX_CHARS = 100_000
+export const CLOUD_TASK_INTERRUPTED_REASON_MAX_CHARS = 2_000
+
 const cloudTaskResultSchema = z.object({
-  summary: z.string().max(32_000),
+  summary: z.string().max(CLOUD_TASK_SUMMARY_MAX_CHARS),
   changedFiles: z.array(cloudChangedFileSchema).max(2_000),
   tests: cloudTaskTestsSchema.optional(),
   diff: cloudTaskDiffSchema.optional(),
   branch: z.string().max(256).optional(),
   commit: z.string().max(128).optional(),
-  notes: z.string().max(8_000).optional(),
+  notes: z.string().max(CLOUD_TASK_NOTES_MAX_CHARS).optional(),
   secretHits: z.array(cloudSecretHitSchema).max(2_000).optional(),
   worktreeClean: z.boolean().optional(),
 })
@@ -1360,7 +1481,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       taskId: idStr,
       milestone: z.object({
         kind: z.enum(['accepted', 'first-change', 'tests-done', 'progress', 'uncommitted']),
-        text: z.string().max(8_000),
+        text: z.string().max(CLOUD_TASK_MILESTONE_MAX_CHARS),
         at: finiteNum,
         changedFiles: z.array(cloudChangedFileSchema).max(2_000).optional(),
       }),
@@ -1372,7 +1493,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       type: z.literal('task_question'),
       taskId: idStr,
       questionId: idStr,
-      text: z.string().max(100_000),
+      text: z.string().max(CLOUD_TASK_QUESTION_MAX_CHARS),
       at: finiteNum,
     })
     .loose(),
@@ -1408,7 +1529,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       v: versionField,
       type: z.literal('task_failed'),
       taskId: idStr,
-      error: z.string().max(8_000),
+      error: z.string().max(CLOUD_TASK_ERROR_MAX_CHARS),
       changedFiles: z.array(cloudChangedFileSchema).max(2_000).optional(),
       secretHits: z.array(cloudSecretHitSchema).max(2_000).optional(),
       worktreeClean: z.boolean().optional(),
@@ -1420,7 +1541,7 @@ export const deviceToServerFrameSchema = z.discriminatedUnion('type', [
       v: versionField,
       type: z.literal('task_interrupted'),
       taskId: idStr,
-      reason: z.string().max(2_000),
+      reason: z.string().max(CLOUD_TASK_INTERRUPTED_REASON_MAX_CHARS),
       worktreeClean: z.boolean().optional(),
       at: finiteNum,
     })
@@ -1484,7 +1605,15 @@ export const serverToClientFrameSchema = z.discriminatedUnion('type', [
 
 /** 服务端 → 设备端下行帧运行时 Zod Schema */
 export const serverToDeviceFrameSchema = z.discriminatedUnion('type', [
-  z.object({ v: versionField, type: z.literal('ack'), seq: nonNegInt }).loose(),
+  z
+    .object({
+      v: versionField,
+      type: z.literal('ack'),
+      seq: nonNegInt,
+      bootId: idStr.optional(),
+      capabilities: z.array(z.string().max(64)).max(64).optional(),
+    })
+    .loose(),
   z
     .object({
       v: versionField,
@@ -2323,7 +2452,7 @@ export type DeviceToServerFrame =
   | ({ type: 'ping'; at: number } & FrameBase)
 
 export type ServerToDeviceFrame =
-  | ({ type: 'ack'; seq: number } & FrameBase)
+  | ({ type: 'ack'; seq: number; bootId?: string; capabilities?: string[] } & FrameBase)
   | ({ type: 'task'; seq: number; task: CloudTaskSnapshot } & FrameBase)
   | ({ type: 'task_cancel'; seq: number; taskId: string; reason: string } & FrameBase)
   | ({ type: 'task_answer'; seq?: number; taskId: string; questionId: string; text: string; at: number } & FrameBase)

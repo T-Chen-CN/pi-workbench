@@ -170,6 +170,10 @@ export function buildAgentWebSearchConfig(
       defaultMode: 'readable',
       allowedModes: ['readable', 'raw', 'answer'],
     }
+    base.ssrf = {
+      allowRanges: [],
+      trustEnvProxy: false,
+    }
   }
   if (!config.provider) return base
   const spec = getWebSearchProvider(config.provider)

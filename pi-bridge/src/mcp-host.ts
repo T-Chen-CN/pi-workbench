@@ -466,6 +466,10 @@ export class McpClientHost {
     }
 
     const enabledServers = servers.filter((server) => server.enabled)
+    const connectedByServer = new Map<
+      string,
+      { server: McpServerConfig; connection: ActiveConnection; tools: McpToolInfo[] }
+    >()
     await Promise.all(
       enabledServers.map(async (server) => {
         try {
@@ -480,42 +484,7 @@ export class McpClientHost {
             )
             return
           }
-          this.connections.set(server.id, connection)
-          const timeoutMs = server.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
-          const resolvedTools: McpToolInfo[] = []
-          for (const rawInfo of tools) {
-            let info = rawInfo
-            if (this.toolLookup.has(info.qualifiedName)) {
-              const disambiguated = mcpDisambiguatedToolName(server.id, info.name)
-              this.logger.warn(
-                `[MCP Host] Qualified tool name collision for "${info.qualifiedName}" (server="${server.id}", tool="${info.name}"); renaming to "${disambiguated}"`
-              )
-              info = { ...info, qualifiedName: disambiguated }
-            }
-            if (this.toolLookup.has(info.qualifiedName)) {
-              this.logger.warn(
-                `[MCP Host] Skipping duplicate MCP tool "${info.qualifiedName}" from server "${server.id}"`
-              )
-              continue
-            }
-            resolvedTools.push(info)
-            this.toolLookup.set(info.qualifiedName, {
-              serverId: server.id,
-              toolName: info.name,
-              info,
-              timeoutMs,
-            })
-          }
-          this.statuses.set(
-            server.id,
-            this.buildBaseStatus(server, 'connected', {
-              tools: resolvedTools,
-              checkedAt: Date.now(),
-            })
-          )
-          this.logger.info(
-            `[MCP Host] Connected server "${server.id}" (${server.transport}) with ${resolvedTools.length} tool(s)`
-          )
+          connectedByServer.set(server.id, { server, connection, tools })
         } catch (error) {
           if (this.disposed || this.generation !== syncGen) return
           const message = this.redactText(errorMessageOf(error))
@@ -531,6 +500,59 @@ export class McpClientHost {
         }
       })
     )
+
+    // 按 server.id 与 tool.name 确定性排序写入 toolLookup，确保 Prompt Cache 前缀稳定且重名消歧一致
+    const orderedConnected = [...connectedByServer.values()].sort((a, b) =>
+      a.server.id.localeCompare(b.server.id)
+    )
+    for (const { server, connection, tools } of orderedConnected) {
+      if (this.disposed || this.generation !== syncGen) {
+        await closeClientAndTransport(
+          connection.client,
+          connection.transport,
+          connection.unregisterPid,
+          this.logger
+        )
+        continue
+      }
+      this.connections.set(server.id, connection)
+      const timeoutMs = server.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
+      const sortedTools = [...tools].sort((a, b) => a.name.localeCompare(b.name))
+      const resolvedTools: McpToolInfo[] = []
+      for (const rawInfo of sortedTools) {
+        let info = rawInfo
+        if (this.toolLookup.has(info.qualifiedName)) {
+          const disambiguated = mcpDisambiguatedToolName(server.id, info.name)
+          this.logger.warn(
+            `[MCP Host] Qualified tool name collision for "${info.qualifiedName}" (server="${server.id}", tool="${info.name}"); renaming to "${disambiguated}"`
+          )
+          info = { ...info, qualifiedName: disambiguated }
+        }
+        if (this.toolLookup.has(info.qualifiedName)) {
+          this.logger.warn(
+            `[MCP Host] Skipping duplicate MCP tool "${info.qualifiedName}" from server "${server.id}"`
+          )
+          continue
+        }
+        resolvedTools.push(info)
+        this.toolLookup.set(info.qualifiedName, {
+          serverId: server.id,
+          toolName: info.name,
+          info,
+          timeoutMs,
+        })
+      }
+      this.statuses.set(
+        server.id,
+        this.buildBaseStatus(server, 'connected', {
+          tools: resolvedTools,
+          checkedAt: Date.now(),
+        })
+      )
+      this.logger.info(
+        `[MCP Host] Connected server "${server.id}" (${server.transport}) with ${resolvedTools.length} tool(s)`
+      )
+    }
 
     return this.getStatuses()
   }

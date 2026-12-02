@@ -30,10 +30,13 @@ export const CLOUD_DOC_BUDGETS: Readonly<Record<CloudDocBudgetKey, CloudDocBudge
 }
 
 /** 助理模式整块记忆/文档上下文默认总注入上限（估算 Token） */
-export const CLOUD_MEMORY_CONTEXT_MAX_TOKENS = 12_000
+export const CLOUD_MEMORY_CONTEXT_MAX_TOKENS = 24_000
 
 /** 陪伴模式纯净系统提示默认总注入上限（估算 Token） */
-export const CLOUD_COMPANION_CONTEXT_MAX_TOKENS = 14_000
+export const CLOUD_COMPANION_CONTEXT_MAX_TOKENS = 24_000
+
+/** 为动态记忆（置顶 / 边界 / 相关召回）预留的保底预算（估算 Token），防止超长静态文档挤空记忆 */
+export const CLOUD_VOLATILE_MEMORY_RESERVE_TOKENS = 3_000
 
 /** 随模型上下文窗口动态保护总注入预算（128K+ 模型取满默认值，16K/32K 小窗口按 25% 缩放） */
 export function resolveEffectiveContextTokenBudget(

@@ -9,9 +9,14 @@ import { CLOUD_PROTOCOL_VERSION as RENDERER_PROTOCOL_VERSION } from '../../src/t
 import { describe, expect, it } from 'vitest'
 import {
   CLIENT_TO_SERVER_TYPES,
+  CLOUD_COMPANION_CONTEXT_MAX_TOKENS,
+  CLOUD_MEMORY_CONTEXT_MAX_TOKENS,
   CLOUD_PROTOCOL_VERSION,
+  CLOUD_TASK_ERROR_MAX_CHARS,
   CLOUD_TASK_EVENT_CUSTOM_TYPE,
+  CLOUD_TASK_SUMMARY_MAX_CHARS,
   CLOUD_TASK_TERMINAL_STATUSES,
+  CLOUD_VOLATILE_MEMORY_RESERVE_TOKENS,
   DEVICE_TO_SERVER_TYPES,
   SERVER_TO_CLIENT_TYPES,
   SERVER_TO_DEVICE_TYPES,
@@ -28,6 +33,8 @@ import {
   parseClientToServerFrame,
   serverToClientFrameSchema,
   serverToDeviceFrameSchema,
+  splitCompanionReplyBubbles,
+  stripCompanionSplitMarkers,
 } from '../../pi-bridge/src/cloud-protocol'
 
 describe('版本号只有一处真相', () => {
@@ -235,5 +242,25 @@ describe('连接游标只有一处真相', () => {
   it('「给我快照」就是游标为空的 resume 帧', () => {
     expect(buildSnapshotRequest()).toEqual({ type: 'resume', lastAckSeq: 0 })
     expect(normalizeResumeCursor(buildSnapshotRequest().lastAckSeq)).toBeNull()
+  })
+
+  it('陪伴模式 <<SPLIT>> 不撕裂代码块且流式首字 < 不返空', () => {
+    const fenced = '第一句\n<<SPLIT>>\n```ts\nconst x = "<<SPLIT>>"\n```\n<<SPLIT>>\n收尾 `<<SPLIT>>` 正常'
+    expect(splitCompanionReplyBubbles(fenced)).toEqual([
+      '第一句',
+      '```ts\nconst x = "<<SPLIT>>"\n```',
+      '收尾 `<<SPLIT>>` 正常',
+    ])
+    expect(stripCompanionSplitMarkers(fenced)).toContain('const x = "<<SPLIT>>"')
+    expect(splitCompanionReplyBubbles('<', { streaming: true })).toEqual(['<'])
+    expect(splitCompanionReplyBubbles('你好<<SP', { streaming: true })).toEqual(['你好'])
+  })
+
+  it('导出 24K 预算与协议单字段上限常量', () => {
+    expect(CLOUD_MEMORY_CONTEXT_MAX_TOKENS).toBe(24_000)
+    expect(CLOUD_COMPANION_CONTEXT_MAX_TOKENS).toBe(24_000)
+    expect(CLOUD_VOLATILE_MEMORY_RESERVE_TOKENS).toBe(3_000)
+    expect(CLOUD_TASK_SUMMARY_MAX_CHARS).toBe(32_000)
+    expect(CLOUD_TASK_ERROR_MAX_CHARS).toBe(8_000)
   })
 })

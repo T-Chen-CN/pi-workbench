@@ -511,11 +511,12 @@ describe('McpClientHost real stdio & HTTP MCP servers', () => {
     expect(statuses).toHaveLength(1)
     expect(statuses[0].state).toBe('connected')
     expect(statuses[0].envMasked).toEqual({ MCP_TEST_TOKEN: MCP_SECRET_MASK })
+    // 工具清单按名称稳定排序以保护 Prompt Cache 前缀稳定
     expect(statuses[0].tools.map((t) => t.name)).toEqual([
-      'read_item',
-      'mutate_item',
-      'huge_output',
       'failing_tool',
+      'huge_output',
+      'mutate_item',
+      'read_item',
     ])
     expect(registeredPids).toHaveLength(1)
     expect(registeredPids[0]).toBeGreaterThan(0)

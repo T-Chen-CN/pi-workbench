@@ -340,6 +340,7 @@ export async function createSessionController(
     agentDir,
     settingsManager,
     noExtensions: true,
+    ...(config.systemPrompt ? { systemPrompt: config.systemPrompt } : {}),
     additionalExtensionPaths: config.webAccessExtensionPaths?.length
       ? config.webAccessExtensionPaths
       : undefined,

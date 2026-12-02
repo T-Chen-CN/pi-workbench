@@ -160,16 +160,37 @@ function inflateBounded(raw: Uint8Array, maxAllowed: number, name: string): Buff
   return Buffer.concat(chunks, totalBytes)
 }
 
+export interface ZipOpenOptions {
+  /** 单条目最大解压字节数（受默认 64 MiB 上限约束） */
+  maxEntryBytes?: number
+  /** 整包累计最大解压字节数（受默认 128 MiB 上限约束） */
+  maxTotalBytes?: number
+}
+
 export class ZipArchive {
   private totalDecompressedBytes = 0
+  private readonly maxEntryBytes: number
+  private readonly maxTotalBytes: number
 
   private constructor(
     private readonly buffer: Buffer,
-    private readonly records: Map<string, ZipEntryRecord>
-  ) {}
+    private readonly records: Map<string, ZipEntryRecord>,
+    options?: ZipOpenOptions
+  ) {
+    const requestedEntry = options?.maxEntryBytes
+    const requestedTotal = options?.maxTotalBytes
+    this.maxEntryBytes =
+      typeof requestedEntry === 'number' && Number.isFinite(requestedEntry) && requestedEntry > 0
+        ? Math.min(MAX_ENTRY_BYTES, Math.floor(requestedEntry))
+        : MAX_ENTRY_BYTES
+    this.maxTotalBytes =
+      typeof requestedTotal === 'number' && Number.isFinite(requestedTotal) && requestedTotal > 0
+        ? Math.min(MAX_TOTAL_DECOMPRESSED_BYTES, Math.floor(requestedTotal))
+        : MAX_TOTAL_DECOMPRESSED_BYTES
+  }
 
   /** 解析中央目录（含 ZIP64）；不是合法 ZIP 时抛 `ZipError` */
-  static open(buffer: Buffer): ZipArchive {
+  static open(buffer: Buffer, options?: ZipOpenOptions): ZipArchive {
     if (buffer.length < EOCD_MIN_BYTES) throw new ZipError('文件太短，不是有效的 ZIP 容器')
     const eocd = findEndOfCentralDirectory(buffer)
     if (eocd < 0) throw new ZipError('找不到 ZIP 目录结构，文件可能已损坏')
@@ -289,7 +310,7 @@ export class ZipArchive {
       offset = nextOffset
     }
     if (records.size === 0) throw new ZipError('ZIP 容器里没有任何条目')
-    return new ZipArchive(buffer, records)
+    return new ZipArchive(buffer, records, options)
   }
 
   names(): string[] {
@@ -319,11 +340,13 @@ export class ZipArchive {
     const record = this.records.get(name)
     if (!record) return null
     if (record.flags & 0x1) throw new ZipError(`${name} 已加密，无法读取`)
-    const remainingBudget = MAX_TOTAL_DECOMPRESSED_BYTES - this.totalDecompressedBytes
+    const remainingBudget = this.maxTotalBytes - this.totalDecompressedBytes
     if (remainingBudget <= 0) {
-      throw new ZipError(`文档累计解压体积超过 ${MAX_TOTAL_DECOMPRESSED_BYTES / 1024 / 1024}MB 上限`)
+      throw new ZipError(
+        `文档累计解压体积超过 ${Math.max(1, Math.round(this.maxTotalBytes / 1024))}KB 上限`
+      )
     }
-    const maxAllowed = Math.min(MAX_ENTRY_BYTES, remainingBudget)
+    const maxAllowed = Math.min(this.maxEntryBytes, remainingBudget)
     if (record.uncompressedSize > maxAllowed) {
       throw new ZipError(`${name} 解压后超过大小上限，已跳过`)
     }

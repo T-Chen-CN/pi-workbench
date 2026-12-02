@@ -12,7 +12,11 @@ import {
   SessionManager,
   SettingsManager,
   createAgentSession,
+  createBashToolDefinition,
   type ExtensionFactory,
+  type ResourceDiagnostic,
+  type Skill,
+  type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import { mkdir } from 'fs/promises'
 import * as path from 'path'
@@ -272,6 +276,11 @@ export class AgentManager {
   private seedPermissions = new Map<string, SessionPermission>()
   private mcpHost: McpClientHost | null = null
   private activeEphemeralAborts = new Set<AbortController>()
+  /** 缓存同实例内后台子任务已扫描的原生技能，避免每次派生重复扫盘（重启运行时会建新实例自然失效） */
+  private cachedEphemeralSkills = new Map<
+    string,
+    { skills: Skill[]; diagnostics: ResourceDiagnostic[] }
+  >()
   private disposed = false
 
   private readonly catalogService = new AgentCatalogService({
@@ -1221,12 +1230,17 @@ export class AgentManager {
 
   /**
    * 复用当前已初始化的模型与凭证做一次轻量辅助请求（云端记忆抽取 / 梦境整理用）。
-   * 走 SDK 原生 `completeSimple`，绝不另起请求层或碰明文 Key；失败返回 null。
+   * 走 SDK 原生 `completeSimple`，绝不另起请求层或碰明文 Key；默认失败返回 null，设 `throwOnError: true` 时透传异常。
    */
   async completeAuxiliaryPrompt(
     systemPrompt: string,
     userPrompt: string,
-    options?: { maxTokens?: number; timeoutMs?: number; signal?: AbortSignal }
+    options?: {
+      maxTokens?: number
+      timeoutMs?: number
+      signal?: AbortSignal
+      throwOnError?: boolean
+    }
   ): Promise<string | null> {
     return this.completeAuxiliaryChat(
       systemPrompt,
@@ -1237,7 +1251,7 @@ export class AgentManager {
 
   /**
    * 复用当前已初始化的模型与凭证进行纯内存多轮轻量对话（无工具、不落盘；供云端角色向导等临时会话使用）。
-   * 走 SDK 原生 `completeSimple`，绝不另起请求层或碰明文 Key；失败返回 null。
+   * 走 SDK 原生 `completeSimple`，绝不另起请求层或碰明文 Key；默认失败返回 null，设 `throwOnError: true` 时透传异常。
    */
   async completeAuxiliaryChat(
     systemPrompt: string,
@@ -1247,12 +1261,19 @@ export class AgentManager {
       temperature?: number
       timeoutMs?: number
       signal?: AbortSignal
+      throwOnError?: boolean
     }
   ): Promise<string | null> {
     const runtime = this.modelRuntime
     const config = this.config
-    if (!runtime || !config) return null
-    if (options?.signal?.aborted) return null
+    if (!runtime || !config) {
+      if (options?.throwOnError) throw new Error('Agent runtime is not initialized')
+      return null
+    }
+    if (options?.signal?.aborted) {
+      if (options?.throwOnError) throw new Error('Auxiliary chat aborted')
+      return null
+    }
     const cleaned = messages
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
       .map((m) => ({ role: m.role, text: m.text }))
@@ -1260,7 +1281,10 @@ export class AgentManager {
     const model =
       this.catalogService.resolveActiveModel() ??
       runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
-    if (!model) return null
+    if (!model) {
+      if (options?.throwOnError) throw new Error('No active model resolved for auxiliary chat')
+      return null
+    }
     const controller = new AbortController()
     const onExternalAbort = () => controller.abort()
     options?.signal?.addEventListener('abort', onExternalAbort, { once: true })
@@ -1313,6 +1337,7 @@ export class AgentManager {
       return text || null
     } catch (error) {
       this.logger.warn('[Agent Manager] Auxiliary chat failed:', error)
+      if (options?.throwOnError) throw error
       return null
     } finally {
       clearTimeout(timer)
@@ -1630,31 +1655,68 @@ export class AgentManager {
         ? (options.additionalSkillPaths ?? config.additionalSkillPaths)
         : undefined
       const ephemeralSkillsFilter = enableSkills ? options.skillsFilter : undefined
+      const skillCacheKey =
+        enableSkills && ephemeralSkillPaths?.length
+          ? `${config.workspaceDir}\0${this.agentDir}\0${ephemeralSkillPaths.join('\0')}`
+          : null
+      const cachedSkills = skillCacheKey ? this.cachedEphemeralSkills.get(skillCacheKey) : undefined
+      const filterAndSortSkills = (base: {
+        skills: Skill[]
+        diagnostics: ResourceDiagnostic[]
+      }) => ({
+        skills: (ephemeralSkillsFilter
+          ? base.skills.filter((skill) =>
+              ephemeralSkillsFilter({
+                name: skill.name,
+                filePath: skill.filePath,
+                baseDir: skill.baseDir,
+              })
+            )
+          : [...base.skills]
+        ).sort((a, b) => a.name.localeCompare(b.name)),
+        diagnostics: base.diagnostics,
+      })
+
       const resourceLoader = new DefaultResourceLoader({
         cwd: config.workspaceDir,
         agentDir: this.agentDir,
         settingsManager,
         noExtensions: true,
-        noSkills: !enableSkills,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        noSkills: !enableSkills || Boolean(cachedSkills),
         additionalExtensionPaths: webPaths?.length ? webPaths : undefined,
-        additionalSkillPaths: ephemeralSkillPaths?.length ? ephemeralSkillPaths : undefined,
-        skillsOverride: ephemeralSkillsFilter
-          ? (base) => ({
-              skills: base.skills
-                .filter((skill) =>
-                  ephemeralSkillsFilter({
-                    name: skill.name,
-                    filePath: skill.filePath,
-                    baseDir: skill.baseDir,
-                  })
-                )
-                .sort((a, b) => a.name.localeCompare(b.name)),
-              diagnostics: base.diagnostics,
-            })
+        additionalSkillPaths:
+          enableSkills && !cachedSkills && ephemeralSkillPaths?.length
+            ? ephemeralSkillPaths
+            : undefined,
+        skillsOverride: enableSkills
+          ? (base) => {
+              const source = cachedSkills ?? base
+              if (skillCacheKey && !cachedSkills) {
+                this.cachedEphemeralSkills.set(skillCacheKey, {
+                  skills: [...base.skills],
+                  diagnostics: [...base.diagnostics],
+                })
+              }
+              return filterAndSortSkills(source)
+            }
           : undefined,
         extensionFactories: factories,
       })
       await resourceLoader.reload()
+
+      // 与主会话 SessionController 保持一致：直接使用 SDK 原生 bash（带通用敏感环境变量清洗），按 allowedToolNames 启停
+      const sanitizeShellSpawn = <T extends { env: NodeJS.ProcessEnv }>(ctx: T): T => ({
+        ...ctx,
+        env: sanitizeAgentShellEnv(ctx.env),
+      })
+      const customTools: ToolDefinition<any, any>[] = [
+        createBashToolDefinition(config.workspaceDir, {
+          spawnHook: sanitizeShellSpawn,
+        }) as unknown as ToolDefinition<any, any>,
+      ]
 
       const sessionPromise = createAgentSession({
         cwd: config.workspaceDir,
@@ -1664,6 +1726,7 @@ export class AgentManager {
         sessionManager,
         settingsManager,
         resourceLoader,
+        customTools,
       })
       const created = await withTimeoutResult(
         sessionPromise,
@@ -2016,6 +2079,7 @@ export class AgentManager {
     this.rebinding.clear()
     this.deletedSessions.clear()
     this.seedPermissions.clear()
+    this.cachedEphemeralSkills.clear()
     this.config = null
     this.modelRuntime = null
     this.sessionDir = ''
