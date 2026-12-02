@@ -29,6 +29,12 @@ export interface CloudSessionPoolDeps {
   getHub: () => Hub
   getDispatcher: () => TaskDispatcher
   attachments: CloudAttachmentStore
+  transcribeAudio?: (input: {
+    id: string
+    bytes: Buffer
+    filename: string
+    mimeType: string
+  }) => Promise<string | null>
   ensureAgent: () => Promise<boolean>
   getActiveSubagentCount?: (roleId?: string) => number
   subagentEventThrottleMs?: number
@@ -110,6 +116,12 @@ export class CloudSessionPool {
     return resolveRoleSessionDir(this.deps.dataDir, this.deps.agentDir, roleId)
   }
 
+  /** 仅读取当前已在热缓存中的角色会话（不触发创建） */
+  getIfLoaded(roleId?: string): CloudSession | undefined {
+    const id = this.normalizeRoleId(roleId)
+    return this.sessions.get(id)
+  }
+
   /** 获取或创建指定角色的 CloudSession 包装对象（不立即打开底层 SDK 会话） */
   getOrCreate(roleId?: string): CloudSession {
     const id = this.normalizeRoleId(roleId)
@@ -123,6 +135,7 @@ export class CloudSessionPool {
       hub: this.deps.getHub(),
       dispatcher: this.deps.getDispatcher(),
       attachments: this.deps.attachments,
+      ...(this.deps.transcribeAudio ? { transcribeAudio: this.deps.transcribeAudio } : {}),
       logger: this.deps.logger,
       now: this.deps.now,
       getActiveSubagentCount: this.deps.getActiveSubagentCount
@@ -426,6 +439,7 @@ export class CloudSessionPool {
         capabilities: role.capabilities,
         memoryPolicy: role.memoryPolicy,
         knowledgeTags: role.knowledgeTags,
+        ...(role.companionConfig ? { companionConfig: role.companionConfig } : {}),
         status: runtime?.status ?? 'idle',
         canStopReply: runtime?.canStopReply ?? false,
         unreadCount: Math.max(0, unreadForRole(role.id)),

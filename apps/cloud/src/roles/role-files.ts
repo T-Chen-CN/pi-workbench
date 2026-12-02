@@ -16,8 +16,10 @@ import {
   isCloudRoleAvatar,
   isValidCloudRoleId,
   normalizeCloudRoleCapabilities,
+  normalizeCloudRoleCompanionConfig,
   type CloudRoleAvatar,
   type CloudRoleCapabilities,
+  type CloudRoleCompanionConfig,
   type CloudRoleMemoryPolicy,
 } from 'pi-bridge'
 import { readJsonAsyncWithBackup, writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
@@ -26,7 +28,10 @@ import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 
 const ROLE_CONFIG_FILENAME = 'role.json'
 const ROLE_SOUL_FILENAME = 'SOUL.md'
+const ROLE_EXAMPLES_FILENAME = 'EXAMPLES.md'
 const ROLE_SESSIONS_DIRNAME = 'sessions'
+
+export const CLOUD_EXAMPLES_MAX_BYTES = 16 * 1024
 
 export interface CloudRoleConfigFile {
   schemaVersion: 1
@@ -43,6 +48,8 @@ export interface CloudRoleConfigFile {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 角色级持久化陪伴配置（开启后跨重启持续维持，直至用户手动更改） */
+  companionConfig?: CloudRoleCompanionConfig
   isDefault: boolean
   archived: boolean
   sortOrder: number
@@ -169,6 +176,9 @@ function toConfigFile(
     capabilities: normalizeCloudRoleCapabilities(role.capabilities),
     memoryPolicy: role.memoryPolicy,
     knowledgeTags: [...role.knowledgeTags],
+    ...(role.companionConfig
+      ? { companionConfig: normalizeCloudRoleCompanionConfig(role.companionConfig) }
+      : {}),
     isDefault: role.isDefault,
     archived: role.archived,
     sortOrder: role.sortOrder,
@@ -217,6 +227,30 @@ export async function readRoleSoulFromDisk(
   } catch {
     return fallbackPrompt
   }
+}
+
+/** 运行期读取角色 `EXAMPLES.md`（Few-shot 语气与对话范例；磁盘手改即时生效） */
+export async function readRoleExamplesFromDisk(dataDir: string, roleId: string): Promise<string> {
+  try {
+    const examplesPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_EXAMPLES_FILENAME)
+    const found = await readTextIfExists(examplesPath, CLOUD_EXAMPLES_MAX_BYTES)
+    return found ? found.text : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 原子写入角色 `EXAMPLES.md`（限 16 KB，用于陪伴角色 Few-shot 语气锚定） */
+export async function writeRoleExamples(
+  dataDir: string,
+  roleId: string,
+  content: string
+): Promise<string> {
+  const roleDir = resolveRoleDir(dataDir, roleId)
+  await fs.mkdir(roleDir, { recursive: true })
+  const safeText = truncateUtf8Bytes(content, CLOUD_EXAMPLES_MAX_BYTES)
+  await writeTextAtomic(path.join(roleDir, ROLE_EXAMPLES_FILENAME), safeText)
+  return safeText
 }
 
 /** 硬删除非默认角色的独立目录（内置 default 角色严格拒绝） */
@@ -286,6 +320,16 @@ function parseRoleConfigFromDisk(
     capabilities: normalizeCloudRoleCapabilities(raw.capabilities, existing?.capabilities),
     memoryPolicy,
     knowledgeTags,
+    ...(raw.companionConfig !== undefined
+      ? {
+          companionConfig: normalizeCloudRoleCompanionConfig(
+            raw.companionConfig,
+            existing?.companionConfig
+          ),
+        }
+      : existing?.companionConfig
+        ? { companionConfig: normalizeCloudRoleCompanionConfig(existing.companionConfig) }
+        : {}),
     isDefault: dirId === CLOUD_DEFAULT_ROLE_ID,
     archived: dirId === CLOUD_DEFAULT_ROLE_ID ? false : Boolean(raw.archived),
     sortOrder:

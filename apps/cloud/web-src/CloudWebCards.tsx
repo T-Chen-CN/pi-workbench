@@ -18,6 +18,8 @@ import {
   Input,
   TaskResultSection,
   getCloudTaskStatusLabel,
+  type CloudRoleDiaryRow,
+  type CloudRoleLivingStateRow,
   type CloudRoleSummaryRow,
 } from '@pi-workbench/cloud-ui'
 import type {
@@ -498,6 +500,8 @@ export const MemoryTab: React.FC<{
   memories: CloudMemoryItem[]
   docs: CloudDocItem[]
   dreams: CloudDreamItem[]
+  livingState?: CloudRoleLivingStateRow | null
+  diaries?: CloudRoleDiaryRow[]
   busy: boolean
   docDrafts: Record<string, string>
   roles?: CloudRoleSummaryRow[]
@@ -507,12 +511,16 @@ export const MemoryTab: React.FC<{
   onClearDocDraft: (name: string) => void
   onMemoriesChange: React.Dispatch<React.SetStateAction<CloudMemoryItem[]>>
   onDocsChange: React.Dispatch<React.SetStateAction<CloudDocItem[]>>
+  onLivingStateChange?: React.Dispatch<React.SetStateAction<CloudRoleLivingStateRow | null>>
+  onDiariesChange?: React.Dispatch<React.SetStateAction<CloudRoleDiaryRow[]>>
   onRefresh: () => Promise<void>
   request: WebRequestFn
 }> = ({
   memories,
   docs,
   dreams,
+  livingState = null,
+  diaries = [],
   busy,
   docDrafts,
   roles = [],
@@ -522,6 +530,8 @@ export const MemoryTab: React.FC<{
   onClearDocDraft,
   onMemoriesChange,
   onDocsChange,
+  onLivingStateChange,
+  onDiariesChange,
   onRefresh,
   request,
 }) => (
@@ -645,6 +655,71 @@ export const MemoryTab: React.FC<{
         error:
           res.payload?.error ||
           translate(language, 'cloudWebDreamsFailedHttp', { status: res.status }),
+      }
+    }}
+    livingState={livingState}
+    onSaveLivingState={async (input) => {
+      const res = await request<{ livingState?: CloudRoleLivingStateRow | null; error?: string }>(
+        'PUT',
+        `/v1/roles/${encodeURIComponent(input.roleId)}/living-state`,
+        {
+          summary: input.summary,
+          moodHint: input.moodHint,
+          openThreads: input.openThreads,
+        }
+      )
+      if (res.ok) {
+        onLivingStateChange?.(res.payload?.livingState ?? null)
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        error:
+          res.payload?.error ||
+          translate(language, 'cloudWebMemorySaveFailedHttp', { status: res.status }),
+      }
+    }}
+    diaries={diaries}
+    onSaveDiary={async (input) => {
+      const res = await request<{ entry?: CloudRoleDiaryRow; error?: string }>(
+        'PUT',
+        `/v1/roles/${encodeURIComponent(input.roleId)}/diary`,
+        {
+          dateKey: input.dateKey,
+          content: input.content,
+          mood: input.mood ?? null,
+        }
+      )
+      if (res.ok && res.payload?.entry) {
+        const saved = res.payload.entry
+        onDiariesChange?.((prev) =>
+          [saved, ...prev.filter((item) => item.id !== saved.id)].sort((a, b) =>
+            b.dateKey.localeCompare(a.dateKey)
+          )
+        )
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        error:
+          res.payload?.error ||
+          translate(language, 'cloudWebMemorySaveFailedHttp', { status: res.status }),
+      }
+    }}
+    onDeleteDiary={async (input) => {
+      const res = await request<{ ok?: boolean; error?: string }>(
+        'DELETE',
+        `/v1/roles/${encodeURIComponent(input.roleId)}/diary/${encodeURIComponent(input.entryId)}`
+      )
+      if (res.ok) {
+        onDiariesChange?.((prev) => prev.filter((item) => item.id !== input.entryId))
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        error:
+          res.payload?.error ||
+          translate(language, 'cloudWebMemoryDeleteFailedHttp', { status: res.status }),
       }
     }}
   />

@@ -26,8 +26,10 @@ export interface CloudAttachmentRow {
   id: string
   filename: string
   mimeType: string
-  kind: 'image' | 'document'
+  kind: 'image' | 'document' | 'audio'
   sizeBytes: number
+  durationSec?: number
+  transcript?: string
 }
 
 export interface CloudChatRow {
@@ -163,7 +165,16 @@ export interface CloudNotice {
   key?: string
 }
 
-export type CloudMemoryKind = 'fact' | 'preference' | 'project' | 'decision' | 'todo'
+export type CloudMemoryKind =
+  | 'fact'
+  | 'preference'
+  | 'project'
+  | 'decision'
+  | 'todo'
+  | 'episode'
+  | 'milestone'
+  | 'boundary'
+  | 'relationship'
 
 export interface CloudMemoryItem {
   id: string
@@ -173,6 +184,9 @@ export interface CloudMemoryItem {
   source: 'auto' | 'dream' | 'manual'
   pinned: boolean
   roleId?: string | null
+  eventAt?: number | null
+  expiresAt?: number | null
+  salience?: number
   createdAt: number
   updatedAt: number
 }
@@ -383,6 +397,7 @@ export interface CloudNotificationPrefs {
   subagentFinished: boolean
   scheduleFired: boolean
   taskAttention: boolean
+  companionCheckin?: boolean
   quietHoursEnabled: boolean
   quietStartHour: number
   quietEndHour: number
@@ -402,6 +417,7 @@ export interface CloudNotificationPrefsInput {
   quietEndHour?: number
   quietTimezone?: string
   approvalBypassQuiet?: boolean
+  companionCheckin?: boolean
 }
 
 export interface CloudPushSubscriptionItem {
@@ -459,6 +475,80 @@ export const CLOUD_ROLE_AVATAR_KEYS = [
 export type CloudRoleAvatarName = (typeof CLOUD_ROLE_AVATAR_KEYS)[number]
 export type CloudRoleMemoryPolicyName = 'global_plus_role' | 'role_only' | 'global_only'
 export type CloudRoleMcpModeName = 'all' | 'selected' | 'none'
+export type CloudRoleModeName = 'assistant' | 'companion'
+export type CloudRoleReplyLengthName = 'short' | 'balanced' | 'detailed'
+export type CloudRoleProactiveLevelName = 'off' | 'events_only' | 'gentle'
+
+export interface CloudRoleCompanionConfigRow {
+  mode: CloudRoleModeName
+  userNickname?: string
+  relationship?: string
+  antiSlop: boolean
+  replyLength: CloudRoleReplyLengthName
+  burstCoalesceMs: number
+  splitReplies: boolean
+  showTechnicalDetails?: boolean
+  proactive: {
+    level: CloudRoleProactiveLevelName
+    maxPerDay: number
+    minGapHours: number
+  }
+  voice?: {
+    enabled: boolean
+    voiceId?: string
+    speed?: number
+    autoPlay?: boolean
+  }
+}
+
+export const DEFAULT_ASSISTANT_COMPANION_CONFIG: CloudRoleCompanionConfigRow = {
+  mode: 'assistant',
+  antiSlop: true,
+  replyLength: 'balanced',
+  burstCoalesceMs: 0,
+  splitReplies: false,
+  showTechnicalDetails: false,
+  proactive: { level: 'off', maxPerDay: 1, minGapHours: 6 },
+}
+
+export const DEFAULT_COMPANION_CONFIG: CloudRoleCompanionConfigRow = {
+  mode: 'companion',
+  antiSlop: true,
+  replyLength: 'short',
+  burstCoalesceMs: 2000,
+  splitReplies: true,
+  showTechnicalDetails: false,
+  proactive: { level: 'events_only', maxPerDay: 1, minGapHours: 6 },
+}
+
+export const CLOUD_COMPANION_SPLIT_MARKER = '<<SPLIT>>'
+
+export function isCompanionRoleRow(
+  role?: { companionConfig?: CloudRoleCompanionConfigRow | null } | null
+): boolean {
+  return role?.companionConfig?.mode === 'companion'
+}
+
+/** 按 `<<SPLIT>>` 将陪伴角色回复拆分为连续短气泡；流式输出时抑制末尾未闭合标记前缀 */
+export function splitCompanionBubbles(rawText: string, streaming = false): string[] {
+  let text = rawText
+  if (streaming && text.length > 0) {
+    const marker = CLOUD_COMPANION_SPLIT_MARKER
+    for (let len = marker.length - 1; len >= 1; len -= 1) {
+      if (text.endsWith(marker.slice(0, len))) {
+        text = text.slice(0, -len)
+        break
+      }
+    }
+  }
+  const parts = text
+    .split(/\s*<<SPLIT>>\s*/g)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0)
+  if (parts.length > 0) return parts
+  const fallback = text.trim()
+  return fallback ? [fallback] : []
+}
 
 export interface CloudRoleCapabilitiesRow {
   webSearch: boolean
@@ -487,6 +577,7 @@ export interface CloudRoleSummaryRow {
   capabilities: CloudRoleCapabilitiesRow
   memoryPolicy: CloudRoleMemoryPolicyName
   knowledgeTags: string[]
+  companionConfig?: CloudRoleCompanionConfigRow
   status: CloudAgentStatusName
   canStopReply: boolean
   unreadCount: number
@@ -498,6 +589,7 @@ export interface CloudRoleSummaryRow {
 
 export interface CloudRoleDetailRow extends CloudRoleSummaryRow {
   systemPrompt: string
+  examples?: string
   sessionId?: string | null
 }
 
@@ -508,9 +600,12 @@ export interface CloudRoleTemplateRow {
   avatar: CloudRoleAvatarName
   description: string
   systemPrompt: string
+  examples?: string
+  thinkingLevel?: string | null
   memoryPolicy: CloudRoleMemoryPolicyName
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesRow
+  companionConfig?: CloudRoleCompanionConfigRow
 }
 
 export interface CloudRoleSaveInput {
@@ -519,13 +614,85 @@ export interface CloudRoleSaveInput {
   avatar?: CloudRoleAvatarName
   description?: string
   systemPrompt?: string
+  examples?: string
   modelId?: string | null
   thinkingLevel?: string | null
   capabilities?: Partial<CloudRoleCapabilitiesRow>
   memoryPolicy?: CloudRoleMemoryPolicyName
   knowledgeTags?: string[]
+  companionConfig?: Partial<CloudRoleCompanionConfigRow>
   archived?: boolean
   sortOrder?: number
+}
+
+export interface CloudRoleOpenThreadRow {
+  id: string
+  topic: string
+  dueAt?: number | null
+  note?: string
+  createdAt: number
+  followedUpAt?: number | null
+}
+
+export interface CloudRoleLivingStateRow {
+  roleId: string
+  summary: string
+  moodHint: string
+  openThreads: CloudRoleOpenThreadRow[]
+  lastExtractedEntryId: string | null
+  updatedAt: number
+}
+
+export interface CloudRoleDiaryRow {
+  id: string
+  roleId: string
+  dateKey: string
+  content: string
+  mood: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudProactiveLogRow {
+  id: string
+  roleId: string
+  at: number
+  status: string
+  trigger: string | null
+  reason: string
+  preview: string | null
+}
+
+export interface CloudEmbeddingStatusView {
+  provider: 'local' | 'remote' | 'off'
+  localModel: string
+  hfEndpoint?: string | null
+  remoteBaseUrl?: string | null
+  remoteModel?: string | null
+  hasRemoteKey: boolean
+  remoteKeyMask?: string | null
+  status: 'ready' | 'loading' | 'idle' | 'error' | 'off'
+  indexedCount: number
+  totalMemories: number
+  lastError?: string | null
+}
+
+export interface CloudVoiceConfigView {
+  enabled: boolean
+  baseUrl?: string | null
+  sttModel: string
+  ttsModel: string
+  defaultVoice: string
+  hasApiKey: boolean
+  apiKeyMask?: string | null
+  reuseCloudKey: boolean
+}
+
+export interface CloudMessageReactionRow {
+  roleId: string
+  messageId: string
+  reactionKey: string
+  createdAt: number
 }
 
 export interface CloudRoleChatSlice {
@@ -555,6 +722,8 @@ export interface CloudSessionState {
   agentStatus: CloudAgentStatusName
   canStopReply: boolean
   stoppingTaskIds: Record<string, true>
+  /** 按 roleId -> messageId 存储的消息轻量反应列表 */
+  reactionsByRole?: Record<string, Record<string, string[]>>
 }
 
 export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
@@ -577,6 +746,7 @@ export const INITIAL_CLOUD_SESSION_STATE: CloudSessionState = {
   agentStatus: 'idle',
   canStopReply: false,
   stoppingTaskIds: {},
+  reactionsByRole: {},
 }
 
 /** 固定供应商白名单（桌面端与云端 Web 共用；模型能力来自 Pi catalog） */

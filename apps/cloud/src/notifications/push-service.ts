@@ -25,6 +25,7 @@ export type CloudNotificationCategory =
   | 'subagentFinished'
   | 'scheduleFired'
   | 'taskAttention'
+  | 'companionCheckin'
 
 export interface CloudNotificationPayload {
   category: CloudNotificationCategory
@@ -60,6 +61,7 @@ export interface SaveNotificationPrefsInput {
   subagentFinished?: boolean
   scheduleFired?: boolean
   taskAttention?: boolean
+  companionCheckin?: boolean
   quietHoursEnabled?: boolean
   quietStartHour?: number
   quietEndHour?: number
@@ -108,6 +110,7 @@ export const DEFAULT_NOTIFICATION_PREFS: Omit<CloudNotificationPrefsRecord, 'upd
   subagentFinished: true,
   scheduleFired: true,
   taskAttention: true,
+  companionCheckin: true,
   quietHoursEnabled: false,
   quietStartHour: 23,
   quietEndHour: 8,
@@ -173,6 +176,10 @@ export function normalizeNotificationPrefs(
       typeof src.taskAttention === 'boolean'
         ? src.taskAttention
         : DEFAULT_NOTIFICATION_PREFS.taskAttention,
+    companionCheckin:
+      typeof src.companionCheckin === 'boolean'
+        ? src.companionCheckin
+        : DEFAULT_NOTIFICATION_PREFS.companionCheckin,
     quietHoursEnabled:
       typeof src.quietHoursEnabled === 'boolean'
         ? src.quietHoursEnabled

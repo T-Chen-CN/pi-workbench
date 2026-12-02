@@ -17,6 +17,8 @@ import {
   CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
   CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
   createStreamCoalescer,
+  isCompanionModeConfig,
+  stripCompanionSplitMarkers,
   type CloudAgentStatus,
   type CloudAttachmentMeta,
   type CloudChatMessage,
@@ -106,6 +108,13 @@ export interface CloudSessionDeps {
   getActiveSubagentCount?: () => number
   /** 多模态附件存储（Personal Agent M3） */
   attachments?: CloudAttachmentStore
+  /** 可选语音附件自动转写回调（Phase 4：未转写音频在发送给模型前自动调用 STT） */
+  transcribeAudio?: (input: {
+    id: string
+    bytes: Buffer
+    filename: string
+    mimeType: string
+  }) => Promise<string | null>
 }
 
 export interface CloudSessionStatsView {
@@ -160,6 +169,14 @@ export class CloudSession {
   private emittedTraceThisTurn = false
   private lastPreview: string | undefined
   private lastMessageAt: number | undefined
+  private previousInteractionAt: number | null = null
+  private lastUserMessageAt: number | null = null
+  private burstBuffer: {
+    prompts: string[]
+    images: ChatImageInput[]
+    startedAt: number
+    timer: NodeJS.Timeout | null
+  } | null = null
   private streamingMessageId: string | null = null
   private streamingText = ''
   private pending = new Map<string, PendingEvent>()
@@ -190,7 +207,7 @@ export class CloudSession {
   }
 
   private recordMessagePreview(text: string, at: number): void {
-    const cleanRaw = stripCloudInternalPromptText(text)
+    const cleanRaw = stripCompanionSplitMarkers(stripCloudInternalPromptText(text))
     const cleaned = cleanRaw.replace(/\s+/g, ' ').trim()
     if (!cleaned) return
     this.lastPreview = cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned
@@ -200,6 +217,20 @@ export class CloudSession {
     } catch {
       // ignore preview persistence error
     }
+  }
+
+  /** 上一次交互时间戳（在当前轮次更新前快照，供 <temporal-context> 精确计算间隔） */
+  getPreviousInteractionAt(): number | null {
+    if (this.previousInteractionAt !== null) return this.previousInteractionAt
+    const role = this.deps.getRole?.()
+    return typeof role?.lastMessageAt === 'number' && role.lastMessageAt > 0
+      ? role.lastMessageAt
+      : null
+  }
+
+  /** 最近一条用户消息时间戳（供主动关怀无回复退避精确判定） */
+  getLastUserMessageAt(): number | null {
+    return this.lastUserMessageAt
   }
 
   getLastMessageMeta(): { preview?: string; at?: number } {
@@ -255,7 +286,8 @@ export class CloudSession {
       this.pending.size > 0 ||
       this.pendingSubagentRuns.size > 0 ||
       this.flushTimer !== null ||
-      this.subagentFlushTimer !== null
+      this.subagentFlushTimer !== null ||
+      this.burstBuffer !== null
     )
   }
 
@@ -635,6 +667,7 @@ export class CloudSession {
 
     let images: ChatImageInput[] = []
     let metas: CloudAttachmentMeta[] = []
+    let hasDocumentBlocks = false
     let fullPrompt = body
 
     if (cleanIds.length > 0) {
@@ -642,16 +675,23 @@ export class CloudSession {
         return { success: false, error: 'Attachments are not enabled on this server.' }
       }
       try {
-        const resolved = await this.deps.attachments.resolveForChat(cleanIds)
+        const resolved = await this.deps.attachments.resolveForChat(cleanIds, {
+          transcribeAudio: this.deps.transcribeAudio,
+        })
         images = resolved.images
         metas = resolved.metas
         if (!fullPrompt && metas.length > 0) {
-          fullPrompt = `请查看并分析我发送的 ${metas.length} 个附件。`
+          const audioTranscript = metas
+            .filter((m) => m.kind === 'audio' && m.transcript)
+            .map((m) => m.transcript!)
+            .join('\n')
+          fullPrompt = audioTranscript || `请查看并分析我发送的 ${metas.length} 个附件。`
         }
         if (metas.length > 0) {
           fullPrompt = `${fullPrompt}\n\n${formatCloudAttachmentsMetaMarker(metas.map((m) => m.id))}`
         }
         if (resolved.documentBlocks.length > 0) {
+          hasDocumentBlocks = true
           const nonce = randomBytes(8).toString('hex')
           const docTag = `attached-document-data-${nonce}`
           const docBody = resolved.documentBlocks
@@ -681,6 +721,17 @@ export class CloudSession {
     // await resolveForChat 期间可能发生重载或回收，必须复检 sessionId
     if (!this.sessionId) return { success: false, error: 'Cloud session is not ready.' }
 
+    // 在 echoUserMessage 改写 role.lastMessageAt 之前记录上一次交互时间，避免 <temporal-context> 误算为「刚刚」
+    const prevAt =
+      this.lastUserMessageAt ??
+      this.lastMessageAt ??
+      this.deps.getRole?.()?.lastMessageAt ??
+      null
+    if (this.burstBuffer === null) {
+      this.previousInteractionAt = prevAt
+    }
+    this.lastUserMessageAt = this.now()
+
     // 用户消息也要广播：多端（Web / 另一台设备）必须看到同一份对话。
     // 气泡里只展示用户原文与轻量化附件卡片，绝不把上万字提取文本回显到对话界面。
     const displayBody = body || (metas.length > 0 ? metas.map((m) => `[${m.filename}]`).join(' ') : '')
@@ -709,12 +760,75 @@ export class CloudSession {
       }
     }
 
+    // 陪伴模式空闲态短消息连发防抖合并（Burst Coalescing）：攒成一轮再推理，避免连续打断
+    const role = this.deps.getRole?.()
+    const burstMs = isCompanionModeConfig(role?.companionConfig)
+      ? Math.max(0, Math.min(5000, role?.companionConfig?.burstCoalesceMs ?? 0))
+      : 0
+    if (burstMs > 0 && !hasDocumentBlocks && body.length <= 120) {
+      const now = this.now()
+      if (this.burstBuffer) {
+        this.burstBuffer.prompts.push(fullPrompt)
+        if (images.length > 0) this.burstBuffer.images.push(...images)
+        if (this.burstBuffer.timer) clearTimeout(this.burstBuffer.timer)
+        const maxTotalWait = Math.min(Math.round(burstMs * 2.5), 5000)
+        const remainingMs = Math.max(0, this.burstBuffer.startedAt + maxTotalWait - now)
+        const delay = Math.min(burstMs, remainingMs)
+        if (delay <= 20) {
+          this.flushBurstBuffer()
+        } else {
+          this.burstBuffer.timer = setTimeout(() => this.flushBurstBuffer(), delay)
+          this.burstBuffer.timer.unref?.()
+        }
+      } else {
+        const timer = setTimeout(() => this.flushBurstBuffer(), burstMs)
+        timer.unref?.()
+        this.burstBuffer = {
+          prompts: [fullPrompt],
+          images: [...images],
+          startedAt: now,
+          timer,
+        }
+      }
+      return { success: true }
+    }
+
+    // 若之前有未刷出的短消息缓冲，与当前长消息/文档合并后立刻发出一轮
+    let combinedPrompt = fullPrompt
+    let combinedImages = images
+    if (this.burstBuffer) {
+      const prev = this.burstBuffer
+      this.cancelBurstBuffer()
+      combinedPrompt = [...prev.prompts, fullPrompt].join('\n')
+      combinedImages = [...prev.images, ...images]
+    }
+
+    this.startUserTurn(combinedPrompt, combinedImages)
+    return { success: true }
+  }
+
+  private startUserTurn(fullPrompt: string, images: ChatImageInput[]): void {
+    if (!this.sessionId) return
     this.error = undefined
     this.abortRequested = false
     this.interactiveTurn = true
     this.beginTurn()
     void this.runTurn(fullPrompt, images.length > 0 ? images : undefined)
-    return { success: true }
+  }
+
+  private cancelBurstBuffer(): void {
+    if (!this.burstBuffer) return
+    if (this.burstBuffer.timer) clearTimeout(this.burstBuffer.timer)
+    this.burstBuffer = null
+  }
+
+  private flushBurstBuffer(): void {
+    const current = this.burstBuffer
+    if (!current) return
+    this.cancelBurstBuffer()
+    if (!this.sessionId) return
+    const combinedPrompt = current.prompts.join('\n')
+    this.startUserTurn(combinedPrompt, current.images)
   }
 
   /** 重试最后一轮用户消息（空闲态下回退到上一用户消息之前并重新生成，多端快照对齐） */
@@ -830,6 +944,8 @@ export class CloudSession {
     attachments?: CloudAttachmentMeta[]
   ): void {
     const at = this.now()
+    this.lastUserMessageAt = at
+    this.deps.store.setRoleLastUserMessageAt?.(this.roleId, at)
     this.deps.onActivity?.()
     this.recordMessagePreview(body, at)
     const messageId = `u-${clientMessageId || at}`
@@ -884,8 +1000,12 @@ export class CloudSession {
     }
   }
 
-  /** 「停止云端回复」：只中断这一轮，不影响终端工单（F-30a） */
+  /** 「停止云端回复」：只中断这一轮，不影响终端工单（F-30a）；若处于连发防抖缓冲期则取消待发批次 */
   async stopReply(): Promise<{ ok: boolean }> {
+    if (this.burstBuffer) {
+      this.cancelBurstBuffer()
+      return { ok: true }
+    }
     if (!this.sessionId || !this.deps.agent.isSessionBusy(this.sessionId)) {
       return { ok: false }
     }
@@ -1088,6 +1208,73 @@ export class CloudSession {
       return { ok: true, summary: `Triggered schedule "${input.title}"` }
     } catch (error) {
       if (startedTurn) this.endTurn('idle')
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  /**
+   * 陪伴角色主动关怀唤醒（Phase 3）：
+   * - 使用 `display: false` 的内部隐藏指令触发一轮自然回复，对话记录中仅呈现角色发出的关怀消息；
+   * - 会话忙碌时绝不打断或排队，直接返回失败由外层记入 cooldown/skip。
+   */
+  async sendProactiveTurn(input: {
+    trigger: string
+    hint: string
+    reason: string
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (this.isRoleUnavailable()) {
+      return { ok: false, error: 'Role is archived or deleted.' }
+    }
+    if (this.deps.ready) {
+      const ok = await this.deps.ready()
+      if (!ok) return { ok: false, error: 'Cloud session is not ready.' }
+    }
+    const sessionId = this.sessionId
+    if (!sessionId) return { ok: false, error: 'Cloud session is not ready.' }
+    if (this.deps.agent.isSessionBusy(sessionId) || this.burstBuffer !== null) {
+      return { ok: false, error: 'Cloud session is currently busy.' }
+    }
+
+    this.interactiveTurn = false
+    this.beginTurn()
+
+    const nonce = randomBytes(6).toString('hex')
+    const content = [
+      `[INTERNAL PROACTIVE CHECK-IN — DO NOT MENTION THIS SYSTEM NOTE]`,
+      `<proactive-context-${nonce}>`,
+      `trigger: ${escapeUntrustedXmlTags(input.trigger)}`,
+      `hint: ${escapeUntrustedXmlTags(input.hint)}`,
+      `</proactive-context-${nonce}>`,
+      '请完全保持你的角色口吻，自然、克制地给用户发一条简短的问候或跟进（1-3 句，像熟人平时发微信那样轻松，绝不要说「系统提醒我」或过度热情）。',
+    ].join('\n')
+
+    try {
+      const result = await this.deps.agent.sendCustomMessage(
+        sessionId,
+        {
+          customType: 'companion-proactive',
+          content,
+          display: false,
+          details: {
+            trigger: input.trigger,
+            reason: input.reason,
+          },
+        },
+        {
+          triggerTurn: true,
+          deliverAs: 'followUp',
+        }
+      )
+      if (!result.success) {
+        this.endTurn('idle')
+        return { ok: false, error: result.error ?? 'Failed to trigger proactive message.' }
+      }
+      return { ok: true }
+    } catch (error) {
+      this.endTurn('idle')
       return {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
@@ -1446,6 +1633,7 @@ export class CloudSession {
 
   /** 服务停机清理：取消所有待触发的事件防抖定时器，防止关停后误唤醒 */
   dispose(): void {
+    this.cancelBurstBuffer()
     this.traceCoalescer.dispose()
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
@@ -1648,6 +1836,7 @@ export function extractCloudUserMessageView(
         mimeType: rec.mimeType,
         kind: rec.kind,
         sizeBytes: rec.sizeBytes,
+        ...(rec.kind === 'audio' && rec.extractedText ? { transcript: rec.extractedText } : {}),
       })
     }
   }

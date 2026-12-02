@@ -60,8 +60,8 @@ describe('CloudPushService (Web Push + VAPID + Quiet Hours)', () => {
     cleanupDirs.push(dir)
     const encKey = randomBytes(32)
     const store = await CloudStore.open(dir)
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(11)
-    expect(store.getSchemaVersion()).toBe(11)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBeGreaterThanOrEqual(11)
+    expect(store.getSchemaVersion()).toBe(CLOUD_DB_SCHEMA_VERSION)
 
     const captured: Array<{ url: string; init: RequestInit }> = []
     let nextStatus = 201

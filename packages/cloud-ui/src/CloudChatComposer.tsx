@@ -1,11 +1,40 @@
-import React, { useRef } from 'react'
-import { FileText, Image as ImageIcon, Paperclip, Send, Square, X } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { FileText, Image as ImageIcon, Mic, Paperclip, Reply, Send, Square, Volume2, X } from 'lucide-react'
 import { translate, type Language } from '@pi-workbench/i18n'
 import { Button, Caption, Spinner, Textarea } from '@pi-workbench/ui'
 import type { CloudAgentStatusName, CloudAttachmentRow } from './types'
 
 export const CLOUD_ATTACHMENT_ACCEPT =
-  'image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.epub,.md,.txt,.json,.csv'
+  'image/png,image/jpeg,image/webp,image/gif,audio/webm,audio/mp4,audio/mpeg,audio/ogg,audio/wav,.m4a,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.epub,.md,.txt,.json,.csv'
+
+const MAX_RECORDING_SECONDS = 60
+
+function pickRecorderMimeType(): { mimeType: string; ext: string } {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return { mimeType: 'audio/webm', ext: 'webm' }
+  }
+  const candidates: Array<{ mimeType: string; ext: string }> = [
+    { mimeType: 'audio/webm;codecs=opus', ext: 'webm' },
+    { mimeType: 'audio/webm', ext: 'webm' },
+    { mimeType: 'audio/mp4', ext: 'm4a' },
+    { mimeType: 'audio/ogg;codecs=opus', ext: 'ogg' },
+    { mimeType: 'audio/ogg', ext: 'ogg' },
+  ]
+  for (const item of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(item.mimeType)) return item
+    } catch {
+      // ignore
+    }
+  }
+  return { mimeType: 'audio/webm', ext: 'webm' }
+}
+
+export interface CloudReplyQuote {
+  id: string
+  senderLabel: string
+  preview: string
+}
 
 export interface CloudChatComposerProps {
   value: string
@@ -24,6 +53,11 @@ export interface CloudChatComposerProps {
   uploadingAttachments?: boolean
   onSelectFiles?: (files: File[]) => void | Promise<void>
   onRemoveAttachment?: (attachmentId: string) => void
+  /** 可选引用回复预览条（Phase 4） */
+  replyTo?: CloudReplyQuote | null
+  onClearReplyTo?: () => void
+  /** 可选微信式录音回调（传入合成好的音频 File，默认走附件上传链路） */
+  onRecordVoice?: (file: File) => void | Promise<void>
   extraActions?: React.ReactNode
   showIcons?: boolean
   stopButtonVariant?: 'ghost' | 'secondary'
@@ -38,7 +72,7 @@ export interface CloudChatComposerProps {
 
 /**
  * 桌面端 CloudView 与云端 Web 共用的多行消息输入区：
- * 内置 Enter 发送 / Shift+Enter 换行 / IME 组合态保护 + 图片/文档附件选择与剪贴板粘贴。
+ * 内置 Enter 发送 / Shift+Enter 换行 / IME 组合态保护 + 图片/文档/语音附件选择、剪贴板粘贴、录音与引用回复。
  */
 export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   value,
@@ -54,6 +88,9 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   uploadingAttachments = false,
   onSelectFiles,
   onRemoveAttachment,
+  replyTo = null,
+  onClearReplyTo,
+  onRecordVoice,
   extraActions,
   showIcons = false,
   stopButtonVariant = 'secondary',
@@ -68,6 +105,129 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   const composingRef = useRef(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const pasteUploadLockRef = useRef(false)
+
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const cancelRecordRef = useRef(false)
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [recording, setRecording] = useState(false)
+  const [recordSeconds, setRecordSeconds] = useState(0)
+  const [recordError, setRecordError] = useState<string | null>(null)
+
+  const cleanupRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current)
+      recordTimerRef.current = null
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          track.stop()
+        } catch {
+          // ignore
+        }
+      }
+      streamRef.current = null
+    }
+    recorderRef.current = null
+    chunksRef.current = []
+    setRecording(false)
+    setRecordSeconds(0)
+  }
+
+  useEffect(() => {
+    return () => {
+      cancelRecordRef.current = true
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop()
+        } catch {
+          // ignore
+        }
+      }
+      cleanupRecording()
+    }
+  }, [])
+
+  const startRecording = async () => {
+    if (!onRecordVoice || recording || uploadingAttachments) return
+    setRecordError(null)
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setRecordError(translate(language, 'cloudVoiceUnsupported'))
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const picked = pickRecorderMimeType()
+      let recorder: MediaRecorder
+      try {
+        recorder = new MediaRecorder(stream, { mimeType: picked.mimeType })
+      } catch {
+        recorder = new MediaRecorder(stream)
+      }
+      streamRef.current = stream
+      recorderRef.current = recorder
+      chunksRef.current = []
+      cancelRecordRef.current = false
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          chunksRef.current.push(ev.data)
+        }
+      }
+      recorder.onstop = () => {
+        const wasCanceled = cancelRecordRef.current
+        const mime = (recorder.mimeType || picked.mimeType).split(';')[0] || 'audio/webm'
+        const blob = new Blob(chunksRef.current, { type: mime })
+        cleanupRecording()
+        if (!wasCanceled && blob.size > 0) {
+          const ext = mime.includes('mp4')
+            ? 'm4a'
+            : mime.includes('ogg')
+              ? 'ogg'
+              : mime.includes('mpeg')
+                ? 'mp3'
+                : 'webm'
+          const file = new File([blob], `voice-${Date.now()}.${ext}`, { type: mime })
+          void Promise.resolve(onRecordVoice(file))
+        }
+      }
+      recorder.start(250)
+      setRecording(true)
+      setRecordSeconds(0)
+      const startedAt = Date.now()
+      recordTimerRef.current = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000)
+        setRecordSeconds(elapsed)
+        if (elapsed >= MAX_RECORDING_SECONDS) {
+          if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+            recorderRef.current.stop()
+          }
+        }
+      }, 500)
+    } catch {
+      cleanupRecording()
+      setRecordError(translate(language, 'cloudVoiceUnsupported'))
+    }
+  }
+
+  const stopRecording = (cancel: boolean) => {
+    cancelRecordRef.current = cancel
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop()
+      } catch {
+        cleanupRecording()
+      }
+    } else {
+      cleanupRecording()
+    }
+  }
 
   const handleSelectFilesLocked = (files: File[]) => {
     if (!onSelectFiles || files.length === 0) return
@@ -87,11 +247,30 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
           ? translate(language, 'cloudAgentReplying')
           : ''
 
-  const canSend = (value.trim().length > 0 || attachments.length > 0) && !uploadingAttachments
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !uploadingAttachments && !recording
 
   return (
     <div className={className}>
       <div className={innerClassName}>
+        {replyTo && (
+          <div className="flex items-center gap-2 rounded border border-rule-divide bg-surface px-2.5 py-1">
+            <Reply size={12} className="flex-shrink-0 text-accent" aria-hidden="true" />
+            <Caption className="min-w-0 flex-1 truncate text-ink-muted">
+              <span className="font-medium text-ink">{replyTo.senderLabel}</span>: {replyTo.preview}
+            </Caption>
+            {onClearReplyTo && (
+              <button
+                type="button"
+                aria-label={translate(language, 'close')}
+                onClick={onClearReplyTo}
+                className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm text-ink-muted hover:bg-hover hover:text-ink"
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
         {attachments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             {attachments.map((att) => {
@@ -109,6 +288,8 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
                     />
                   ) : att.kind === 'image' ? (
                     <ImageIcon size={12} className="flex-shrink-0 text-accent" aria-hidden="true" />
+                  ) : att.kind === 'audio' ? (
+                    <Volume2 size={12} className="flex-shrink-0 text-accent" aria-hidden="true" />
                   ) : (
                     <FileText size={12} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
                   )}
@@ -166,6 +347,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
             }
           }}
         />
+        {recordError && <Caption className="text-danger">{recordError}</Caption>}
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="primary" size="sm" disabled={!canSend} onClick={onSend}>
             {showIcons && <Send size={13} aria-hidden="true" />}
@@ -180,6 +362,43 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
             {showIcons && <Square size={13} aria-hidden="true" />}
             {translate(language, 'cloudStopReply')}
           </Button>
+          {onRecordVoice &&
+            (recording ? (
+              <div className="inline-flex items-center gap-1.5 rounded border border-accent bg-sunken px-2 py-0.5">
+                <Caption className="text-accent">
+                  {translate(language, 'cloudVoiceRecording')} {recordSeconds}s
+                </Caption>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => stopRecording(false)}
+                >
+                  <Square size={11} aria-hidden="true" />
+                  {translate(language, 'cloudVoiceStopRecord')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => stopRecording(true)}
+                >
+                  {translate(language, 'cloudVoiceCancelRecord')}
+                </Button>
+              </div>
+            ) : (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={uploadingAttachments}
+                onClick={() => void startRecording()}
+                aria-label={translate(language, 'cloudVoiceStartRecord')}
+              >
+                <Mic size={13} aria-hidden="true" />
+                {translate(language, 'cloudVoiceStartRecord')}
+              </Button>
+            ))}
           {onSelectFiles && (
             <>
               <input
@@ -197,7 +416,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={uploadingAttachments}
+                disabled={uploadingAttachments || recording}
                 onClick={() => fileInputRef.current?.click()}
               >
                 {uploadingAttachments ? (

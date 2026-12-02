@@ -8,7 +8,7 @@ import {
 } from '@pi-workbench/i18n'
 import { Button, Caption, IconButton, Modal } from '@pi-workbench/ui'
 import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
-import type { CloudRoleSummaryRow } from './types'
+import { isCompanionRoleRow, type CloudRoleSummaryRow } from './types'
 
 export interface CloudRoleSidebarProps {
   roles: CloudRoleSummaryRow[]
@@ -38,7 +38,11 @@ const RoleItemRow: React.FC<RoleItemRowProps> = ({
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const isBusy = role.status === 'thinking' || role.status === 'replying'
-  const subtitle = role.lastMessagePreview || role.description
+  const isCompanion = isCompanionRoleRow(role)
+  const subtitle =
+    isCompanion && isBusy
+      ? t('cloudRolesCompanionTyping')
+      : role.lastMessagePreview || role.description
 
   return (
     <div
@@ -70,6 +74,11 @@ const RoleItemRow: React.FC<RoleItemRowProps> = ({
             {role.isDefault && role.name !== t('cloudRolesDefaultBadge') && (
               <span className="type-caption flex-shrink-0 rounded-sm border border-rule-hairline bg-sunken px-1 text-ink-muted">
                 {t('cloudRolesDefaultBadge')}
+              </span>
+            )}
+            {isCompanion && !role.archived && (
+              <span className="type-caption flex-shrink-0 rounded-sm border border-accent bg-sunken px-1 text-accent">
+                {t('cloudRolesCompanionBadge')}
               </span>
             )}
             {role.archived && (

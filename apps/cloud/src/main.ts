@@ -14,6 +14,7 @@ import {
   CLOUD_PROTOCOL_CAPABILITIES,
   CLOUD_PROTOCOL_VERSION,
   CLOUD_WS_PATHS,
+  isCompanionModeConfig,
   isTerminalTaskStatus,
   normalizeResumeCursor,
   type ClientToServerFrame,
@@ -48,7 +49,11 @@ import {
   compileRoleToolPolicy,
   resolveEffectiveSubagentMemoryContext,
 } from './roles/role-policy.js'
-import { readRoleSoulFromDisk, syncRoleFilesOnStartup } from './roles/role-files.js'
+import {
+  readRoleExamplesFromDisk,
+  readRoleSoulFromDisk,
+  syncRoleFilesOnStartup,
+} from './roles/role-files.js'
 import {
   CloudApprovalBroker,
   normalizeCloudApprovalDecision,
@@ -74,9 +79,14 @@ import {
 import { probeProviderKey } from './agent/provider-models.js'
 import { createCloudCredentialStore } from './secure/cloud-credentials.js'
 import { CloudMemoryStore } from './memory/memory-store.js'
+import { CloudEmbeddingService } from './memory/embedding-service.js'
+import { CloudProactiveEngine } from './companion/proactive-engine.js'
+import { CloudVoiceService } from './companion/voice-service.js'
 import {
   CLOUD_DREAM_IDLE_MS,
+  CLOUD_IDLE_EXTRACT_MS,
   createCloudMemoryExtension,
+  extractIdleCompanionMemories,
   runDreamConsolidation,
   type AuxiliaryCompleter,
 } from './memory/memory-engine.js'
@@ -105,6 +115,9 @@ export interface CloudServer {
   approvalBroker: CloudApprovalBroker
   subagents: CloudSubagentRunner
   pushService: CloudPushService
+  embeddingService: CloudEmbeddingService
+  proactiveEngine: CloudProactiveEngine
+  voiceService: CloudVoiceService
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -138,6 +151,16 @@ export interface CloudServerHooks {
   vapidSubject?: string
   /** 覆盖启动后的远端模型目录网络刷新（默认 true；测试可设为 false 避免后台外网写盘） */
   allowModelNetwork?: boolean
+  /** 覆盖陪伴角色静默记忆增量抽取阈值（毫秒，默认 8 分钟；测试可缩短） */
+  companionIdleExtractMs?: number
+  /** 覆盖本地 Embedding 空闲卸载时长（毫秒，默认 15 分钟；测试可缩短） */
+  embeddingIdleUnloadMs?: number
+  /** 测试注入确定性文本向量化函数（跳过真实 ONNX 模型下载） */
+  embedTexts?: (texts: string[], model: string) => Promise<Float32Array[]>
+  /** 覆盖陪伴主动关怀心跳间隔（毫秒，默认 30 分钟；测试可缩短或调大） */
+  proactiveIntervalMs?: number
+  /** 覆盖语音服务 STT/TTS 请求（测试避免打公网） */
+  voiceFetch?: typeof fetch
 }
 
 export async function createCloudServer(
@@ -194,6 +217,24 @@ export async function createCloudServer(
     ...(hooks.pushFetch ? { fetchImpl: hooks.pushFetch } : {}),
     logger,
   })
+  const embeddingService = new CloudEmbeddingService({
+    dataDir: config.dataDir,
+    store,
+    memoryStore,
+    encryptionKey: config.encryptionKey,
+    ...(hooks.embeddingIdleUnloadMs !== undefined
+      ? { idleUnloadMs: hooks.embeddingIdleUnloadMs }
+      : {}),
+    ...(hooks.embedTexts ? { embedTexts: hooks.embedTexts } : {}),
+    logger,
+  })
+  const voiceService = new CloudVoiceService({
+    dataDir: config.dataDir,
+    store,
+    encryptionKey: config.encryptionKey,
+    ...(hooks.voiceFetch ? { fetchImpl: hooks.voiceFetch } : {}),
+    logger,
+  })
 
   // D9：生产环境若尚无管理员账号且未显式提供 PI_CLOUD_SETUP_TOKEN，
   // 启动时自动生成一次性 32 字符随机口令驻留内存并打印一次日志，彻底杜绝公网首启抢注。
@@ -228,6 +269,10 @@ export async function createCloudServer(
     getHub: () => hubRef as Hub,
     getDispatcher: () => dispatcherRef as TaskDispatcher,
     attachments,
+    transcribeAudio: async ({ bytes, filename, mimeType }) => {
+      if (!voiceService.isConfigured()) return null
+      return voiceService.transcribeAudio({ bytes, filename, mimeType })
+    },
     ensureAgent: () => ensureAgent(),
     getActiveSubagentCount: (roleId) => subagentsRef?.activeCountForRole(roleId) ?? 0,
     ...(hooks.subagentEventThrottleMs !== undefined
@@ -824,6 +869,25 @@ export async function createCloudServer(
     }
   }
 
+  const completeAuxiliary: AuxiliaryCompleter =
+    hooks.completeAuxiliary ??
+    ((systemPrompt, userPrompt, options) =>
+      agent.completeAuxiliaryPrompt(systemPrompt, userPrompt, options))
+
+  const proactiveEngine = new CloudProactiveEngine({
+    store,
+    memoryStore,
+    sessionPool,
+    pushService,
+    completeAuxiliary,
+    isAgentReady: () => agentReady,
+    ...(hooks.proactiveIntervalMs !== undefined
+      ? { intervalMs: hooks.proactiveIntervalMs }
+      : {}),
+    logger,
+  })
+  proactiveEngine.start()
+
   const router = buildRouter({
     config,
     store,
@@ -843,6 +907,8 @@ export async function createCloudServer(
       lastReadSeqByRole.delete(roleId)
       persistedReadAtByRole.delete(roleId)
       persistedRoleUnreadCache.delete(roleId)
+      roleLastSettledAt.delete(roleId)
+      idleExtractBackoffUntil.delete(roleId)
     },
     onConfigChanged: () => {
       if (!closing && agentReady && !sessionPool.hasAnyBusy() && !subagents.hasActiveRuns()) {
@@ -873,6 +939,12 @@ export async function createCloudServer(
     approvalBroker,
     subagents,
     pushService,
+    embeddingService,
+    proactiveEngine,
+    voiceService,
+    onReactionUpdated: (roleId, messageId, reactions) => {
+      hub.publish({ type: 'reaction_updated', roleId, messageId, reactions, at: Date.now() })
+    },
     isProduction,
     logger,
   })
@@ -1567,11 +1639,70 @@ export async function createCloudServer(
   let lastDreamSettledAt = 0
   let dreamBackoffUntil = 0
   let dreamConsecutiveFailures = 0
+  const companionIdleExtractMs =
+    typeof hooks.companionIdleExtractMs === 'number' && Number.isFinite(hooks.companionIdleExtractMs)
+      ? Math.max(100, hooks.companionIdleExtractMs)
+      : CLOUD_IDLE_EXTRACT_MS
+  const roleLastSettledAt = new Map<string, number>()
+  const idleExtractingRoles = new Set<string>()
+  const idleExtractBackoffUntil = new Map<string, number>()
+  const activeIdleExtracts = new Set<Promise<void>>()
 
-  const completeAuxiliary: AuxiliaryCompleter =
-    hooks.completeAuxiliary ??
-    ((systemPrompt, userPrompt, options) =>
-      agent.completeAuxiliaryPrompt(systemPrompt, userPrompt, options))
+  function runIdleCompanionExtractForRole(roleId: string): void {
+    if (closing || !agentReady || idleExtractingRoles.has(roleId)) return
+    const role = store.getRole(roleId)
+    if (
+      !role ||
+      role.archived ||
+      !isCompanionModeConfig(role.companionConfig) ||
+      role.capabilities.memoryReadWrite === false
+    ) {
+      roleLastSettledAt.delete(roleId)
+      return
+    }
+    idleExtractingRoles.add(roleId)
+    const task = (async () => {
+      try {
+        const loaded = sessionPool.getIfLoaded(roleId)
+        if (!loaded) {
+          roleLastSettledAt.delete(roleId)
+          return
+        }
+        const history = await loaded.history()
+        if (closing) return
+        const { added, livingState } = await extractIdleCompanionMemories({
+          role,
+          messages: history
+            .filter(
+              (m): m is typeof m & { role: 'user' | 'assistant' } =>
+                m.role === 'user' || m.role === 'assistant'
+            )
+            .map((m) => ({ id: m.id, role: m.role, text: m.text, at: m.at })),
+          memoryStore,
+          cloudStore: store,
+          complete: completeAuxiliary,
+          now: Date.now(),
+        })
+        roleLastSettledAt.delete(roleId)
+        idleExtractBackoffUntil.delete(roleId)
+        if (added.length > 0 || livingState) {
+          logger.info(
+            `[cloud] companion idle extract (${role.id}): +${added.length} memories, livingState=${Boolean(livingState?.summary)}`
+          )
+        }
+        if (added.length > 0) {
+          void embeddingService.indexMissingMemories(16)
+        }
+      } catch (error) {
+        idleExtractBackoffUntil.set(roleId, Date.now() + 5 * 60_000)
+        logger.warn(`[cloud] companion idle extract failed (${roleId}):`, error)
+      } finally {
+        idleExtractingRoles.delete(roleId)
+      }
+    })()
+    activeIdleExtracts.add(task)
+    void task.finally(() => activeIdleExtracts.delete(task))
+  }
 
   async function triggerDream(trigger: 'idle' | 'manual', targetRoleId?: string | null) {
     if (dreamRunning) return null
@@ -1580,18 +1711,21 @@ export async function createCloudServer(
       if (trigger === 'manual') {
         await ensureAgent().catch(() => false)
       }
-      const validRoleIds = new Set(
-        store
-          .listRoles({ includeArchived: targetRoleId !== undefined })
-          .map((role) => role.id)
-      )
+      const allActiveRoles = store.listRoles({ includeArchived: targetRoleId !== undefined })
+      const validRoleIds = new Set(allActiveRoles.map((role) => role.id))
+      const notifPrefs = store.getNotificationPrefs()
       const record = await runDreamConsolidation(
         memoryStore,
         trigger,
         completeAuxiliary,
         Date.now(),
         targetRoleId,
-        { validRoleIds }
+        {
+          validRoleIds,
+          cloudStore: store,
+          companionRoles: allActiveRoles,
+          timezone: notifPrefs?.quietTimezone || 'Asia/Shanghai',
+        }
       )
       dreamConsecutiveFailures = 0
       dreamBackoffUntil = 0
@@ -1698,23 +1832,53 @@ export async function createCloudServer(
           }),
           createCloudMemoryExtension(memoryStore, {
             complete: completeAuxiliary,
+            onExtracted: () => {
+              void embeddingService.indexMissingMemories(16)
+            },
             logger,
-            resolveRoleContext: async () => {
+            resolveRoleContext: async (queryText) => {
               const role = store.getRole(roleId)
-              const roleSoulText = role
-                ? await readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
-                : undefined
+              const [roleSoulText, roleExamplesText, semanticScores] = await Promise.all([
+                role
+                  ? readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
+                  : Promise.resolve(undefined),
+                role ? readRoleExamplesFromDisk(config.dataDir, role.id) : Promise.resolve(undefined),
+                embeddingService.scoreMemoriesForQuery(queryText),
+              ])
               const delegatableRoles = role?.capabilities.subagents
                 ? store.listRoles({ includeArchived: false })
                 : undefined
-              return { role, roleSoulText, delegatableRoles }
+              const notifPrefs = store.getNotificationPrefs()
+              const loadedSession = sessionPool.getIfLoaded(roleId)
+              const lastUserMessageAt =
+                loadedSession?.getPreviousInteractionAt() ?? role?.lastMessageAt ?? null
+              const livingState = store.getRoleLivingState(roleId)
+              return {
+                role,
+                roleSoulText,
+                roleExamplesText,
+                delegatableRoles,
+                livingState,
+                semanticScores,
+                temporalContext: {
+                  nowMs: Date.now(),
+                  timezone: notifPrefs?.quietTimezone || 'Asia/Shanghai',
+                  lastUserMessageAt,
+                },
+              }
             },
           }),
         ]
       },
       getDefaultPermissionLevel: () => 'auto',
       onAgentSettled: (sessionId) => {
-        lastActivityAt = Date.now()
+        const now = Date.now()
+        lastActivityAt = now
+        const settledRoleId = sessionPool.resolveRoleIdForSession(sessionId)
+        const settledRole = store.getRole(settledRoleId)
+        if (settledRole && !settledRole.archived && isCompanionModeConfig(settledRole.companionConfig)) {
+          roleLastSettledAt.set(settledRoleId, now)
+        }
         sessionPool.onAgentSettled(sessionId)
       },
     })
@@ -1923,7 +2087,29 @@ export async function createCloudServer(
       lastAttachmentPruneAt = now
       runAttachmentPrune((error) => logger.warn('[cloud] periodic attachment prune failed:', error))
     }
+    // Phase 2.2：陪伴角色对话静默达阈值后增量抽取情景记忆并刷新 Living State
+    if (agentReady && !sessionPool.hasAnyBusy() && !subagents.hasActiveRuns()) {
+      for (const [roleId, settledAt] of roleLastSettledAt.entries()) {
+        if (
+          now - settledAt >= companionIdleExtractMs &&
+          now >= (idleExtractBackoffUntil.get(roleId) ?? 0) &&
+          !idleExtractingRoles.has(roleId)
+        ) {
+          runIdleCompanionExtractForRole(roleId)
+        }
+      }
+    }
     const lastDreamAnchor = Math.max(memoryStore.lastDreamAt(), lastDreamSettledAt)
+    const hasFreshAutoMemory = memoryStore
+      .listMemories()
+      .some((item) => item.source === 'auto' && !item.pinned && item.updatedAt > lastDreamAnchor)
+    const hasFreshCompanionLiving = store
+      .listRoles({ includeArchived: false })
+      .some(
+        (role) =>
+          isCompanionModeConfig(role.companionConfig) &&
+          (store.getRoleLivingState(role.id)?.updatedAt ?? 0) > lastDreamAnchor
+      )
     if (
       agentReady &&
       !dreamRunning &&
@@ -1933,12 +2119,7 @@ export async function createCloudServer(
       now >= dreamBackoffUntil &&
       now - lastActivityAt >= CLOUD_DREAM_IDLE_MS &&
       lastActivityAt > lastDreamAnchor &&
-      memoryStore
-        .listMemories()
-        .some(
-          (item) =>
-            item.source === 'auto' && !item.pinned && item.updatedAt > lastDreamAnchor
-        )
+      (hasFreshAutoMemory || hasFreshCompanionLiving)
     ) {
       void triggerDream('idle')
     }
@@ -1957,6 +2138,9 @@ export async function createCloudServer(
     approvalBroker,
     subagents,
     pushService,
+    embeddingService,
+    proactiveEngine,
+    voiceService,
     hub,
     dispatcher,
     session,
@@ -2016,6 +2200,7 @@ export async function createCloudServer(
         }
         // 2. 停止调度器、审批代理、后台子任务与 WS 连接并等在途设备帧与后台子任务收尾
         scheduler.stop()
+        proactiveEngine.stop()
         approvalBroker.dispose('Cloud service is shutting down.')
         subagents.dispose()
         hub.stop()
@@ -2024,15 +2209,20 @@ export async function createCloudServer(
         await Promise.allSettled([
           ...deviceFrameChains.values(),
           scheduler.awaitIdle(3_000),
+          proactiveEngine.awaitIdle(3_000),
           subagents.awaitIdle(3_000),
         ])
         // 3. 停止并释放云端 Agent（先等在途冷数据预热、附件清理与初始化/重载收尾，确保所有句柄与 McpClientHost 子进程完整关闭）
         sessionPool.dispose()
         if (coldMetadataHydrating) await coldMetadataHydrating.catch(() => undefined)
         if (activeAttachmentPrune) await activeAttachmentPrune.catch(() => undefined)
+        if (activeIdleExtracts.size > 0) {
+          await Promise.allSettled([...activeIdleExtracts])
+        }
         if (applyingConfig) await applyingConfig.catch(() => undefined)
         if (agentInitializing) await agentInitializing.catch(() => undefined)
         await sessionPool.stopAllReplies().catch(() => undefined)
+        await embeddingService.dispose().catch(() => undefined)
         await agent.dispose().catch(() => undefined)
         // 4. 最后刷盘并关闭 store，确保上述所有收尾逻辑都不碰已关闭句柄
         await memoryStore.flush().catch(() => undefined)

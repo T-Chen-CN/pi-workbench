@@ -134,6 +134,7 @@ function pickSessionSlice(state: CloudState): CloudSessionState {
     agentStatus: state.agentStatus,
     canStopReply: state.canStopReply,
     stoppingTaskIds: state.stoppingTaskIds,
+    reactionsByRole: state.reactionsByRole,
   }
 }
 

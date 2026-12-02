@@ -775,6 +775,79 @@ const mockAPI = {
     success: false,
     error: 'Cloud roles are only available in the Electron app',
   }),
+  cloudRolesLivingStateGet: async () => ({
+    success: false,
+    livingState: null,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesLivingStateSave: async () => ({
+    success: false,
+    livingState: null,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesDiaryList: async () => ({
+    success: false,
+    entries: [],
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesDiarySave: async () => ({
+    success: false,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesDiaryDelete: async () => ({
+    success: false,
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesProactiveLogs: async () => ({
+    success: false,
+    logs: [],
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudEmbeddingGet: async () => ({
+    success: false,
+    error: 'Cloud embedding is only available in the Electron app',
+  }),
+  cloudEmbeddingSave: async () => ({
+    success: false,
+    error: 'Cloud embedding is only available in the Electron app',
+  }),
+  cloudEmbeddingWarmup: async () => ({
+    success: false,
+    error: 'Cloud embedding is only available in the Electron app',
+  }),
+  cloudEmbeddingUnload: async () => ({
+    success: false,
+    error: 'Cloud embedding is only available in the Electron app',
+  }),
+  cloudVoiceGet: async () => ({
+    success: false,
+    error: 'Cloud voice is only available in the Electron app',
+  }),
+  cloudVoiceSave: async () => ({
+    success: false,
+    error: 'Cloud voice is only available in the Electron app',
+  }),
+  cloudVoiceTranscribe: async () => ({
+    success: false,
+    error: 'Cloud voice is only available in the Electron app',
+  }),
+  cloudVoiceTts: async () => ({
+    success: false,
+    error: 'Cloud voice is only available in the Electron app',
+  }),
+  cloudAttachmentsAudioUrl: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
+  cloudRolesReactionsList: async () => ({
+    success: false,
+    reactions: [],
+    error: 'Cloud reactions are only available in the Electron app',
+  }),
+  cloudRolesReactionsToggle: async () => ({
+    success: false,
+    error: 'Cloud reactions are only available in the Electron app',
+  }),
   onCloudClientFrame: (_callback: (frame: unknown) => void) => () => {},
   onCloudClientState: (_callback: (state: CloudClientState) => void) => () => {},
 
@@ -1286,6 +1359,32 @@ export const api = {
   cloudRolesCreate: createContractApiCall(getBridge, 'cloudRolesCreate'),
   cloudRolesUpdate: createContractApiCall(getBridge, 'cloudRolesUpdate'),
   cloudRolesDelete: createContractApiCall(getBridge, 'cloudRolesDelete'),
+  cloudRolesLivingStateGet: createContractApiCall(getBridge, 'cloudRolesLivingStateGet'),
+  cloudRolesLivingStateSave: createContractApiCall(getBridge, 'cloudRolesLivingStateSave'),
+  cloudRolesDiaryList: createContractApiCall(getBridge, 'cloudRolesDiaryList', {
+    fallback: () => ({ success: false, entries: [], error: 'Electron bridge unavailable' }),
+    onError: (error) => ({ success: false, entries: [], error }),
+  }),
+  cloudRolesDiarySave: createContractApiCall(getBridge, 'cloudRolesDiarySave'),
+  cloudRolesDiaryDelete: createContractApiCall(getBridge, 'cloudRolesDiaryDelete'),
+  cloudRolesProactiveLogs: createContractApiCall(getBridge, 'cloudRolesProactiveLogs', {
+    fallback: () => ({ success: false, logs: [], error: 'Electron bridge unavailable' }),
+    onError: (error) => ({ success: false, logs: [], error }),
+  }),
+  cloudEmbeddingGet: createContractApiCall(getBridge, 'cloudEmbeddingGet'),
+  cloudEmbeddingSave: createContractApiCall(getBridge, 'cloudEmbeddingSave'),
+  cloudEmbeddingWarmup: createContractApiCall(getBridge, 'cloudEmbeddingWarmup'),
+  cloudEmbeddingUnload: createContractApiCall(getBridge, 'cloudEmbeddingUnload'),
+  cloudVoiceGet: createContractApiCall(getBridge, 'cloudVoiceGet'),
+  cloudVoiceSave: createContractApiCall(getBridge, 'cloudVoiceSave'),
+  cloudVoiceTranscribe: createContractApiCall(getBridge, 'cloudVoiceTranscribe'),
+  cloudVoiceTts: createContractApiCall(getBridge, 'cloudVoiceTts'),
+  cloudAttachmentsAudioUrl: createContractApiCall(getBridge, 'cloudAttachmentsAudioUrl'),
+  cloudRolesReactionsList: createContractApiCall(getBridge, 'cloudRolesReactionsList', {
+    fallback: () => ({ success: false, reactions: [], error: 'Electron bridge unavailable' }),
+    onError: (error) => ({ success: false, reactions: [], error }),
+  }),
+  cloudRolesReactionsToggle: createContractApiCall(getBridge, 'cloudRolesReactionsToggle'),
   onCloudClientFrame: createContractEventSub(getBridge, 'onCloudClientFrame'),
   onCloudClientState: createContractEventSub(getBridge, 'onCloudClientState'),
 

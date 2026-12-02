@@ -9,18 +9,21 @@ import {
   type CloudClientState,
   type CloudConfigInput,
   type CloudDeviceState,
+  type CloudEmbeddingSaveInputContract,
   type CloudKnowledgeAddNoteInputContract,
   type CloudKnowledgeUpdateInputContract,
   type CloudKnowledgeUploadInputContract,
   type CloudMcpTestInput,
   type CloudNotificationPrefsInputContract,
   type CloudPairInput,
+  type CloudRoleOpenThreadContract,
   type CloudRoleSaveInputContract,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
   type CloudSessionHistoryInputContract,
   type CloudToolApprovalActionContract,
   type CloudToolApprovalPolicyContract,
+  type CloudVoiceSaveInputContract,
   type CloudWebSearchSaveInput,
   type ElectronAPIContract,
   type IpcInvokeChannel,
@@ -229,6 +232,42 @@ const electronAPI: ElectronAPIContract = {
     invoke('cloud:roles:update', input),
   cloudRolesDelete: (input: { id: string; deleteMemories?: boolean }) =>
     invoke('cloud:roles:delete', input),
+  cloudRolesLivingStateGet: (roleId: string) => invoke('cloud:roles:livingState:get', roleId),
+  cloudRolesLivingStateSave: (input: {
+    roleId: string
+    summary: string
+    moodHint: string
+    openThreads: CloudRoleOpenThreadContract[]
+  }) => invoke('cloud:roles:livingState:save', input),
+  cloudRolesDiaryList: (roleId: string, limit?: number) =>
+    invoke('cloud:roles:diary:list', roleId, limit),
+  cloudRolesDiarySave: (input: {
+    roleId: string
+    dateKey: string
+    content: string
+    mood?: string | null
+  }) => invoke('cloud:roles:diary:save', input),
+  cloudRolesDiaryDelete: (input: { roleId: string; entryId: string }) =>
+    invoke('cloud:roles:diary:delete', input),
+  cloudRolesProactiveLogs: (roleId: string, limit?: number) =>
+    invoke('cloud:roles:proactiveLogs', roleId, limit),
+  cloudEmbeddingGet: () => invoke('cloud:embedding:get'),
+  cloudEmbeddingSave: (input: CloudEmbeddingSaveInputContract) =>
+    invoke('cloud:embedding:save', input),
+  cloudEmbeddingWarmup: () => invoke('cloud:embedding:warmup'),
+  cloudEmbeddingUnload: () => invoke('cloud:embedding:unload'),
+  cloudVoiceGet: () => invoke('cloud:voice:get'),
+  cloudVoiceSave: (input: CloudVoiceSaveInputContract) => invoke('cloud:voice:save', input),
+  cloudVoiceTranscribe: (attachmentId: string) => invoke('cloud:voice:transcribe', attachmentId),
+  cloudVoiceTts: (input: { text: string; roleId?: string; voiceId?: string; speed?: number }) =>
+    invoke('cloud:voice:tts', input),
+  cloudAttachmentsAudioUrl: (id: string) => invoke('cloud:attachments:audioUrl', id),
+  cloudRolesReactionsList: (roleId: string) => invoke('cloud:roles:reactions:list', roleId),
+  cloudRolesReactionsToggle: (input: {
+    roleId: string
+    messageId: string
+    reactionKey: string
+  }) => invoke('cloud:roles:reactions:toggle', input),
   onCloudState: (callback: (state: CloudDeviceState) => void) => {
     const listener = (_event: IpcRendererEvent, state: CloudDeviceState) => callback(state)
     ipcRenderer.on('cloud:state', listener)

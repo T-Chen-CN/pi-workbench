@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react'
-import { Pencil, Pin, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { Pencil, Pin, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { translate, type Language, type TranslationKey } from '@pi-workbench/i18n'
 import {
   Button,
@@ -20,6 +20,9 @@ import type {
   CloudDreamItem,
   CloudMemoryItem,
   CloudMemoryKind,
+  CloudRoleDiaryRow,
+  CloudRoleLivingStateRow,
+  CloudRoleOpenThreadRow,
   CloudRoleSummaryRow,
 } from './types'
 
@@ -29,6 +32,10 @@ export const CLOUD_MEMORY_KINDS: readonly CloudMemoryKind[] = [
   'project',
   'decision',
   'todo',
+  'episode',
+  'milestone',
+  'boundary',
+  'relationship',
 ] as const
 
 const MEMORY_KIND_KEY: Record<CloudMemoryKind, TranslationKey> = {
@@ -37,6 +44,10 @@ const MEMORY_KIND_KEY: Record<CloudMemoryKind, TranslationKey> = {
   project: 'cloudMemoryKindProject',
   decision: 'cloudMemoryKindDecision',
   todo: 'cloudMemoryKindTodo',
+  episode: 'cloudMemoryKindEpisode',
+  milestone: 'cloudMemoryKindMilestone',
+  boundary: 'cloudMemoryKindBoundary',
+  relationship: 'cloudMemoryKindRelationship',
 }
 
 export function getCloudMemoryKindLabel(kind: CloudMemoryKind, language: Language = 'zh'): string {
@@ -92,6 +103,21 @@ export interface CloudMemoryManagerProps {
     roleId?: string
   }) => Promise<CloudMemoryMutationResult>
   onRunDream: (roleId?: string | null) => Promise<CloudMemoryDreamResult>
+  livingState?: CloudRoleLivingStateRow | null
+  onSaveLivingState?: (input: {
+    roleId: string
+    summary: string
+    moodHint: string
+    openThreads: CloudRoleOpenThreadRow[]
+  }) => Promise<CloudMemoryMutationResult>
+  diaries?: CloudRoleDiaryRow[]
+  onSaveDiary?: (input: {
+    roleId: string
+    dateKey: string
+    content: string
+    mood?: string | null
+  }) => Promise<CloudMemoryMutationResult>
+  onDeleteDiary?: (input: { roleId: string; entryId: string }) => Promise<CloudMemoryMutationResult>
 }
 
 /**
@@ -117,8 +143,31 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   onDeleteMemory,
   onSaveDoc,
   onRunDream,
+  livingState = null,
+  onSaveLivingState,
+  diaries = [],
+  onSaveDiary,
+  onDeleteDiary,
 }) => {
-  const [tab, setTab] = useState<'memories' | 'docs' | 'dreams'>('memories')
+  const [tab, setTab] = useState<'memories' | 'docs' | 'dreams' | 'living' | 'diary'>('memories')
+  const [livingSummary, setLivingSummary] = useState('')
+  const [livingMood, setLivingMood] = useState('')
+  const [livingThreads, setLivingThreads] = useState<CloudRoleOpenThreadRow[]>([])
+  const [newThreadTopic, setNewThreadTopic] = useState('')
+  const [livingSaving, setLivingSaving] = useState(false)
+  const [livingFeedback, setLivingFeedback] = useState<FeedbackState>(null)
+
+  const [diaryDateKey, setDiaryDateKey] = useState(() => new Date().toISOString().slice(0, 10))
+  const [diaryMood, setDiaryMood] = useState('')
+  const [diaryContent, setDiaryContent] = useState('')
+  const [diarySaving, setDiarySaving] = useState(false)
+  const [diaryFeedback, setDiaryFeedback] = useState<FeedbackState>(null)
+
+  useEffect(() => {
+    setLivingSummary(livingState?.summary ?? '')
+    setLivingMood(livingState?.moodHint ?? '')
+    setLivingThreads(Array.isArray(livingState?.openThreads) ? livingState.openThreads : [])
+  }, [livingState, activeRoleId])
   const [kindFilter, setKindFilter] = useState<'all' | CloudMemoryKind>('all')
   const [kind, setKind] = useState<CloudMemoryKind>('fact')
   const [scopeFilter, setScopeFilter] = useState<string>('all')
@@ -591,16 +640,27 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
                   </div>
                 </div>
                 <p className="m-0 whitespace-pre-wrap type-body text-ink">{item.content}</p>
-                {Array.isArray(item.tags) && item.tags.length > 0 && (
+                {(item.eventAt || item.expiresAt || (Array.isArray(item.tags) && item.tags.length > 0)) && (
                   <div className="flex flex-wrap gap-1 pt-0.5">
-                    {item.tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="border border-rule-control bg-sunken px-1.5 py-0.5 type-data text-ink-muted"
-                      >
-                        {tag}
+                    {typeof item.eventAt === 'number' && item.eventAt > 0 && (
+                      <span className="border border-accent bg-sunken px-1.5 py-0.5 type-data text-accent">
+                        {new Date(item.eventAt).toLocaleDateString()}
                       </span>
-                    ))}
+                    )}
+                    {typeof item.expiresAt === 'number' && item.expiresAt > 0 && (
+                      <span className="border border-rule-control bg-sunken px-1.5 py-0.5 type-data text-ink-subtle">
+                        ~{new Date(item.expiresAt).toLocaleDateString()}
+                      </span>
+                    )}
+                    {Array.isArray(item.tags) &&
+                      item.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="border border-rule-control bg-sunken px-1.5 py-0.5 type-data text-ink-muted"
+                        >
+                          {tag}
+                        </span>
+                      ))}
                   </div>
                 )}
               </li>
@@ -774,6 +834,260 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
     </div>
   )
 
+  const showLivingStateTab = Boolean(onSaveLivingState)
+  const showDiaryTab = Boolean(onSaveDiary || onDeleteDiary || diaries.length > 0)
+
+  const handleSaveLivingState = async () => {
+    if (!onSaveLivingState || livingSaving) return
+    setLivingSaving(true)
+    setLivingFeedback(null)
+    try {
+      const res = await onSaveLivingState({
+        roleId: activeRoleId,
+        summary: livingSummary.trim(),
+        moodHint: livingMood.trim(),
+        openThreads: livingThreads,
+      })
+      if (res.ok) {
+        setLivingFeedback({ text: translate(language, 'cloudSaved'), tone: 'info' })
+      } else if (res.error) {
+        setLivingFeedback({ text: res.error, tone: 'error' })
+      }
+    } finally {
+      setLivingSaving(false)
+    }
+  }
+
+  const handleAddOpenThread = () => {
+    const topic = newThreadTopic.trim()
+    if (!topic) return
+    setLivingThreads((prev) => [
+      ...prev.slice(0, 7),
+      {
+        id: `th-${Date.now().toString(36)}`,
+        topic: topic.slice(0, 120),
+        createdAt: Date.now(),
+      },
+    ])
+    setNewThreadTopic('')
+  }
+
+  const handleSaveDiary = async () => {
+    if (!onSaveDiary || diarySaving) return
+    const trimmed = diaryContent.trim()
+    if (!trimmed) return
+    setDiarySaving(true)
+    setDiaryFeedback(null)
+    try {
+      const res = await onSaveDiary({
+        roleId: activeRoleId,
+        dateKey: diaryDateKey.trim() || new Date().toISOString().slice(0, 10),
+        content: trimmed,
+        mood: diaryMood.trim() || null,
+      })
+      if (res.ok) {
+        setDiaryContent('')
+        setDiaryMood('')
+        setDiaryFeedback({ text: translate(language, 'cloudSaved'), tone: 'info' })
+      } else if (res.error) {
+        setDiaryFeedback({ text: res.error, tone: 'error' })
+      }
+    } finally {
+      setDiarySaving(false)
+    }
+  }
+
+  const livingStateBody = (
+    <div className="flex flex-col gap-3">
+      {!livingState && !livingSummary && livingThreads.length === 0 && (
+        <Caption className="text-ink-muted">{translate(language, 'cloudLivingStateEmpty')}</Caption>
+      )}
+      <div className="flex flex-col gap-1.5">
+        <span className="type-label text-ink">
+          {translate(language, 'cloudLivingStateSummaryLabel')} ({currentRoleName})
+        </span>
+        <Textarea
+          aria-label={translate(language, 'cloudLivingStateSummaryLabel')}
+          rows={3}
+          value={livingSummary}
+          onChange={(event) => setLivingSummary(event.target.value)}
+        />
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <span className="type-label text-ink">
+          {translate(language, 'cloudLivingStateMoodLabel')}
+        </span>
+        <Input
+          aria-label={translate(language, 'cloudLivingStateMoodLabel')}
+          value={livingMood}
+          onChange={(event) => setLivingMood(event.target.value)}
+        />
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <span className="type-label text-ink">
+          {translate(language, 'cloudLivingStateThreadsLabel')}
+        </span>
+        <div className="flex items-center gap-2">
+          <Input
+            aria-label={translate(language, 'cloudLivingStateThreadsLabel')}
+            value={newThreadTopic}
+            onChange={(event) => setNewThreadTopic(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && newThreadTopic.trim()) {
+                event.preventDefault()
+                handleAddOpenThread()
+              }
+            }}
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!newThreadTopic.trim()}
+            onClick={handleAddOpenThread}
+          >
+            <Plus size={12} aria-hidden="true" />
+            {language === 'zh' ? '添加事项' : 'Add thread'}
+          </Button>
+        </div>
+        {livingThreads.length > 0 && (
+          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+            {livingThreads.map((thread) => (
+              <li
+                key={thread.id}
+                className="flex items-center justify-between gap-2 rounded border border-rule-divide bg-panel px-2.5 py-1.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="m-0 type-body text-ink">{thread.topic}</p>
+                  {thread.note && <Caption className="text-ink-muted">{thread.note}</Caption>}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={translate(language, 'delete')}
+                  onClick={() =>
+                    setLivingThreads((prev) => prev.filter((item) => item.id !== thread.id))
+                  }
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {livingFeedback && (
+        <Caption className={livingFeedback.tone === 'error' ? 'text-danger' : 'text-accent'}>
+          {livingFeedback.text}
+        </Caption>
+      )}
+      {onSaveLivingState && (
+        <div className="flex justify-end">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={livingSaving}
+            onClick={() => void handleSaveLivingState()}
+          >
+            {livingSaving ? <Spinner size={13} /> : null}
+            {translate(language, 'cloudLivingStateSave')}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+
+  const diaryBody = (
+    <div className="flex flex-col gap-3">
+      {onSaveDiary && (
+        <div className="flex flex-col gap-2 rounded border border-rule-divide bg-sunken p-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-36">
+              <Input
+                type="date"
+                aria-label={translate(language, 'cloudDiaryDateLabel')}
+                value={diaryDateKey}
+                onChange={(event) => setDiaryDateKey(event.target.value)}
+              />
+            </div>
+            <div className="flex-1">
+              <Input
+                aria-label={translate(language, 'cloudDiaryMoodLabel')}
+                placeholder={translate(language, 'cloudDiaryMoodLabel')}
+                value={diaryMood}
+                onChange={(event) => setDiaryMood(event.target.value)}
+              />
+            </div>
+          </div>
+          <Textarea
+            aria-label={translate(language, 'cloudMemoryTabDiary')}
+            rows={3}
+            value={diaryContent}
+            onChange={(event) => setDiaryContent(event.target.value)}
+          />
+          <div className="flex items-center justify-between gap-2">
+            {diaryFeedback ? (
+              <Caption className={diaryFeedback.tone === 'error' ? 'text-danger' : 'text-accent'}>
+                {diaryFeedback.text}
+              </Caption>
+            ) : (
+              <span />
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={diarySaving || !diaryContent.trim()}
+              onClick={() => void handleSaveDiary()}
+            >
+              {diarySaving ? <Spinner size={13} /> : null}
+              {language === 'zh' ? '保存日记' : 'Save diary'}
+            </Button>
+          </div>
+        </div>
+      )}
+      {diaries.length === 0 ? (
+        <Caption className="text-ink-muted">{translate(language, 'cloudDiaryEmpty')}</Caption>
+      ) : (
+        <ul
+          className={
+            isTabs
+              ? 'm-0 flex max-h-80 list-none flex-col gap-2 overflow-y-auto p-0'
+              : 'm-0 flex list-none flex-col gap-2 p-0'
+          }
+        >
+          {diaries.map((entry) => (
+            <li
+              key={entry.id}
+              className="flex flex-col gap-1 rounded border border-rule-divide bg-panel px-3 py-2"
+            >
+              <div className="flex items-center gap-2">
+                <DataText className="text-ink-muted">{entry.dateKey}</DataText>
+                {entry.mood && <Caption className="text-accent">{entry.mood}</Caption>}
+                {onDeleteDiary && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="ml-auto"
+                    aria-label={translate(language, 'cloudDiaryDelete')}
+                    onClick={() => {
+                      void onDeleteDiary({ roleId: entry.roleId, entryId: entry.id }).then((res) => {
+                        if (!res.ok && res.error) {
+                          setDiaryFeedback({ text: res.error, tone: 'error' })
+                        }
+                      })
+                    }}
+                  >
+                    <Trash2 size={12} aria-hidden="true" />
+                  </Button>
+                )}
+              </div>
+              <p className="m-0 whitespace-pre-wrap type-body text-ink">{entry.content}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+
   const deleteConfirmModal = confirmDelete ? (
     <CloudConfirmDangerModal
       open={Boolean(pendingDelete)}
@@ -837,6 +1151,22 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
               label={`${translate(language, 'cloudMemoryDreamsTab')} (${dreams.length})`}
               onSelect={() => setTab('dreams')}
             />
+            {showLivingStateTab && (
+              <Tab
+                size="sm"
+                active={tab === 'living'}
+                label={translate(language, 'cloudMemoryTabLivingState')}
+                onSelect={() => setTab('living')}
+              />
+            )}
+            {showDiaryTab && (
+              <Tab
+                size="sm"
+                active={tab === 'diary'}
+                label={`${translate(language, 'cloudMemoryTabDiary')} (${diaries.length})`}
+                onSelect={() => setTab('diary')}
+              />
+            )}
           </div>
           <div className="ml-auto pb-1">
             <Button variant="ghost" size="sm" onClick={() => void onRefresh()} disabled={loading}>
@@ -849,6 +1179,8 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
         {tab === 'memories' && memorySectionBody}
         {tab === 'docs' && docEditorBody}
         {tab === 'dreams' && dreamsBody}
+        {tab === 'living' && showLivingStateTab && livingStateBody}
+        {tab === 'diary' && showDiaryTab && diaryBody}
         {deleteConfirmModal}
       </div>
     )
@@ -874,6 +1206,20 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
         />
         <div className="mt-3">{memorySectionBody}</div>
       </Card>
+
+      {showLivingStateTab && (
+        <Card>
+          <CardHeader title={translate(language, 'cloudMemoryTabLivingState')} />
+          <div className="mt-3">{livingStateBody}</div>
+        </Card>
+      )}
+
+      {showDiaryTab && (
+        <Card>
+          <CardHeader title={translate(language, 'cloudMemoryTabDiary')} />
+          <div className="mt-3">{diaryBody}</div>
+        </Card>
+      )}
 
       <Card>
         <CardHeader title={translate(language, 'cloudWebDocsTitle')} action={docSwitcher} />

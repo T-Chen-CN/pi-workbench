@@ -25,15 +25,18 @@ import {
   CLOUD_DEFAULT_ROLE_ID,
   CLOUD_PROVIDER_PRESETS,
   CloudApprovalCard,
+  CloudAudioBubble,
   CloudAuthorizationCard,
   CloudChatComposer,
   CloudConfigForm,
   CloudWebSearchForm,
   CloudConfirmPlanModal,
   CloudDeviceList,
+  CloudEmbeddingSettings,
   CloudKnowledgeManager,
   CloudMcpManager,
   CloudMemoryManager,
+  CloudMessageActionBar,
   CloudNoticeCard,
   CloudNotificationSettings,
   CloudRoleEditorModal,
@@ -46,17 +49,24 @@ import {
   CloudTaskCard,
   CloudTraceSection,
   CloudUnitCard,
+  CloudVoiceSettings,
   Tab,
   TaskResultSection,
   cloudMcpStatusToInput,
   extractEarliestHistoryIndex,
   formatCloudTime,
   hydrateCloudMessage,
+  isCompanionRoleRow,
   mergeCloudSubagentRuns,
+  splitCompanionBubbles,
   type CloudAttachmentRow,
+  type CloudEmbeddingStatusView,
   type CloudKnowledgeDocItem,
   type CloudNotificationConfigView,
+  type CloudReplyQuote,
   type CloudRoleDetailRow,
+  type CloudRoleDiaryRow,
+  type CloudRoleLivingStateRow,
   type CloudRoleSaveInput,
   type CloudRoleSummaryRow,
   type CloudRoleTemplateRow,
@@ -66,6 +76,7 @@ import {
   type CloudSessionStatusView,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
+  type CloudVoiceConfigView,
 } from '@pi-workbench/cloud-ui'
 import type { McpServerInput, McpServerStatus } from 'pi-bridge/mcp'
 import type { WebSearchConfigView, WebSearchProviderId } from 'pi-bridge/web-search'
@@ -124,22 +135,40 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
   message,
   language,
   assistantLabel = 'CLOUD',
+  companionMode = false,
+  splitReplies = false,
+  hideTraces = false,
   canRetry,
   canEdit,
   onRetry,
   onEditResend,
   onOpenAttachment,
   resolveAttachmentThumbUrl,
+  resolveAudioSrc,
+  reactions,
+  voiceEnabled = false,
+  onPlayTts,
+  onReplyTo,
+  onToggleReaction,
 }: {
   message: CloudChatRow
   language: 'zh' | 'en'
   assistantLabel?: string
+  companionMode?: boolean
+  splitReplies?: boolean
+  hideTraces?: boolean
   canRetry?: boolean
   canEdit?: boolean
   onRetry?: () => void
   onEditResend?: (nextText: string) => void
   onOpenAttachment?: (attachment: CloudAttachmentRow) => void
   resolveAttachmentThumbUrl?: (attachment: CloudAttachmentRow) => string | undefined
+  resolveAudioSrc?: (attachment: CloudAttachmentRow) => Promise<string | null>
+  reactions?: readonly string[]
+  voiceEnabled?: boolean
+  onPlayTts?: (text: string) => Promise<string | null>
+  onReplyTo?: () => void
+  onToggleReaction?: (reactionKey: string) => void | Promise<void>
 }) {
   const t = useI18nStore((state) => state.t)
   const [editing, setEditing] = useState(false)
@@ -157,15 +186,24 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
     onEditResend?.(clean)
   }
 
+  const bubbles =
+    companionMode && splitReplies && message.role === 'assistant' && message.text
+      ? splitCompanionBubbles(message.text, Boolean(message.streaming))
+      : null
+
   return (
     <article
       className={
-        message.role === 'user'
-          ? 'group flex flex-col gap-1 border-l-2 border-accent pl-3'
-          : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
+        companionMode
+          ? message.role === 'user'
+            ? 'group flex flex-col items-end gap-1'
+            : 'group flex flex-col items-start gap-1'
+          : message.role === 'user'
+            ? 'group flex flex-col gap-1 border-l-2 border-accent pl-3'
+            : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
       }
     >
-      <div className="flex items-center gap-2 type-caption text-ink-muted">
+      <div className="flex w-full items-center gap-2 type-caption text-ink-muted">
         <span className="type-eyebrow">{message.role === 'user' ? 'YOU' : assistantLabel}</span>
         <span className="type-data">{formatTime(message.at)}</span>
         {message.streaming && (
@@ -195,7 +233,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
           </div>
         )}
       </div>
-      {message.role === 'assistant' && (
+      {message.role === 'assistant' && !hideTraces && (
         <CloudTraceSection
           messageId={message.id}
           thinking={message.thinking}
@@ -208,7 +246,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
         />
       )}
       {editing ? (
-        <div className="mt-1 flex flex-col gap-2">
+        <div className="mt-1 flex w-full flex-col gap-2">
           <Textarea
             rows={3}
             value={editDraft}
@@ -235,9 +273,42 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
       ) : (
         message.text &&
         (message.role === 'user' ? (
-          <p className="whitespace-pre-wrap break-words type-body text-ink">{message.text}</p>
+          <p
+            className={
+              companionMode
+                ? 'max-w-[85%] whitespace-pre-wrap break-words rounded border border-accent bg-panel px-3 py-2 type-body text-ink'
+                : 'whitespace-pre-wrap break-words type-body text-ink'
+            }
+          >
+            {message.text}
+          </p>
+        ) : bubbles && bubbles.length > 0 ? (
+          <div className="flex max-w-[88%] flex-col gap-1.5">
+            {bubbles.map((segment, segIdx) => {
+              const isTailStreaming = Boolean(message.streaming) && segIdx === bubbles.length - 1
+              return (
+                <div
+                  key={`${message.id}:b:${segIdx}`}
+                  className="chat-markdown rounded border border-rule-hairline bg-panel px-3 py-2 text-ink"
+                >
+                  <StreamingMarkdown
+                    content={segment}
+                    isStreaming={isTailStreaming}
+                    showCursor={isTailStreaming}
+                    highlight={segment.length <= 20_000}
+                  />
+                </div>
+              )
+            })}
+          </div>
         ) : (
-          <div className="chat-markdown text-ink">
+          <div
+            className={
+              companionMode
+                ? 'chat-markdown max-w-[88%] rounded border border-rule-hairline bg-panel px-3 py-2 text-ink'
+                : 'chat-markdown text-ink'
+            }
+          >
             <StreamingMarkdown
               content={message.text}
               isStreaming={Boolean(message.streaming)}
@@ -250,6 +321,16 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
       {message.attachments && message.attachments.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           {message.attachments.map((att) => {
+            if (att.kind === 'audio' && resolveAudioSrc) {
+              return (
+                <CloudAudioBubble
+                  key={att.id}
+                  attachment={att}
+                  language={language}
+                  resolveAudioSrc={resolveAudioSrc}
+                />
+              )
+            }
             const thumbUrl = att.kind === 'image' ? resolveAttachmentThumbUrl?.(att) : undefined
             const iconNode = thumbUrl ? (
               <img
@@ -287,6 +368,18 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
           })}
         </div>
       )}
+      {!message.streaming && !editing && (message.role === 'assistant' || companionMode) && (
+        <CloudMessageActionBar
+          messageId={message.id}
+          text={message.text}
+          language={language}
+          reactions={reactions}
+          voiceEnabled={voiceEnabled && message.role === 'assistant'}
+          onPlayTts={message.role === 'assistant' ? onPlayTts : undefined}
+          onReplyTo={onReplyTo}
+          onToggleReaction={onToggleReaction}
+        />
+      )}
       {message.error && <p className="type-data text-danger">{message.error}</p>}
     </article>
   )
@@ -318,6 +411,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const agentStatus = useCloudStore((state) => state.agentStatus)
   const canStopReply = useCloudStore((state) => state.canStopReply)
   const unreadCount = useCloudStore((state) => state.unreadCount)
+  const storeReactionsByRole = useCloudStore((state) => state.reactionsByRole)
 
   const init = useCloudStore((state) => state.init)
   const markRead = useCloudStore((state) => state.markRead)
@@ -840,9 +934,15 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     [activeRoleId]
   )
 
+  const [replyToByRole, setReplyToByRole] = useState<Record<string, CloudReplyQuote>>({})
+
   const send = useCallback(() => {
     const targetRoleId = activeRoleId
-    const body = (draftsByRole[targetRoleId] ?? '').trim()
+    const rawBody = (draftsByRole[targetRoleId] ?? '').trim()
+    const quote = replyToByRole[targetRoleId]
+    const body = quote
+      ? `> ${quote.senderLabel}: ${quote.preview.replace(/\s+/g, ' ').slice(0, 120)}\n\n${rawBody}`.trim()
+      : rawBody
     const toSend = attachmentsByRole[targetRoleId] ?? []
     if ((!body && toSend.length === 0) || sendingRef.current) return
     sendingRef.current = true
@@ -851,6 +951,12 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
         if (ok) {
           setDraftsByRole((prev) => ({ ...prev, [targetRoleId]: '' }))
           setAttachmentsByRole((prev) => ({ ...prev, [targetRoleId]: [] }))
+          setReplyToByRole((prev) => {
+            if (!prev[targetRoleId]) return prev
+            const next = { ...prev }
+            delete next[targetRoleId]
+            return next
+          })
           transcriptHandleRef.current?.scrollToBottom()
         } else {
           toast.error(useCloudStore.getState().error ?? t('unknownError'))
@@ -859,7 +965,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       .finally(() => {
         sendingRef.current = false
       })
-  }, [activeRoleId, draftsByRole, attachmentsByRole, say, t])
+  }, [activeRoleId, draftsByRole, attachmentsByRole, replyToByRole, say, t])
 
   const handleRetryLast = useCallback(() => {
     transcriptHandleRef.current?.scrollToBottom()
@@ -897,6 +1003,102 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     [authorizations, t]
   )
 
+  const [showCompanionTech, setShowCompanionTech] = useState(false)
+  const [fetchedReactionsByRole, setFetchedReactionsByRole] = useState<
+    Record<string, Record<string, string[]>>
+  >({})
+  const [voiceEnabledGlobal, setVoiceEnabledGlobal] = useState(false)
+  const audioUrlCacheRef = useRef<Map<string, string>>(new Map())
+  const ttsUrlCacheRef = useRef<Map<string, string>>(new Map())
+  const isCompanionMode = isCompanionRoleRow(activeRoleSummary)
+  const companionSplitReplies = Boolean(
+    isCompanionMode && activeRoleSummary?.companionConfig?.splitReplies !== false
+  )
+
+  useEffect(() => {
+    if (!linked || typeof api.cloudVoiceGet !== 'function') return
+    void api.cloudVoiceGet().then((res) => {
+      if (res.success && res.config) {
+        setVoiceEnabledGlobal(Boolean(res.config.enabled))
+      }
+    })
+  }, [linked])
+
+  useEffect(() => {
+    if (!linked || typeof api.cloudRolesReactionsList !== 'function') return
+    const target = activeRoleId
+    void api.cloudRolesReactionsList(target).then((res) => {
+      if (!res.success) return
+      const grouped: Record<string, string[]> = {}
+      for (const row of res.reactions) {
+        const list = grouped[row.messageId] ?? []
+        if (!list.includes(row.reactionKey)) list.push(row.reactionKey)
+        grouped[row.messageId] = list
+      }
+      setFetchedReactionsByRole((prev) => ({ ...prev, [target]: grouped }))
+    })
+  }, [linked, activeRoleId])
+
+  const resolveAudioSrc = useCallback(async (att: CloudAttachmentRow): Promise<string | null> => {
+    const cached = audioUrlCacheRef.current.get(att.id)
+    if (cached) return cached
+    if (typeof api.cloudAttachmentsAudioUrl !== 'function') return null
+    const res = await api.cloudAttachmentsAudioUrl(att.id)
+    if (res.success && res.dataUrl) {
+      audioUrlCacheRef.current.set(att.id, res.dataUrl)
+      return res.dataUrl
+    }
+    return null
+  }, [])
+
+  const handlePlayTts = useCallback(
+    async (text: string): Promise<string | null> => {
+      const cacheKey = `${activeRoleId}:${text}`
+      const cached = ttsUrlCacheRef.current.get(cacheKey)
+      if (cached) return cached
+      if (typeof api.cloudVoiceTts !== 'function') return null
+      const res = await api.cloudVoiceTts({ text, roleId: activeRoleId })
+      if (!res.success || !res.audioBase64) {
+        if (res.error) toast.error(res.error)
+        return null
+      }
+      const dataUrl = `data:${res.mimeType || 'audio/mpeg'};base64,${res.audioBase64}`
+      ttsUrlCacheRef.current.set(cacheKey, dataUrl)
+      return dataUrl
+    },
+    [activeRoleId]
+  )
+
+  const handleToggleReaction = useCallback(
+    async (messageId: string, reactionKey: string) => {
+      if (typeof api.cloudRolesReactionsToggle !== 'function') return
+      const target = activeRoleId
+      const res = await api.cloudRolesReactionsToggle({ roleId: target, messageId, reactionKey })
+      if (res.success && Array.isArray(res.reactions)) {
+        setFetchedReactionsByRole((prev) => ({
+          ...prev,
+          [target]: {
+            ...(prev[target] ?? {}),
+            [messageId]: res.reactions!,
+          },
+        }))
+      }
+    },
+    [activeRoleId]
+  )
+
+  const activeReactionsMap = useMemo(
+    () => ({
+      ...(fetchedReactionsByRole[activeRoleId] ?? {}),
+      ...(storeReactionsByRole?.[activeRoleId] ?? {}),
+    }),
+    [fetchedReactionsByRole, storeReactionsByRole, activeRoleId]
+  )
+
+  useEffect(() => {
+    setShowCompanionTech(Boolean(activeRoleSummary?.companionConfig?.showTechnicalDetails))
+  }, [activeRoleId, activeRoleSummary?.companionConfig?.showTechnicalDetails])
+
   const renderedMessages = useMemo(() => {
     if (!initialized || messages.length === 0) return null
     let lastUserIndex = -1
@@ -917,12 +1119,30 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
           message={message}
           language={language}
           assistantLabel={roleLabel}
+          companionMode={isCompanionMode}
+          splitReplies={companionSplitReplies}
+          hideTraces={isCompanionMode && !showCompanionTech}
           canEdit={canRewindNow && isLastUser}
           canRetry={canRewindNow && isLastMessage}
           onRetry={canRewindNow && isLastMessage ? handleRetryLast : undefined}
           onEditResend={canRewindNow && isLastUser ? handleEditResendLast : undefined}
           onOpenAttachment={linked ? handleOpenAttachment : undefined}
           resolveAttachmentThumbUrl={resolveAttachmentThumbUrl}
+          resolveAudioSrc={resolveAudioSrc}
+          reactions={activeReactionsMap[message.id]}
+          voiceEnabled={voiceEnabledGlobal}
+          onPlayTts={handlePlayTts}
+          onReplyTo={() =>
+            setReplyToByRole((prev) => ({
+              ...prev,
+              [activeRoleId]: {
+                id: message.id,
+                senderLabel: message.role === 'user' ? 'YOU' : roleLabel,
+                preview: message.text.slice(0, 100),
+              },
+            }))
+          }
+          onToggleReaction={(key) => handleToggleReaction(message.id, key)}
         />
       )
     })
@@ -933,12 +1153,20 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
     canStopReply,
     clientState.status,
     activeRoleSummary?.name,
+    isCompanionMode,
+    companionSplitReplies,
+    showCompanionTech,
     language,
     handleRetryLast,
     handleEditResendLast,
     linked,
     handleOpenAttachment,
     resolveAttachmentThumbUrl,
+    resolveAudioSrc,
+    activeReactionsMap,
+    voiceEnabledGlobal,
+    handlePlayTts,
+    handleToggleReaction,
   ])
 
   const unpair = async () => {
@@ -1154,54 +1382,101 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 onCreateRole={() => void openRoleEditor(null)}
                 onEditRole={(roleId) => void openRoleEditor(roleId)}
               />
-              <CloudSessionControls
-                key={`controls:${activeRoleId}`}
-                status={sessionStatus}
-                loading={sessionStatusLoading}
-                busy={canStopReply}
-                language={language}
-                assistantLabel={activeRoleSummary?.name || 'CLOUD'}
-                onRefresh={() => loadSessionStatus(activeRoleId)}
-                onCompact={async () => {
-                  const reqRoleId = activeRoleId
-                  const res = await api.cloudSessionCompact(reqRoleId)
-                  if (!res.success) {
-                    toast.error(res.error ?? t('unknownError'))
-                    return { ok: false, error: res.error }
-                  }
-                  toast.success(t('cloudSessionCompacted'))
-                  if (useCloudStore.getState().activeRoleId === reqRoleId) {
-                    await loadSessionStatus(reqRoleId)
-                  }
-                  return { ok: true }
-                }}
-                onChangeThinking={async (level) => {
-                  const reqRoleId = activeRoleId
-                  const res = await api.cloudSessionSetThinking(level, reqRoleId)
-                  if (!res.success) {
-                    toast.error(res.error ?? t('unknownError'))
-                    return { ok: false, error: res.error }
-                  }
-                  if (useCloudStore.getState().activeRoleId === reqRoleId) {
-                    setSessionStatus((prev) =>
-                      prev ? { ...prev, thinkingLevel: res.thinkingLevel ?? level } : prev
-                    )
-                  }
-                  toast.success(t('cloudSessionThinkingUpdated'))
-                  return { ok: true }
-                }}
-                onExportMarkdown={async () => {
-                  const res = await api.cloudSessionExport(language, activeRoleId)
-                  if (!res.success || typeof res.content !== 'string') {
-                    toast.error(res.error ?? t('unknownError'))
-                    return { ok: false, error: res.error }
-                  }
-                  downloadMarkdownText(res.filename || 'pi-cloud-session.md', res.content)
-                  toast.success(t('cloudSessionExported'))
-                  return { ok: true }
-                }}
-                onSearchHistory={searchHistory}
-              />
+              {isCompanionMode && !showCompanionTech ? (
+                <div className="flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-4 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="type-label truncate text-ink">
+                        {activeRoleSummary?.name || 'CLOUD'}
+                      </span>
+                      <span className="type-caption rounded-sm border border-accent bg-sunken px-1 text-accent">
+                        {t('cloudRolesCompanionBadge')}
+                      </span>
+                      {canStopReply && (
+                        <span className="type-caption text-ink-muted">
+                          {t('cloudRolesCompanionTyping')}
+                        </span>
+                      )}
+                    </div>
+                    {activeRoleSummary?.companionConfig?.relationship && (
+                      <p className="truncate type-caption text-ink-subtle">
+                        {activeRoleSummary.companionConfig.relationship}
+                      </p>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setShowCompanionTech(true)}
+                  >
+                    {t('cloudRolesShowTechDetails')}
+                  </Button>
+                </div>
+              ) : (
+                <>
+                  {isCompanionMode && (
+                    <div className="flex items-center justify-end border-b border-rule-hairline bg-panel px-4 py-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setShowCompanionTech(false)}
+                      >
+                        {t('cloudRolesHideTechDetails')}
+                      </Button>
+                    </div>
+                  )}
+                  <CloudSessionControls
+                    key={`controls:${activeRoleId}`}
+                    status={sessionStatus}
+                    loading={sessionStatusLoading}
+                    busy={canStopReply}
+                    language={language}
+                    assistantLabel={activeRoleSummary?.name || 'CLOUD'}
+                    onRefresh={() => loadSessionStatus(activeRoleId)}
+                    onCompact={async () => {
+                      const reqRoleId = activeRoleId
+                      const res = await api.cloudSessionCompact(reqRoleId)
+                      if (!res.success) {
+                        toast.error(res.error ?? t('unknownError'))
+                        return { ok: false, error: res.error }
+                      }
+                      toast.success(t('cloudSessionCompacted'))
+                      if (useCloudStore.getState().activeRoleId === reqRoleId) {
+                        await loadSessionStatus(reqRoleId)
+                      }
+                      return { ok: true }
+                    }}
+                    onChangeThinking={async (level) => {
+                      const reqRoleId = activeRoleId
+                      const res = await api.cloudSessionSetThinking(level, reqRoleId)
+                      if (!res.success) {
+                        toast.error(res.error ?? t('unknownError'))
+                        return { ok: false, error: res.error }
+                      }
+                      if (useCloudStore.getState().activeRoleId === reqRoleId) {
+                        setSessionStatus((prev) =>
+                          prev ? { ...prev, thinkingLevel: res.thinkingLevel ?? level } : prev
+                        )
+                      }
+                      toast.success(t('cloudSessionThinkingUpdated'))
+                      return { ok: true }
+                    }}
+                    onExportMarkdown={async () => {
+                      const res = await api.cloudSessionExport(language, activeRoleId)
+                      if (!res.success || typeof res.content !== 'string') {
+                        toast.error(res.error ?? t('unknownError'))
+                        return { ok: false, error: res.error }
+                      }
+                      downloadMarkdownText(res.filename || 'pi-cloud-session.md', res.content)
+                      toast.success(t('cloudSessionExported'))
+                      return { ok: true }
+                    }}
+                    onSearchHistory={searchHistory}
+                  />
+                </>
+              )}
               <StreamingTranscript
                 key={`transcript:${activeRoleId}`}
                 ref={transcriptHandleRef}
@@ -1291,6 +1566,15 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
                 uploadingAttachments={uploadingAttachments}
                 onSelectFiles={(files) => handleAttachFiles(files)}
                 onRemoveAttachment={handleRemoveAttachment}
+                replyTo={replyToByRole[activeRoleId] ?? null}
+                onClearReplyTo={() =>
+                  setReplyToByRole((prev) => {
+                    const next = { ...prev }
+                    delete next[activeRoleId]
+                    return next
+                  })
+                }
+                onRecordVoice={(file) => handleAttachFiles([file])}
                 extraActions={
                   canCurrentRoleDispatch ? (
                     <Button
@@ -1631,9 +1915,9 @@ const PairingPane: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) => {
 const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
-  const [settingsTab, setSettingsTab] = useState<'model' | 'notifications' | 'web-search' | 'mcp'>(
-    'model'
-  )
+  const [settingsTab, setSettingsTab] = useState<
+    'model' | 'notifications' | 'web-search' | 'embedding' | 'voice' | 'mcp'
+  >('model')
   const [providerId, setProviderId] = useState('deepseek')
   const [savedProviderId, setSavedProviderId] = useState<string | null>(null)
   const [model, setModel] = useState('')
@@ -1651,6 +1935,14 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigView | null>(null)
   const [webSearchLoading, setWebSearchLoading] = useState(false)
   const [webSearchLoaded, setWebSearchLoaded] = useState(false)
+
+  const [embeddingConfig, setEmbeddingConfig] = useState<CloudEmbeddingStatusView | null>(null)
+  const [embeddingLoading, setEmbeddingLoading] = useState(false)
+  const [embeddingLoaded, setEmbeddingLoaded] = useState(false)
+
+  const [voiceConfig, setVoiceConfig] = useState<CloudVoiceConfigView | null>(null)
+  const [voiceLoading, setVoiceLoading] = useState(false)
+  const [voiceLoaded, setVoiceLoaded] = useState(false)
 
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
   const [mcpLoading, setMcpLoading] = useState(false)
@@ -1691,6 +1983,38 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       setWebSearchLoaded(true)
     } finally {
       setWebSearchLoading(false)
+    }
+  }, [])
+
+  const loadEmbeddingConfig = useCallback(async () => {
+    if (typeof api.cloudEmbeddingGet !== 'function') return
+    setEmbeddingLoading(true)
+    try {
+      const res = await api.cloudEmbeddingGet()
+      if (res.success && res.config) {
+        setEmbeddingConfig(res.config)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+      setEmbeddingLoaded(true)
+    } finally {
+      setEmbeddingLoading(false)
+    }
+  }, [])
+
+  const loadVoiceConfig = useCallback(async () => {
+    if (typeof api.cloudVoiceGet !== 'function') return
+    setVoiceLoading(true)
+    try {
+      const res = await api.cloudVoiceGet()
+      if (res.success && res.config) {
+        setVoiceConfig(res.config)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+      setVoiceLoaded(true)
+    } finally {
+      setVoiceLoading(false)
     }
   }, [])
 
@@ -1800,6 +2124,18 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   }, [open, settingsTab, webSearchLoaded, webSearchLoading, loadWebSearchConfig])
 
   useEffect(() => {
+    if (open && settingsTab === 'embedding' && !embeddingLoaded && !embeddingLoading) {
+      void loadEmbeddingConfig()
+    }
+  }, [open, settingsTab, embeddingLoaded, embeddingLoading, loadEmbeddingConfig])
+
+  useEffect(() => {
+    if (open && settingsTab === 'voice' && !voiceLoaded && !voiceLoading) {
+      void loadVoiceConfig()
+    }
+  }, [open, settingsTab, voiceLoaded, voiceLoading, loadVoiceConfig])
+
+  useEffect(() => {
     if (open && settingsTab === 'mcp' && !mcpLoaded && !mcpLoading) {
       void loadMcpServers()
     }
@@ -1906,6 +2242,16 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           onSelect={() => setSettingsTab('web-search')}
         />
         <Tab
+          active={settingsTab === 'embedding'}
+          label={t('cloudEmbeddingTitle')}
+          onSelect={() => setSettingsTab('embedding')}
+        />
+        <Tab
+          active={settingsTab === 'voice'}
+          label={t('cloudVoiceSettingsTitle')}
+          onSelect={() => setSettingsTab('voice')}
+        />
+        <Tab
           active={settingsTab === 'mcp'}
           label={t('mcpCloudSection')}
           onSelect={() => setSettingsTab('mcp')}
@@ -2007,6 +2353,62 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
             return { ok: true }
           }}
         />
+      ) : settingsTab === 'embedding' ? (
+        <div className="p-4">
+          <CloudEmbeddingSettings
+            config={embeddingConfig}
+            loading={embeddingLoading}
+            language={language}
+            onRefresh={loadEmbeddingConfig}
+            onSave={async (payload) => {
+              const res = await api.cloudEmbeddingSave(payload)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.config) setEmbeddingConfig(res.config)
+              toast.success(t('cloudSaved'))
+              return { ok: true, config: res.config }
+            }}
+            onWarmup={async () => {
+              const res = await api.cloudEmbeddingWarmup()
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.status) setEmbeddingConfig(res.status)
+              return { ok: true, status: res.status, indexed: res.indexed }
+            }}
+            onUnload={async () => {
+              const res = await api.cloudEmbeddingUnload()
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.config) setEmbeddingConfig(res.config)
+              return { ok: true, config: res.config }
+            }}
+          />
+        </div>
+      ) : settingsTab === 'voice' ? (
+        <div className="p-4">
+          <CloudVoiceSettings
+            config={voiceConfig}
+            loading={voiceLoading}
+            language={language}
+            onRefresh={loadVoiceConfig}
+            onSave={async (payload) => {
+              const res = await api.cloudVoiceSave(payload)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.config) setVoiceConfig(res.config)
+              toast.success(t('cloudSaved'))
+              return { ok: true, config: res.config }
+            }}
+          />
+        </div>
       ) : (
         <div className="p-4">
           <CloudMcpManager
@@ -2141,18 +2543,34 @@ const CloudMemoryModal: React.FC<{
   const [memories, setMemories] = useState<CloudMemoryItem[]>([])
   const [docs, setDocs] = useState<CloudDocItem[]>([])
   const [dreams, setDreams] = useState<CloudDreamItem[]>([])
+  const [livingState, setLivingState] = useState<CloudRoleLivingStateRow | null>(null)
+  const [diaries, setDiaries] = useState<CloudRoleDiaryRow[]>([])
   const [docDrafts, setDocDrafts] = useState<Record<string, string>>({})
 
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await api.cloudGetMemoryData(activeRoleId)
+      const [res, livingRes, diaryRes] = await Promise.all([
+        api.cloudGetMemoryData(activeRoleId),
+        typeof api.cloudRolesLivingStateGet === 'function'
+          ? api.cloudRolesLivingStateGet(activeRoleId)
+          : Promise.resolve({ success: false, livingState: null as CloudRoleLivingStateRow | null }),
+        typeof api.cloudRolesDiaryList === 'function'
+          ? api.cloudRolesDiaryList(activeRoleId, 30)
+          : Promise.resolve({ success: false, entries: [] as CloudRoleDiaryRow[] }),
+      ])
       if (res.success) {
         setMemories(res.memories ?? [])
         setDocs(res.docs ?? [])
         setDreams(res.dreams ?? [])
       } else if (res.error) {
         toast.error(res.error)
+      }
+      if (livingRes.success) {
+        setLivingState(livingRes.livingState ?? null)
+      }
+      if (diaryRes.success) {
+        setDiaries(diaryRes.entries ?? [])
       }
     } finally {
       setLoading(false)
@@ -2251,6 +2669,45 @@ const CloudMemoryModal: React.FC<{
               await refresh()
               toast.success(res.dream?.summary || t('cloudSaved'))
               return { ok: true, summary: res.dream?.summary }
+            }
+            const err = res.error ?? t('unknownError')
+            toast.error(err)
+            return { ok: false, error: err }
+          }}
+          livingState={livingState}
+          onSaveLivingState={async (input) => {
+            const res = await api.cloudRolesLivingStateSave(input)
+            if (res.success) {
+              setLivingState(res.livingState ?? null)
+              toast.success(t('cloudSaved'))
+              return { ok: true }
+            }
+            const err = res.error ?? t('unknownError')
+            toast.error(err)
+            return { ok: false, error: err }
+          }}
+          diaries={diaries}
+          onSaveDiary={async (input) => {
+            const res = await api.cloudRolesDiarySave(input)
+            if (res.success && res.entry) {
+              const saved = res.entry
+              setDiaries((prev) =>
+                [saved, ...prev.filter((item) => item.id !== saved.id)].sort((a, b) =>
+                  b.dateKey.localeCompare(a.dateKey)
+                )
+              )
+              toast.success(t('cloudSaved'))
+              return { ok: true }
+            }
+            const err = res.error ?? t('unknownError')
+            toast.error(err)
+            return { ok: false, error: err }
+          }}
+          onDeleteDiary={async (input) => {
+            const res = await api.cloudRolesDiaryDelete(input)
+            if (res.success) {
+              setDiaries((prev) => prev.filter((item) => item.id !== input.entryId))
+              return { ok: true }
             }
             const err = res.error ?? t('unknownError')
             toast.error(err)

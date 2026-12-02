@@ -19,6 +19,7 @@ export const CLOUD_RUNTIME_DEPS = [
   '@block65/webcrypto-web-push',
   '@earendil-works/pi-ai',
   '@earendil-works/pi-coding-agent',
+  '@huggingface/transformers',
   '@modelcontextprotocol/sdk',
   'croner',
   'fflate',

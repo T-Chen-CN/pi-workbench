@@ -21,12 +21,18 @@ import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
 import { parseCloudTagsInput } from './format'
 import {
   CLOUD_ROLE_AVATAR_KEYS,
+  DEFAULT_ASSISTANT_COMPANION_CONFIG,
+  DEFAULT_COMPANION_CONFIG,
   type CloudCatalogModel,
   type CloudRoleAvatarName,
   type CloudRoleCapabilitiesRow,
+  type CloudRoleCompanionConfigRow,
   type CloudRoleDetailRow,
   type CloudRoleMcpModeName,
   type CloudRoleMemoryPolicyName,
+  type CloudRoleModeName,
+  type CloudRoleProactiveLevelName,
+  type CloudRoleReplyLengthName,
   type CloudRoleSaveInput,
   type CloudRoleTemplateRow,
 } from './types'
@@ -88,6 +94,10 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [modelId, setModelId] = useState('')
   const [thinkingLevel, setThinkingLevel] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [examples, setExamples] = useState('')
+  const [companionConfig, setCompanionConfig] = useState<CloudRoleCompanionConfigRow>(
+    DEFAULT_ASSISTANT_COMPANION_CONFIG
+  )
   const [memoryPolicy, setMemoryPolicy] = useState<CloudRoleMemoryPolicyName>('global_plus_role')
   const [tagsInput, setTagsInput] = useState('')
   const [capabilities, setCapabilities] = useState<CloudRoleCapabilitiesRow>(DEFAULT_CAPABILITIES)
@@ -107,7 +117,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       return
     }
     const nextKey = role
-      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}`
+      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}`
       : '__new__'
     const prevRoleId = initializedKeyRef.current?.split(':')[0] ?? null
     const nextRoleId = role ? role.id : '__new__'
@@ -127,6 +137,19 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setModelId(role.modelId ?? '')
       setThinkingLevel(role.thinkingLevel ?? '')
       setSystemPrompt(role.systemPrompt ?? '')
+      setExamples(role.examples ?? '')
+      setCompanionConfig(
+        role.companionConfig
+          ? {
+              ...DEFAULT_ASSISTANT_COMPANION_CONFIG,
+              ...role.companionConfig,
+              proactive: {
+                ...DEFAULT_ASSISTANT_COMPANION_CONFIG.proactive,
+                ...role.companionConfig.proactive,
+              },
+            }
+          : DEFAULT_ASSISTANT_COMPANION_CONFIG
+      )
       setMemoryPolicy(role.memoryPolicy)
       setTagsInput(role.knowledgeTags.join(', '))
       setCapabilities(role.capabilities)
@@ -139,6 +162,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setModelId('')
       setThinkingLevel('')
       setSystemPrompt('')
+      setExamples('')
+      setCompanionConfig(DEFAULT_ASSISTANT_COMPANION_CONFIG)
       setMemoryPolicy('global_plus_role')
       setTagsInput('')
       setCapabilities(DEFAULT_CAPABILITIES)
@@ -147,12 +172,16 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   }, [open, role])
 
   const applyTemplate = (tpl: CloudRoleTemplateRow | null) => {
+    dirtyRef.current = true
     if (!tpl) {
       setName('')
       setSlug('')
       setDescription('')
       setAvatar('sparkles')
+      setThinkingLevel('')
       setSystemPrompt('')
+      setExamples('')
+      setCompanionConfig(DEFAULT_ASSISTANT_COMPANION_CONFIG)
       setMemoryPolicy('global_plus_role')
       setTagsInput('')
       setCapabilities(DEFAULT_CAPABILITIES)
@@ -163,11 +192,49 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     setSlug(tpl.slug)
     setDescription(tpl.description)
     setAvatar(tpl.avatar)
+    setThinkingLevel(tpl.thinkingLevel ?? '')
     setSystemPrompt(tpl.systemPrompt)
+    setExamples(tpl.examples ?? '')
+    setCompanionConfig(
+      tpl.companionConfig
+        ? {
+            ...DEFAULT_COMPANION_CONFIG,
+            ...tpl.companionConfig,
+            proactive: {
+              ...DEFAULT_COMPANION_CONFIG.proactive,
+              ...tpl.companionConfig.proactive,
+            },
+          }
+        : DEFAULT_ASSISTANT_COMPANION_CONFIG
+    )
     setMemoryPolicy(tpl.memoryPolicy)
     setTagsInput(tpl.knowledgeTags.join(', '))
     setCapabilities(tpl.capabilities)
     setSelectedMcpIds(tpl.capabilities.mcpServerIds ?? [])
+  }
+
+  const switchRoleMode = (nextMode: CloudRoleModeName) => {
+    dirtyRef.current = true
+    setCompanionConfig((prev) => {
+      if (prev.mode === nextMode) return prev
+      if (nextMode === 'companion') {
+        return {
+          ...DEFAULT_COMPANION_CONFIG,
+          ...prev,
+          mode: 'companion',
+          burstCoalesceMs: prev.burstCoalesceMs > 0 ? prev.burstCoalesceMs : 2000,
+          splitReplies: prev.mode === 'assistant' ? true : prev.splitReplies,
+          proactive:
+            prev.proactive.level === 'off'
+              ? { ...DEFAULT_COMPANION_CONFIG.proactive }
+              : prev.proactive,
+        }
+      }
+      return {
+        ...prev,
+        mode: 'assistant',
+      }
+    })
   }
 
   const toggleCap = (
@@ -205,10 +272,12 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         avatar,
         description: description.trim(),
         systemPrompt,
+        examples,
         modelId: modelId.trim() || null,
         thinkingLevel: thinkingLevel.trim() || null,
         memoryPolicy,
         knowledgeTags: parseCloudTagsInput(tagsInput),
+        companionConfig,
         capabilities: {
           ...capabilities,
           ...(capabilities.mcpMode === 'selected' ? { mcpServerIds: selectedMcpIds } : {}),
@@ -326,6 +395,203 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
               </div>
             </div>
           )}
+
+          <div className="space-y-2 rounded-sm border border-rule-hairline bg-sunken p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="type-label text-ink">{t('cloudRolesModeLabel')}</span>
+              <div className="inline-flex rounded-sm border border-rule-control bg-surface p-0.5">
+                <button
+                  type="button"
+                  aria-pressed={companionConfig.mode === 'assistant'}
+                  onClick={() => switchRoleMode('assistant')}
+                  className={`rounded-sm px-2.5 py-1 type-caption transition-colors ${
+                    companionConfig.mode === 'assistant'
+                      ? 'bg-accent text-accent-fg'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {t('cloudRolesModeAssistant')}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={companionConfig.mode === 'companion'}
+                  onClick={() => switchRoleMode('companion')}
+                  className={`rounded-sm px-2.5 py-1 type-caption transition-colors ${
+                    companionConfig.mode === 'companion'
+                      ? 'bg-accent text-accent-fg'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {t('cloudRolesModeCompanion')}
+                </button>
+              </div>
+            </div>
+            {companionConfig.mode === 'companion' && (
+              <div className="space-y-3 border-t border-rule-hairline pt-2.5">
+                <Caption className="text-ink-muted">{t('cloudRolesModeCompanionHint')}</Caption>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label={t('cloudRolesFieldNickname')} htmlFor="cloud-role-nickname">
+                    <Input
+                      id="cloud-role-nickname"
+                      value={companionConfig.userNickname ?? ''}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({ ...prev, userNickname: e.target.value }))
+                      }
+                      placeholder={t('cloudRolesFieldNicknamePlaceholder')}
+                      maxLength={40}
+                    />
+                  </Field>
+                  <Field label={t('cloudRolesFieldRelationship')} htmlFor="cloud-role-relationship">
+                    <Input
+                      id="cloud-role-relationship"
+                      value={companionConfig.relationship ?? ''}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({ ...prev, relationship: e.target.value }))
+                      }
+                      placeholder={t('cloudRolesFieldRelationshipPlaceholder')}
+                      maxLength={80}
+                    />
+                  </Field>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label={t('cloudRolesFieldReplyLength')}>
+                    <Select
+                      value={companionConfig.replyLength}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          replyLength: e.target.value as CloudRoleReplyLengthName,
+                        }))
+                      }
+                    >
+                      <option value="short">{t('cloudRolesReplyShort')}</option>
+                      <option value="balanced">{t('cloudRolesReplyBalanced')}</option>
+                      <option value="detailed">{t('cloudRolesReplyDetailed')}</option>
+                    </Select>
+                  </Field>
+                  <Field label={t('cloudRolesFieldBurstCoalesce')}>
+                    <Select
+                      value={String(companionConfig.burstCoalesceMs)}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          burstCoalesceMs: Number.parseInt(e.target.value, 10) || 0,
+                        }))
+                      }
+                    >
+                      <option value="0">{t('cloudRolesBurstOff')}</option>
+                      <option value="1500">1.5 s</option>
+                      <option value="2000">2.0 s</option>
+                      <option value="3000">3.0 s</option>
+                    </Select>
+                  </Field>
+                </div>
+
+                <div className="flex flex-wrap gap-4">
+                  <label className="flex cursor-pointer items-center gap-2 type-caption text-ink">
+                    <input
+                      type="checkbox"
+                      checked={companionConfig.antiSlop}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({ ...prev, antiSlop: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
+                    />
+                    <span>{t('cloudRolesFieldAntiSlop')}</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 type-caption text-ink">
+                    <input
+                      type="checkbox"
+                      checked={companionConfig.splitReplies}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({ ...prev, splitReplies: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
+                    />
+                    <span>{t('cloudRolesFieldSplitReplies')}</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <Field label={t('cloudRolesFieldProactiveLevel')}>
+                    <Select
+                      value={companionConfig.proactive.level}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          proactive: {
+                            ...prev.proactive,
+                            level: e.target.value as CloudRoleProactiveLevelName,
+                          },
+                        }))
+                      }
+                    >
+                      <option value="off">{t('cloudRolesProactiveOff')}</option>
+                      <option value="events_only">{t('cloudRolesProactiveEventsOnly')}</option>
+                      <option value="gentle">{t('cloudRolesProactiveGentle')}</option>
+                    </Select>
+                  </Field>
+                  <Field label={t('cloudRolesFieldProactiveMaxPerDay')}>
+                    <Select
+                      value={String(companionConfig.proactive.maxPerDay)}
+                      disabled={companionConfig.proactive.level === 'off'}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          proactive: {
+                            ...prev.proactive,
+                            maxPerDay: Number.parseInt(e.target.value, 10) || 1,
+                          },
+                        }))
+                      }
+                    >
+                      <option value="1">1</option>
+                      <option value="2">2</option>
+                      <option value="3">3</option>
+                      <option value="4">4</option>
+                    </Select>
+                  </Field>
+                  <Field label={t('cloudRolesFieldProactiveMinGapHours')}>
+                    <Select
+                      value={String(companionConfig.proactive.minGapHours)}
+                      disabled={companionConfig.proactive.level === 'off'}
+                      onChange={(e) =>
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          proactive: {
+                            ...prev.proactive,
+                            minGapHours: Number.parseInt(e.target.value, 10) || 6,
+                          },
+                        }))
+                      }
+                    >
+                      <option value="2">2 h</option>
+                      <option value="4">4 h</option>
+                      <option value="6">6 h</option>
+                      <option value="8">8 h</option>
+                      <option value="12">12 h</option>
+                      <option value="24">24 h</option>
+                    </Select>
+                  </Field>
+                </div>
+
+                <Field
+                  label={t('cloudRolesFieldExamples')}
+                  hint={t('cloudRolesFieldExamplesHint', {
+                    slug: role?.id || slug.trim() || 'role-id',
+                  })}
+                >
+                  <Textarea
+                    value={examples}
+                    onChange={(e) => setExamples(e.target.value)}
+                    placeholder={t('cloudRolesFieldExamplesPlaceholder')}
+                    rows={4}
+                  />
+                </Field>
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label={t('cloudRolesFieldName')} htmlFor="cloud-role-name">

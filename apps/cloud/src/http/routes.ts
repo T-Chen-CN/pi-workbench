@@ -15,6 +15,7 @@ import {
   isMcpToolName,
   isValidCloudRoleId,
   normalizeCloudRoleCapabilities,
+  normalizeCloudRoleCompanionConfig,
   type CloudRoleAvatar,
   type CloudRoleMemoryPolicy,
   type CloudRoleSummary,
@@ -77,8 +78,11 @@ import {
   sanitizeRoleSlug,
 } from '../roles/role-policy.js'
 import {
+  CLOUD_EXAMPLES_MAX_BYTES,
   deleteRoleFiles,
+  readRoleExamplesFromDisk,
   readRoleSoulFromDisk,
+  writeRoleExamples,
   writeRoleFiles,
 } from '../roles/role-files.js'
 import type { CloudRoleRecord } from '../store/store.js'
@@ -120,6 +124,15 @@ import {
   type CloudApprovalBroker,
 } from '../agent/approval-broker.js'
 import type { CloudSubagentRunner } from '../subagent/runner.js'
+import type {
+  CloudEmbeddingService,
+  SaveCloudEmbeddingConfigInput,
+} from '../memory/embedding-service.js'
+import type { CloudProactiveEngine } from '../companion/proactive-engine.js'
+import type {
+  CloudVoiceService,
+  SaveCloudVoiceConfigInput,
+} from '../companion/voice-service.js'
 import type {
   CloudPushService,
   RegisterPushSubscriptionInput,
@@ -188,6 +201,14 @@ export interface RouteDeps {
   subagents?: CloudSubagentRunner
   /** 云端自有客户端通知与 Web Push 分发服务（Personal Agent Phase 1） */
   pushService?: CloudPushService
+  /** 云端语义记忆向量检索服务（Companion Phase 2.3） */
+  embeddingService?: CloudEmbeddingService
+  /** 陪伴角色主动关怀心跳引擎（Companion Phase 3） */
+  proactiveEngine?: CloudProactiveEngine
+  /** 云端语音消息服务（Companion Phase 4：STT / TTS） */
+  voiceService?: CloudVoiceService
+  /** 消息轻量反应变更后广播 `reaction_updated` 事件 */
+  onReactionUpdated?: (roleId: string, messageId: string, reactions: string[]) => void
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
   modelsStore?: TrackedModelsStore
   /** 隔离测试单台 MCP 服务器（默认走 McpClientHost.testServer；测试可注入替身） */
@@ -851,6 +872,9 @@ export function buildRouter(deps: RouteDeps): Router {
       tags?: string[]
       pinned?: boolean
       roleId?: string | null
+      eventAt?: number | string | null
+      expiresAt?: number | string | null
+      salience?: number
     }>()
     const content = String(body.content ?? '').trim()
     if (!content) throw new HttpError(400, 'content is required')
@@ -865,8 +889,12 @@ export function buildRouter(deps: RouteDeps): Router {
       tags: body.tags,
       pinned: body.pinned,
       roleId,
+      eventAt: body.eventAt,
+      expiresAt: body.expiresAt,
+      salience: body.salience,
       source: 'manual',
     })
+    void deps.embeddingService?.indexMissingMemories(8)
     return { memory: item }
   })
 
@@ -878,6 +906,9 @@ export function buildRouter(deps: RouteDeps): Router {
       tags?: string[]
       pinned?: boolean
       roleId?: string | null
+      eventAt?: number | string | null
+      expiresAt?: number | string | null
+      salience?: number
     }>()
     if (typeof body.roleId === 'string' && body.roleId.trim() && !deps.store.getRole(body.roleId.trim())) {
       throw new HttpError(400, `Unknown role: ${body.roleId.trim()}`)
@@ -885,6 +916,7 @@ export function buildRouter(deps: RouteDeps): Router {
     try {
       const updated = await requireMemoryStore().updateMemory(ctx.params.id, body)
       if (!updated) throw new HttpError(404, 'Memory not found')
+      void deps.embeddingService?.indexMissingMemories(8)
       return { memory: updated }
     } catch (error) {
       if (error instanceof HttpError) throw error
@@ -1315,7 +1347,8 @@ export function buildRouter(deps: RouteDeps): Router {
       ? loaded.record.mimeType
       : 'application/octet-stream'
     const disposition =
-      loaded.record.kind === 'image' && safeMime.toLowerCase() !== 'image/svg+xml'
+      (loaded.record.kind === 'image' && safeMime.toLowerCase() !== 'image/svg+xml') ||
+      loaded.record.kind === 'audio'
         ? 'inline'
         : 'attachment'
     const encodedName = encodeURIComponent(loaded.record.filename)
@@ -1486,7 +1519,10 @@ export function buildRouter(deps: RouteDeps): Router {
     raw === 'role_only' || raw === 'global_only' || raw === 'global_plus_role' ? raw : fallback
 
   const serializeRoleDetail = async (role: CloudRoleRecord, summary?: CloudRoleSummary) => {
-    const soulText = await readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt)
+    const [soulText, examplesText] = await Promise.all([
+      readRoleSoulFromDisk(deps.config.dataDir, role.id, role.systemPrompt),
+      readRoleExamplesFromDisk(deps.config.dataDir, role.id),
+    ])
     return {
       ...(summary ?? {
         id: role.id,
@@ -1502,13 +1538,16 @@ export function buildRouter(deps: RouteDeps): Router {
         capabilities: role.capabilities,
         memoryPolicy: role.memoryPolicy,
         knowledgeTags: role.knowledgeTags,
+        ...(role.companionConfig ? { companionConfig: role.companionConfig } : {}),
         status: 'idle' as const,
         canStopReply: false,
         unreadCount: 0,
         createdAt: role.createdAt,
         updatedAt: role.updatedAt,
       }),
+      ...(role.companionConfig ? { companionConfig: role.companionConfig } : {}),
       systemPrompt: soulText,
+      examples: examplesText,
       sessionId: role.sessionId,
     }
   }
@@ -1548,13 +1587,15 @@ export function buildRouter(deps: RouteDeps): Router {
       avatar?: unknown
       description?: unknown
       systemPrompt?: unknown
+      examples?: unknown
       modelId?: unknown
       thinkingLevel?: unknown
       capabilities?: unknown
       memoryPolicy?: unknown
       knowledgeTags?: unknown
+      companionConfig?: unknown
       sortOrder?: unknown
-    }>(CLOUD_DOC_MAX_BYTES + 16 * 1024)
+    }>(CLOUD_DOC_MAX_BYTES + CLOUD_EXAMPLES_MAX_BYTES + 16 * 1024)
 
     const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 80) : ''
     if (!name) throw new HttpError(400, 'Role name is required')
@@ -1619,6 +1660,9 @@ export function buildRouter(deps: RouteDeps): Router {
       capabilities: normalizeCloudRoleCapabilities(body?.capabilities),
       memoryPolicy: normalizeRoleMemoryPolicy(body?.memoryPolicy),
       knowledgeTags: normalizeKnowledgeTags(body?.knowledgeTags),
+      ...(body?.companionConfig !== undefined
+        ? { companionConfig: normalizeCloudRoleCompanionConfig(body.companionConfig) }
+        : {}),
       isDefault: false,
       archived: false,
       sortOrder,
@@ -1627,6 +1671,9 @@ export function buildRouter(deps: RouteDeps): Router {
     }
     deps.store.upsertRole(record)
     await writeRoleFiles(deps.config.dataDir, deps.config.agentDir, record)
+    if (typeof body?.examples === 'string' && body.examples.trim()) {
+      await writeRoleExamples(deps.config.dataDir, record.id, body.examples)
+    }
     deps.logger.info(`[cloud] role created: ${record.id} (${record.name})`)
     deps.onRolesChanged?.()
     const summary = deps.listRoleSummaries?.(true).find((item) => item.id === record.id)
@@ -1645,14 +1692,16 @@ export function buildRouter(deps: RouteDeps): Router {
       avatar?: unknown
       description?: unknown
       systemPrompt?: unknown
+      examples?: unknown
       modelId?: unknown
       thinkingLevel?: unknown
       capabilities?: unknown
       memoryPolicy?: unknown
       knowledgeTags?: unknown
+      companionConfig?: unknown
       archived?: unknown
       sortOrder?: unknown
-    }>(CLOUD_DOC_MAX_BYTES + 16 * 1024)
+    }>(CLOUD_DOC_MAX_BYTES + CLOUD_EXAMPLES_MAX_BYTES + 16 * 1024)
 
     const existing = deps.store.getRole(id)
     if (!existing) throw new HttpError(404, 'Role not found')
@@ -1748,6 +1797,16 @@ export function buildRouter(deps: RouteDeps): Router {
         body?.knowledgeTags !== undefined
           ? normalizeKnowledgeTags(body.knowledgeTags)
           : existing.knowledgeTags,
+      ...(body?.companionConfig !== undefined
+        ? {
+            companionConfig: normalizeCloudRoleCompanionConfig(
+              body.companionConfig,
+              existing.companionConfig
+            ),
+          }
+        : existing.companionConfig
+          ? { companionConfig: existing.companionConfig }
+          : {}),
       archived: nextArchived,
       sortOrder:
         typeof body?.sortOrder === 'number' && Number.isFinite(body.sortOrder)
@@ -1762,6 +1821,9 @@ export function buildRouter(deps: RouteDeps): Router {
       syncLegacySoulDoc: hasExplicitPrompt ? deps.memoryStore : undefined,
       writeSoul: hasExplicitPrompt,
     })
+    if (typeof body?.examples === 'string') {
+      await writeRoleExamples(deps.config.dataDir, updated.id, body.examples)
+    }
     if (!existing.archived && updated.archived) {
       // 归档角色时同步暂停定时任务、取消待审批、中止运行中子任务与撤销授权
       if (deps.onRoleArchived) {
@@ -1778,6 +1840,137 @@ export function buildRouter(deps: RouteDeps): Router {
     deps.onRolesChanged?.()
     const summary = deps.listRoleSummaries?.(true).find((item) => item.id === updated.id)
     return { role: await serializeRoleDetail(updated, summary) }
+  })
+
+  router.get('/v1/roles/:id/examples', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const content = await readRoleExamplesFromDisk(deps.config.dataDir, id)
+    return { roleId: id, content }
+  })
+
+  router.put('/v1/roles/:id/examples', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const body = await ctx.json<{ content?: unknown }>(CLOUD_EXAMPLES_MAX_BYTES + 4 * 1024)
+    if (typeof body?.content !== 'string') throw new HttpError(400, 'content must be a string')
+    const content = await writeRoleExamples(deps.config.dataDir, id, body.content)
+    return { roleId: id, content }
+  })
+
+  router.get('/v1/roles/:id/living-state', (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    return { livingState: deps.store.getRoleLivingState(id) }
+  })
+
+  router.put('/v1/roles/:id/living-state', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const body = await ctx.json<{
+      summary?: unknown
+      moodHint?: unknown
+      openThreads?: unknown
+    }>(16 * 1024)
+    const existing = deps.store.getRoleLivingState(id)
+    const now = Date.now()
+    const openThreads = Array.isArray(body?.openThreads)
+      ? body.openThreads
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id:
+              typeof item.id === 'string' && item.id.trim()
+                ? item.id.trim().slice(0, 64)
+                : `th-${randomBytes(4).toString('hex')}`,
+            topic: typeof item.topic === 'string' ? item.topic.trim().slice(0, 120) : '',
+            ...(typeof item.dueAt === 'number' && Number.isFinite(item.dueAt)
+              ? { dueAt: Math.floor(item.dueAt) }
+              : {}),
+            ...(typeof item.note === 'string' && item.note.trim()
+              ? { note: item.note.trim().slice(0, 240) }
+              : {}),
+            createdAt:
+              typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+                ? item.createdAt
+                : now,
+            ...(typeof item.followedUpAt === 'number' && Number.isFinite(item.followedUpAt)
+              ? { followedUpAt: item.followedUpAt }
+              : {}),
+          }))
+          .filter((item) => item.topic.length > 0)
+          .slice(0, 8)
+      : (existing?.openThreads ?? [])
+    const next = {
+      roleId: id,
+      summary:
+        typeof body?.summary === 'string'
+          ? body.summary.trim().slice(0, 600)
+          : (existing?.summary ?? ''),
+      moodHint:
+        typeof body?.moodHint === 'string'
+          ? body.moodHint.trim().slice(0, 80)
+          : (existing?.moodHint ?? ''),
+      openThreads,
+      lastExtractedEntryId: existing?.lastExtractedEntryId ?? null,
+      updatedAt: now,
+    }
+    deps.store.upsertRoleLivingState(next)
+    return { livingState: next }
+  })
+
+  router.get('/v1/roles/:id/diary', (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const rawLimit = Number.parseInt(ctx.url.searchParams.get('limit') ?? '30', 10)
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 30
+    return { entries: deps.store.listRoleDiaryEntries(id, limit) }
+  })
+
+  router.put('/v1/roles/:id/diary', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || !isValidCloudRoleId(id)) throw new HttpError(400, 'Invalid role id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const body = await ctx.json<{ dateKey?: unknown; content?: unknown; mood?: unknown }>(16 * 1024)
+    const dateKey =
+      typeof body?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dateKey.trim())
+        ? body.dateKey.trim()
+        : new Date().toISOString().slice(0, 10)
+    const content = typeof body?.content === 'string' ? body.content.trim().slice(0, 4000) : ''
+    if (!content) throw new HttpError(400, 'content is required')
+    const existing = deps.store.getRoleDiaryByDate(id, dateKey)
+    const now = Date.now()
+    const saved = deps.store.upsertRoleDiaryEntry({
+      id: existing?.id ?? `diary-${randomBytes(4).toString('hex')}`,
+      roleId: id,
+      dateKey,
+      content,
+      mood: typeof body?.mood === 'string' && body.mood.trim() ? body.mood.trim().slice(0, 80) : null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    })
+    return { entry: saved }
+  })
+
+  router.delete('/v1/roles/:id/diary/:entryId', (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const entryId = (ctx.params.entryId ?? '').trim()
+    if (!id || !isValidCloudRoleId(id) || !entryId) throw new HttpError(400, 'Invalid id')
+    if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const ok = deps.store.deleteRoleDiaryEntry(entryId)
+    if (!ok) throw new HttpError(404, 'Diary entry not found')
+    return { ok: true }
   })
 
   router.delete('/v1/roles/:id', async (ctx) => {
@@ -2084,6 +2277,180 @@ export function buildRouter(deps: RouteDeps): Router {
     const cancelled = requireSubagents().cancel(id)
     if (!cancelled) throw new HttpError(409, 'Subtask is not currently running')
     return { ok: true }
+  })
+
+  // ------------------------------ 语义向量检索配置（Phase 2.3） ------------------------------
+
+  const requireEmbedding = (): CloudEmbeddingService => {
+    if (!deps.embeddingService) throw new HttpError(503, 'Embedding service unavailable')
+    return deps.embeddingService
+  }
+
+  router.get('/v1/embedding-config', (ctx) => {
+    requireUser(ctx)
+    return { ok: true, config: requireEmbedding().getStatus() }
+  })
+
+  router.put('/v1/embedding-config', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<SaveCloudEmbeddingConfigInput>(16 * 1024)
+    const config = await requireEmbedding().saveConfig(body ?? {})
+    return { ok: true, config }
+  })
+
+  router.post('/v1/embedding/warmup', async (ctx) => {
+    requireUser(ctx)
+    return requireEmbedding().warmup()
+  })
+
+  router.post('/v1/embedding/unload', async (ctx) => {
+    requireUser(ctx)
+    const svc = requireEmbedding()
+    await svc.unload()
+    return { ok: true, config: svc.getStatus() }
+  })
+
+  // ------------------------------ 陪伴角色主动关怀审计日志与单次评估（Phase 3） ------------------------------
+
+  router.get('/v1/roles/:id/proactive-logs', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id || !deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const limit = Number(ctx.url.searchParams.get('limit') ?? 30)
+    return { logs: deps.store.listProactiveLogs(id, Number.isFinite(limit) ? limit : 30) }
+  })
+
+  router.post('/v1/roles/:id/proactive-check', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id || !deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    if (!deps.proactiveEngine) throw new HttpError(503, 'Proactive engine unavailable')
+    const result = await deps.proactiveEngine.evaluateRole(id)
+    return { ok: true, result }
+  })
+
+  // ------------------------------ 语音消息配置 / STT / TTS 与轻量反应（Phase 4） ------------------------------
+
+  const requireVoice = (): CloudVoiceService => {
+    if (!deps.voiceService) throw new HttpError(503, 'Voice service unavailable')
+    return deps.voiceService
+  }
+
+  router.get('/v1/voice-config', (ctx) => {
+    requireUser(ctx)
+    return { ok: true, config: requireVoice().getConfigView() }
+  })
+
+  router.put('/v1/voice-config', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<SaveCloudVoiceConfigInput>(16 * 1024)
+    const config = requireVoice().saveConfig(body ?? {})
+    return { ok: true, config }
+  })
+
+  router.post('/v1/voice/transcribe', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{ attachmentId?: unknown }>(8 * 1024)
+    const attachmentId = typeof body?.attachmentId === 'string' ? body.attachmentId.trim() : ''
+    if (!attachmentId) throw new HttpError(400, 'attachmentId is required')
+    const loaded = await requireAttachments().readBinary(attachmentId)
+    if (!loaded || loaded.record.kind !== 'audio') {
+      throw new HttpError(404, 'Audio attachment not found')
+    }
+    try {
+      const transcript = await requireVoice().transcribeAudio({
+        bytes: loaded.bytes,
+        filename: loaded.record.filename,
+        mimeType: loaded.record.mimeType,
+      })
+      requireAttachments().setTranscript(attachmentId, transcript)
+      return { ok: true, attachmentId, transcript }
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Transcription failed')
+    }
+  })
+
+  router.post('/v1/voice/tts', async (ctx) => {
+    requireUser(ctx)
+    const body = await ctx.json<{
+      text?: unknown
+      roleId?: unknown
+      voiceId?: unknown
+      speed?: unknown
+    }>(32 * 1024)
+    const text = typeof body?.text === 'string' ? body.text.trim() : ''
+    if (!text) throw new HttpError(400, 'text is required')
+    const roleId = typeof body?.roleId === 'string' && body.roleId.trim() ? body.roleId.trim() : null
+    const roleVoice = roleId ? deps.store.getRole(roleId)?.companionConfig?.voice : undefined
+    const voiceId =
+      typeof body?.voiceId === 'string' && body.voiceId.trim()
+        ? body.voiceId.trim()
+        : roleVoice?.voiceId
+    const speed =
+      typeof body?.speed === 'number' && Number.isFinite(body.speed)
+        ? body.speed
+        : roleVoice?.speed
+    try {
+      const synthesized = await requireVoice().synthesizeSpeech({ text, voiceId, speed })
+      return {
+        ok: true,
+        audioBase64: synthesized.bytes.toString('base64'),
+        mimeType: synthesized.mimeType,
+        cached: synthesized.cached,
+      }
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'Speech synthesis failed')
+    }
+  })
+
+  const ALLOWED_REACTION_KEYS = new Set(['heart', 'thumbs-up', 'sparkles', 'smile', 'bookmark'])
+
+  router.get('/v1/roles/:id/reactions', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id || !deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    return { reactions: deps.store.listReactionsByRole(id) }
+  })
+
+  router.post('/v1/roles/:id/reactions', async (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id || !deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const body = await ctx.json<{
+      messageId?: unknown
+      reactionKey?: unknown
+      action?: unknown
+    }>(4 * 1024)
+    const messageId = typeof body?.messageId === 'string' ? body.messageId.trim().slice(0, 128) : ''
+    const reactionKey =
+      typeof body?.reactionKey === 'string' ? body.reactionKey.trim().toLowerCase() : ''
+    if (!messageId) throw new HttpError(400, 'messageId is required')
+    if (!ALLOWED_REACTION_KEYS.has(reactionKey)) {
+      throw new HttpError(400, 'Unsupported reactionKey')
+    }
+    const existing = deps.store.listReactionsForMessage(id, messageId)
+    const action = body?.action === 'add' || body?.action === 'remove' ? body.action : 'toggle'
+    const shouldRemove =
+      action === 'remove' || (action === 'toggle' && existing.includes(reactionKey))
+    const reactions = shouldRemove
+      ? deps.store.removeMessageReaction(id, messageId, reactionKey)
+      : deps.store.addMessageReaction(id, messageId, reactionKey)
+    deps.onReactionUpdated?.(id, messageId, reactions)
+    return { ok: true, messageId, reactions }
+  })
+
+  router.delete('/v1/roles/:id/reactions', (ctx) => {
+    requireUser(ctx)
+    const id = ctx.params.id ?? ''
+    if (!id || !deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
+    const messageId = ctx.url.searchParams.get('messageId')?.trim() ?? ''
+    const reactionKey = ctx.url.searchParams.get('reactionKey')?.trim().toLowerCase() ?? ''
+    if (!messageId || !reactionKey) {
+      throw new HttpError(400, 'messageId and reactionKey are required')
+    }
+    const reactions = deps.store.removeMessageReaction(id, messageId, reactionKey)
+    deps.onReactionUpdated?.(id, messageId, reactions)
+    return { ok: true, messageId, reactions }
   })
 
   return router

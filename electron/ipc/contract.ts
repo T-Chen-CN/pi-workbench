@@ -335,7 +335,16 @@ export interface CloudCatalogModel {
 }
 
 /** 云端记忆类型（与 @pi-workbench/cloud-ui 保持结构一致） */
-export type CloudMemoryKindContract = 'fact' | 'preference' | 'project' | 'decision' | 'todo'
+export type CloudMemoryKindContract =
+  | 'fact'
+  | 'preference'
+  | 'project'
+  | 'decision'
+  | 'todo'
+  | 'episode'
+  | 'milestone'
+  | 'boundary'
+  | 'relationship'
 
 export interface CloudMemoryItemContract {
   id: string
@@ -346,6 +355,9 @@ export interface CloudMemoryItemContract {
   pinned: boolean
   /** 角色专属记忆 ID；null/undefined 表示全局共享记忆 */
   roleId?: string | null
+  eventAt?: number | null
+  expiresAt?: number | null
+  salience?: number
   createdAt: number
   updatedAt: number
 }
@@ -481,8 +493,10 @@ export interface CloudAttachmentItemContract {
   id: string
   filename: string
   mimeType: string
-  kind: 'image' | 'document'
+  kind: 'image' | 'document' | 'audio'
   sizeBytes: number
+  durationSec?: number
+  transcript?: string
   createdAt?: number
   excerpt?: string
 }
@@ -606,6 +620,28 @@ export interface CloudRoleCapabilitiesContract {
   allowAsSubagent: boolean
 }
 
+export interface CloudRoleCompanionConfigContract {
+  mode: 'assistant' | 'companion'
+  userNickname?: string
+  relationship?: string
+  antiSlop: boolean
+  replyLength: 'short' | 'balanced' | 'detailed'
+  burstCoalesceMs: number
+  splitReplies: boolean
+  showTechnicalDetails?: boolean
+  proactive: {
+    level: 'off' | 'events_only' | 'gentle'
+    maxPerDay: number
+    minGapHours: number
+  }
+  voice?: {
+    enabled: boolean
+    voiceId?: string
+    speed?: number
+    autoPlay?: boolean
+  }
+}
+
 export interface CloudRoleSummaryContract {
   id: string
   slug: string
@@ -620,6 +656,7 @@ export interface CloudRoleSummaryContract {
   memoryPolicy: CloudRoleMemoryPolicyContract
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesContract
+  companionConfig?: CloudRoleCompanionConfigContract
   status: 'idle' | 'thinking' | 'replying' | 'error'
   canStopReply: boolean
   unreadCount: number
@@ -631,6 +668,7 @@ export interface CloudRoleSummaryContract {
 
 export interface CloudRoleDetailContract extends CloudRoleSummaryContract {
   systemPrompt: string
+  examples?: string
   sessionId?: string | null
 }
 
@@ -641,9 +679,12 @@ export interface CloudRoleTemplateContract {
   avatar: CloudRoleAvatarContract
   description: string
   systemPrompt: string
+  examples?: string
+  thinkingLevel?: string | null
   memoryPolicy: CloudRoleMemoryPolicyContract
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesContract
+  companionConfig?: CloudRoleCompanionConfigContract
 }
 
 export interface CloudRoleSaveInputContract {
@@ -653,13 +694,106 @@ export interface CloudRoleSaveInputContract {
   avatar?: CloudRoleAvatarContract
   description?: string
   systemPrompt?: string
+  examples?: string
   modelId?: string | null
   thinkingLevel?: string | null
   memoryPolicy?: CloudRoleMemoryPolicyContract
   knowledgeTags?: string[]
   capabilities?: Partial<CloudRoleCapabilitiesContract>
+  companionConfig?: Partial<CloudRoleCompanionConfigContract>
   archived?: boolean
   sortOrder?: number
+}
+
+export interface CloudRoleOpenThreadContract {
+  id: string
+  topic: string
+  dueAt?: number | null
+  note?: string
+  createdAt: number
+  followedUpAt?: number | null
+}
+
+export interface CloudRoleLivingStateContract {
+  roleId: string
+  summary: string
+  moodHint: string
+  openThreads: CloudRoleOpenThreadContract[]
+  lastExtractedEntryId: string | null
+  updatedAt: number
+}
+
+export interface CloudRoleDiaryContract {
+  id: string
+  roleId: string
+  dateKey: string
+  content: string
+  mood: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CloudProactiveLogContract {
+  id: string
+  roleId: string
+  at: number
+  status: string
+  trigger: string | null
+  reason: string
+  preview: string | null
+}
+
+export interface CloudEmbeddingStatusContract {
+  provider: 'local' | 'remote' | 'off'
+  localModel: string
+  hfEndpoint?: string | null
+  remoteBaseUrl?: string | null
+  remoteModel?: string | null
+  hasRemoteKey: boolean
+  remoteKeyMask?: string | null
+  status: 'ready' | 'loading' | 'idle' | 'error' | 'off'
+  indexedCount: number
+  totalMemories: number
+  lastError?: string | null
+}
+
+export interface CloudEmbeddingSaveInputContract {
+  provider?: 'local' | 'remote' | 'off'
+  localModel?: string
+  hfEndpoint?: string | null
+  remoteBaseUrl?: string | null
+  remoteModel?: string | null
+  remoteApiKey?: string | null
+  clearRemoteApiKey?: boolean
+}
+
+export interface CloudVoiceConfigViewContract {
+  enabled: boolean
+  baseUrl?: string | null
+  sttModel: string
+  ttsModel: string
+  defaultVoice: string
+  hasApiKey: boolean
+  apiKeyMask?: string | null
+  reuseCloudKey: boolean
+}
+
+export interface CloudVoiceSaveInputContract {
+  enabled?: boolean
+  baseUrl?: string | null
+  sttModel?: string
+  ttsModel?: string
+  defaultVoice?: string
+  apiKey?: string | null
+  clearApiKey?: boolean
+  reuseCloudKey?: boolean
+}
+
+export interface CloudMessageReactionContract {
+  roleId: string
+  messageId: string
+  reactionKey: string
+  createdAt: number
 }
 
 export interface CloudSessionHistoryPageContract {
@@ -679,6 +813,7 @@ export interface CloudNotificationPrefsContract {
   subagentFinished: boolean
   scheduleFired: boolean
   taskAttention: boolean
+  companionCheckin?: boolean
   quietHoursEnabled: boolean
   quietStartHour: number
   quietEndHour: number
@@ -693,6 +828,7 @@ export interface CloudNotificationPrefsInputContract {
   subagentFinished?: boolean
   scheduleFired?: boolean
   taskAttention?: boolean
+  companionCheckin?: boolean
   quietHoursEnabled?: boolean
   quietStartHour?: number
   quietEndHour?: number
@@ -2090,6 +2226,23 @@ export const IPC_INVOKE_CHANNELS = {
   cloudRolesCreate: 'cloud:roles:create',
   cloudRolesUpdate: 'cloud:roles:update',
   cloudRolesDelete: 'cloud:roles:delete',
+  cloudRolesLivingStateGet: 'cloud:roles:livingState:get',
+  cloudRolesLivingStateSave: 'cloud:roles:livingState:save',
+  cloudRolesDiaryList: 'cloud:roles:diary:list',
+  cloudRolesDiarySave: 'cloud:roles:diary:save',
+  cloudRolesDiaryDelete: 'cloud:roles:diary:delete',
+  cloudRolesProactiveLogs: 'cloud:roles:proactiveLogs',
+  cloudEmbeddingGet: 'cloud:embedding:get',
+  cloudEmbeddingSave: 'cloud:embedding:save',
+  cloudEmbeddingWarmup: 'cloud:embedding:warmup',
+  cloudEmbeddingUnload: 'cloud:embedding:unload',
+  cloudVoiceGet: 'cloud:voice:get',
+  cloudVoiceSave: 'cloud:voice:save',
+  cloudVoiceTranscribe: 'cloud:voice:transcribe',
+  cloudVoiceTts: 'cloud:voice:tts',
+  cloudAttachmentsAudioUrl: 'cloud:attachments:audioUrl',
+  cloudRolesReactionsList: 'cloud:roles:reactions:list',
+  cloudRolesReactionsToggle: 'cloud:roles:reactions:toggle',
 
   // 工作台插件
   pluginsList: 'plugins:list',
@@ -2809,6 +2962,92 @@ export interface IpcInvokeContract {
     args: [input: { id: string; deleteMemories?: boolean }]
     result: { success: boolean; error?: string }
   }
+  'cloud:roles:livingState:get': {
+    args: [roleId: string]
+    result: { success: boolean; livingState?: CloudRoleLivingStateContract | null; error?: string }
+  }
+  'cloud:roles:livingState:save': {
+    args: [
+      input: {
+        roleId: string
+        summary: string
+        moodHint: string
+        openThreads: CloudRoleOpenThreadContract[]
+      },
+    ]
+    result: { success: boolean; livingState?: CloudRoleLivingStateContract | null; error?: string }
+  }
+  'cloud:roles:diary:list': {
+    args: [roleId: string, limit?: number]
+    result: { success: boolean; entries: CloudRoleDiaryContract[]; error?: string }
+  }
+  'cloud:roles:diary:save': {
+    args: [input: { roleId: string; dateKey: string; content: string; mood?: string | null }]
+    result: { success: boolean; entry?: CloudRoleDiaryContract; error?: string }
+  }
+  'cloud:roles:diary:delete': {
+    args: [input: { roleId: string; entryId: string }]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:roles:proactiveLogs': {
+    args: [roleId: string, limit?: number]
+    result: { success: boolean; logs: CloudProactiveLogContract[]; error?: string }
+  }
+  'cloud:embedding:get': {
+    args: []
+    result: { success: boolean; config?: CloudEmbeddingStatusContract; error?: string }
+  }
+  'cloud:embedding:save': {
+    args: [input: CloudEmbeddingSaveInputContract]
+    result: { success: boolean; config?: CloudEmbeddingStatusContract; error?: string }
+  }
+  'cloud:embedding:warmup': {
+    args: []
+    result: {
+      success: boolean
+      status?: CloudEmbeddingStatusContract
+      indexed?: number
+      error?: string
+    }
+  }
+  'cloud:embedding:unload': {
+    args: []
+    result: { success: boolean; config?: CloudEmbeddingStatusContract; error?: string }
+  }
+  'cloud:voice:get': {
+    args: []
+    result: { success: boolean; config?: CloudVoiceConfigViewContract; error?: string }
+  }
+  'cloud:voice:save': {
+    args: [input: CloudVoiceSaveInputContract]
+    result: { success: boolean; config?: CloudVoiceConfigViewContract; error?: string }
+  }
+  'cloud:voice:transcribe': {
+    args: [attachmentId: string]
+    result: { success: boolean; transcript?: string; error?: string }
+  }
+  'cloud:voice:tts': {
+    args: [input: { text: string; roleId?: string; voiceId?: string; speed?: number }]
+    result: {
+      success: boolean
+      audioBase64?: string
+      mimeType?: string
+      cached?: boolean
+      error?: string
+    }
+  }
+  'cloud:attachments:audioUrl': {
+    args: [id: string]
+    result: { success: boolean; dataUrl?: string; error?: string }
+  }
+  'cloud:roles:reactions:list': {
+    args: [roleId: string]
+    result: { success: boolean; reactions: CloudMessageReactionContract[]; error?: string }
+  }
+  'cloud:roles:reactions:toggle': {
+    args: [input: { roleId: string; messageId: string; reactionKey: string }]
+    result: { success: boolean; reactions?: string[]; error?: string }
+  }
 
   // 工作台插件
   'plugins:list': { args: [workspaceDir: string]; result: PluginsListResult }
@@ -3386,6 +3625,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         subagentFinished: z.boolean().optional(),
         scheduleFired: z.boolean().optional(),
         taskAttention: z.boolean().optional(),
+        companionCheckin: z.boolean().optional(),
         quietHoursEnabled: z.boolean().optional(),
         quietStartHour: z.number().int().min(0).max(23).optional(),
         quietEndHour: z.number().int().min(0).max(23).optional(),
@@ -3417,10 +3657,38 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           .optional(),
         description: z.string().max(400).optional(),
         systemPrompt: z.string().max(40_000).optional(),
+        examples: z.string().max(20_000).optional(),
         modelId: z.string().max(256).nullable().optional(),
         thinkingLevel: z.string().max(32).nullable().optional(),
         memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
         knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        companionConfig: z
+          .object({
+            mode: z.enum(['assistant', 'companion']).optional(),
+            userNickname: z.string().max(40).optional(),
+            relationship: z.string().max(80).optional(),
+            antiSlop: z.boolean().optional(),
+            replyLength: z.enum(['short', 'balanced', 'detailed']).optional(),
+            burstCoalesceMs: z.number().int().min(0).max(5000).optional(),
+            splitReplies: z.boolean().optional(),
+            showTechnicalDetails: z.boolean().optional(),
+            proactive: z
+              .object({
+                level: z.enum(['off', 'events_only', 'gentle']).optional(),
+                maxPerDay: z.number().int().min(1).max(4).optional(),
+                minGapHours: z.number().int().min(2).max(24).optional(),
+              })
+              .optional(),
+            voice: z
+              .object({
+                enabled: z.boolean().optional(),
+                voiceId: z.string().max(80).optional(),
+                speed: z.number().min(0.5).max(2.0).optional(),
+                autoPlay: z.boolean().optional(),
+              })
+              .optional(),
+          })
+          .optional(),
         capabilities: z
           .object({
             webSearch: z.boolean().optional(),
@@ -3462,10 +3730,38 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           .optional(),
         description: z.string().max(400).optional(),
         systemPrompt: z.string().max(40_000).optional(),
+        examples: z.string().max(20_000).optional(),
         modelId: z.string().max(256).nullable().optional(),
         thinkingLevel: z.string().max(32).nullable().optional(),
         memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
         knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        companionConfig: z
+          .object({
+            mode: z.enum(['assistant', 'companion']).optional(),
+            userNickname: z.string().max(40).optional(),
+            relationship: z.string().max(80).optional(),
+            antiSlop: z.boolean().optional(),
+            replyLength: z.enum(['short', 'balanced', 'detailed']).optional(),
+            burstCoalesceMs: z.number().int().min(0).max(5000).optional(),
+            splitReplies: z.boolean().optional(),
+            showTechnicalDetails: z.boolean().optional(),
+            proactive: z
+              .object({
+                level: z.enum(['off', 'events_only', 'gentle']).optional(),
+                maxPerDay: z.number().int().min(1).max(4).optional(),
+                minGapHours: z.number().int().min(2).max(24).optional(),
+              })
+              .optional(),
+            voice: z
+              .object({
+                enabled: z.boolean().optional(),
+                voiceId: z.string().max(80).optional(),
+                speed: z.number().min(0.5).max(2.0).optional(),
+                autoPlay: z.boolean().optional(),
+              })
+              .optional(),
+          })
+          .optional(),
         capabilities: z
           .object({
             webSearch: z.boolean().optional(),
@@ -3488,6 +3784,93 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       z.object({
         id: z.string().min(1).max(64),
         deleteMemories: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:roles:livingState:get': z.tuple([z.string().min(1).max(64)]),
+    'cloud:roles:livingState:save': z.tuple([
+      z.object({
+        roleId: z.string().min(1).max(64),
+        summary: z.string().max(1200),
+        moodHint: z.string().max(120),
+        openThreads: z
+          .array(
+            z.object({
+              id: z.string().max(64),
+              topic: z.string().max(200),
+              dueAt: z.number().nullable().optional(),
+              note: z.string().max(400).optional(),
+              createdAt: z.number(),
+              followedUpAt: z.number().nullable().optional(),
+            })
+          )
+          .max(12),
+      }),
+    ]),
+    'cloud:roles:diary:list': z.tuple([
+      z.string().min(1).max(64),
+      z.number().int().min(1).max(120).optional(),
+    ]),
+    'cloud:roles:diary:save': z.tuple([
+      z.object({
+        roleId: z.string().min(1).max(64),
+        dateKey: z.string().min(1).max(32),
+        content: z.string().min(1).max(6000),
+        mood: z.string().max(80).nullable().optional(),
+      }),
+    ]),
+    'cloud:roles:diary:delete': z.tuple([
+      z.object({
+        roleId: z.string().min(1).max(64),
+        entryId: z.string().min(1).max(64),
+      }),
+    ]),
+    'cloud:roles:proactiveLogs': z.tuple([
+      z.string().min(1).max(64),
+      z.number().int().min(1).max(100).optional(),
+    ]),
+    'cloud:embedding:get': z.tuple([]),
+    'cloud:embedding:save': z.tuple([
+      z.object({
+        provider: z.enum(['local', 'remote', 'off']).optional(),
+        localModel: z.string().max(160).optional(),
+        hfEndpoint: z.string().max(300).nullable().optional(),
+        remoteBaseUrl: z.string().max(300).nullable().optional(),
+        remoteModel: z.string().max(160).nullable().optional(),
+        remoteApiKey: z.string().max(400).nullable().optional(),
+        clearRemoteApiKey: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:embedding:warmup': z.tuple([]),
+    'cloud:embedding:unload': z.tuple([]),
+    'cloud:voice:get': z.tuple([]),
+    'cloud:voice:save': z.tuple([
+      z.object({
+        enabled: z.boolean().optional(),
+        baseUrl: z.string().max(300).nullable().optional(),
+        sttModel: z.string().max(120).optional(),
+        ttsModel: z.string().max(120).optional(),
+        defaultVoice: z.string().max(80).optional(),
+        apiKey: z.string().max(400).nullable().optional(),
+        clearApiKey: z.boolean().optional(),
+        reuseCloudKey: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:voice:transcribe': z.tuple([z.string().min(1).max(64)]),
+    'cloud:voice:tts': z.tuple([
+      z.object({
+        text: z.string().min(1).max(4000),
+        roleId: z.string().max(64).optional(),
+        voiceId: z.string().max(80).optional(),
+        speed: z.number().min(0.5).max(2.0).optional(),
+      }),
+    ]),
+    'cloud:attachments:audioUrl': z.tuple([z.string().min(1).max(64)]),
+    'cloud:roles:reactions:list': z.tuple([z.string().min(1).max(64)]),
+    'cloud:roles:reactions:toggle': z.tuple([
+      z.object({
+        roleId: z.string().min(1).max(64),
+        messageId: z.string().min(1).max(128),
+        reactionKey: z.enum(['heart', 'thumbs-up', 'sparkles', 'smile', 'bookmark']),
       }),
     ]),
   }

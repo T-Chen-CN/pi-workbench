@@ -20,8 +20,10 @@ import {
   DEFAULT_CLOUD_ROLE_CAPABILITIES,
   isCloudRoleAvatar,
   normalizeCloudRoleCapabilities,
+  normalizeCloudRoleCompanionConfig,
   type CloudRoleAvatar,
   type CloudRoleCapabilities,
+  type CloudRoleCompanionConfig,
   type CloudRoleMemoryPolicy,
   type CloudSubagentStatus,
   type CloudSubagentStepSnapshot,
@@ -178,7 +180,7 @@ export interface CloudSubagentRunRecord {
   finishedAt: number | null
 }
 
-/** 多角色定义持久化记录（Schema v9 + v11 最近消息预览；同步落盘 `${dataDir}/roles/<id>/role.json` + `SOUL.md`） */
+/** 多角色定义持久化记录（Schema v9 + v11 最近消息预览 + v12 角色级持久化陪伴模式；同步落盘 `${dataDir}/roles/<id>/role.json` + `SOUL.md`） */
 export interface CloudRoleRecord {
   id: string
   slug: string
@@ -192,6 +194,8 @@ export interface CloudRoleRecord {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 角色级持久化陪伴配置（缺省按 assistant 助理模式处理） */
+  companionConfig?: CloudRoleCompanionConfig
   isDefault: boolean
   archived: boolean
   sortOrder: number
@@ -199,6 +203,96 @@ export interface CloudRoleRecord {
   lastMessageAt?: number | null
   createdAt: number
   updatedAt: number
+}
+
+/** 角色待跟进生活线索（Phase 2–3：静默抽取 & 梦境整理维护，主动关怀读取） */
+export interface CloudRoleOpenThread {
+  id: string
+  topic: string
+  dueAt?: number | null
+  note?: string
+  createdAt: number
+  followedUpAt?: number | null
+}
+
+/** 角色近期状态快照（Schema v12，每角色 1 行） */
+export interface CloudRoleLivingStateRecord {
+  roleId: string
+  summary: string
+  moodHint: string
+  openThreads: CloudRoleOpenThread[]
+  lastExtractedEntryId: string | null
+  updatedAt: number
+}
+
+/** 角色日记条目（Schema v12） */
+export interface CloudRoleDiaryRecord {
+  id: string
+  roleId: string
+  dateKey: string
+  content: string
+  mood: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type CloudProactiveLogStatus =
+  | 'sent'
+  | 'skipped'
+  | 'suppressed_quiet'
+  | 'suppressed_cooldown'
+  | 'suppressed_quota'
+  | 'suppressed_backoff'
+  | 'error'
+
+/** 陪伴角色主动关怀心跳审计日志（Schema v12） */
+export interface CloudProactiveLogRecord {
+  id: string
+  roleId: string
+  at: number
+  status: CloudProactiveLogStatus
+  trigger: string | null
+  reason: string
+  preview: string | null
+}
+
+/** 云端语义检索 Embedding 配置（存 kv_state；远端 Key 经 AES-GCM 加密） */
+export interface CloudEmbeddingConfigRecord {
+  provider: 'local' | 'remote' | 'off'
+  localModel: string
+  hfEndpoint?: string | null
+  remoteBaseUrl?: string | null
+  remoteModel?: string | null
+  remoteApiKeyCipher?: string | null
+  updatedAt: number
+}
+
+/** 云端语义向量缓存行（Schema v12） */
+export interface CloudMemoryEmbeddingRow {
+  memoryId: string
+  model: string
+  vector: Float32Array
+  updatedAt: number
+}
+
+/** 云端语音服务（STT / TTS）配置（存 kv_state；Key 经 AES-GCM 加密） */
+export interface CloudVoiceConfigRecord {
+  enabled: boolean
+  baseUrl: string | null
+  sttModel: string
+  ttsModel: string
+  defaultVoice: string
+  apiKeyCipher: string | null
+  reuseCloudKey: boolean
+  updatedAt: number
+}
+
+/** 单条消息的轻量反应记录（Schema v13） */
+export interface CloudMessageReactionRecord {
+  roleId: string
+  messageId: string
+  reactionKey: string
+  createdAt: number
 }
 
 /** 单角色已读游标记录（Schema v9） */
@@ -232,6 +326,8 @@ export interface CloudNotificationPrefsRecord {
   subagentFinished: boolean
   scheduleFired: boolean
   taskAttention: boolean
+  /** 陪伴角色主动关怀推送开关（缺省 true，严格服从免打扰） */
+  companionCheckin?: boolean
   quietHoursEnabled: boolean
   quietStartHour: number
   quietEndHour: number
@@ -260,12 +356,12 @@ export interface CloudScheduleRunRecord {
   error: string | null
 }
 
-/** 聊天上传附件元数据记录（Schema v5） */
+/** 聊天上传附件元数据记录（Schema v5 + Phase 4 音频） */
 export interface CloudAttachmentRecord {
   id: string
   filename: string
   mimeType: string
-  kind: 'image' | 'document'
+  kind: 'image' | 'document' | 'audio'
   sizeBytes: number
   sha256: string
   storageName: string
@@ -373,7 +469,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 11
+export const CLOUD_DB_SCHEMA_VERSION = 13
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -381,13 +477,17 @@ export const MAX_EXPIRED_AUTHORIZATIONS_RETENTION = 500
 const MAX_STORED_TASKS_THRESHOLD = 250
 const MAX_KEPT_TERMINAL_TASKS = 200
 const MAX_STORED_DREAMS = 50
+const MAX_PROACTIVE_LOGS_PER_ROLE = 50
 
 const KV_ACCOUNT = 'account'
 const KV_CONFIG = 'cloud_config'
 const KV_WEB_SEARCH = 'web_search_config'
+const KV_EMBEDDING_CONFIG = 'embedding_config'
+const KV_VOICE_CONFIG = 'voice_config'
 const KV_NOTIFICATION_PREFS = 'notifications_prefs'
 const KV_VAPID_KEYS = 'vapid_keys'
 const KV_CLIENT_STATE = 'client_state'
+const KV_ROLE_LAST_USER_MSG_AT = 'role_last_user_msg_at'
 const KV_MIGRATED = 'legacy_json_migrated'
 const KV_TASK_SEQ = 'task_seq'
 
@@ -429,6 +529,9 @@ interface MemoryDbRow {
   source: string
   pinned: number
   role_id?: string | null
+  event_at?: number | null
+  expires_at?: number | null
+  salience?: number | null
   created_at: number
   updated_at: number
 }
@@ -446,12 +549,49 @@ interface RoleDbRow {
   capabilities_json: string
   memory_policy: string
   knowledge_tags_json: string
+  companion_config_json?: string | null
   is_default: number
   archived: number
   sort_order: number
   last_message_preview?: string | null
   last_message_at?: number | null
   created_at: number
+  updated_at: number
+}
+
+interface RoleLivingStateDbRow {
+  role_id: string
+  summary: string
+  mood_hint: string
+  open_threads_json: string
+  last_extracted_entry_id: string | null
+  updated_at: number
+}
+
+interface RoleDiaryDbRow {
+  id: string
+  role_id: string
+  date_key: string
+  content: string
+  mood: string | null
+  created_at: number
+  updated_at: number
+}
+
+interface ProactiveLogDbRow {
+  id: string
+  role_id: string
+  at: number
+  status: string
+  trigger: string | null
+  reason: string
+  preview: string | null
+}
+
+interface MemoryEmbeddingDbRow {
+  memory_id: string
+  model: string
+  vector: Uint8Array
   updated_at: number
 }
 
@@ -473,6 +613,10 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
         .map((item) => item.trim().slice(0, 32))
         .slice(0, 20)
     : []
+  const parsedCompanion =
+    typeof row.companion_config_json === 'string' && row.companion_config_json.trim()
+      ? normalizeCloudRoleCompanionConfig(parseJsonSafe<unknown>(row.companion_config_json, null))
+      : undefined
   return {
     id: row.id,
     slug: row.slug,
@@ -486,6 +630,7 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
     capabilities: normalizeCloudRoleCapabilities(parseJsonSafe<unknown>(row.capabilities_json, {})),
     memoryPolicy,
     knowledgeTags,
+    ...(parsedCompanion ? { companionConfig: parsedCompanion } : {}),
     isDefault: Boolean(row.is_default),
     archived: Boolean(row.archived),
     sortOrder: Number(row.sort_order ?? 0),
@@ -498,6 +643,69 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
+}
+
+function rowToLivingState(row: RoleLivingStateDbRow): CloudRoleLivingStateRecord {
+  const rawThreads = parseJsonSafe<unknown>(row.open_threads_json, [])
+  const openThreads: CloudRoleOpenThread[] = Array.isArray(rawThreads)
+    ? rawThreads
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `th-${row.updated_at}`,
+          topic: typeof item.topic === 'string' ? item.topic.trim().slice(0, 120) : '',
+          ...(typeof item.dueAt === 'number' && Number.isFinite(item.dueAt) ? { dueAt: item.dueAt } : {}),
+          ...(typeof item.note === 'string' && item.note.trim() ? { note: item.note.trim().slice(0, 240) } : {}),
+          createdAt: typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : row.updated_at,
+          ...(typeof item.followedUpAt === 'number' && Number.isFinite(item.followedUpAt)
+            ? { followedUpAt: item.followedUpAt }
+            : {}),
+        }))
+        .filter((item) => item.topic.length > 0)
+        .slice(0, 8)
+    : []
+  return {
+    roleId: row.role_id,
+    summary: row.summary ?? '',
+    moodHint: row.mood_hint ?? '',
+    openThreads,
+    lastExtractedEntryId: row.last_extracted_entry_id ?? null,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToDiaryRecord(row: RoleDiaryDbRow): CloudRoleDiaryRecord {
+  return {
+    id: row.id,
+    roleId: row.role_id,
+    dateKey: row.date_key,
+    content: row.content,
+    mood: row.mood ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToProactiveLog(row: ProactiveLogDbRow): CloudProactiveLogRecord {
+  return {
+    id: row.id,
+    roleId: row.role_id,
+    at: row.at,
+    status: row.status as CloudProactiveLogStatus,
+    trigger: row.trigger ?? null,
+    reason: row.reason ?? '',
+    preview: row.preview ?? null,
+  }
+}
+
+function float32ToBuffer(vec: Float32Array): Uint8Array {
+  return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
+}
+
+function bufferToFloat32(buf: Uint8Array): Float32Array {
+  const byteLength = buf.byteLength - (buf.byteLength % 4)
+  const copy = new Uint8Array(byteLength)
+  copy.set(buf.subarray(0, byteLength))
+  return new Float32Array(copy.buffer)
 }
 
 interface DreamDbRow {
@@ -746,7 +954,7 @@ function rowToAttachmentRecord(row: AttachmentDbRow): CloudAttachmentRecord {
     id: row.id,
     filename: row.filename,
     mimeType: row.mime_type,
-    kind: row.kind === 'image' ? 'image' : 'document',
+    kind: row.kind === 'image' ? 'image' : row.kind === 'audio' ? 'audio' : 'document',
     sizeBytes: row.size_bytes,
     sha256: row.sha256,
     storageName: row.storage_name,
@@ -830,6 +1038,13 @@ function rowToMemoryItem(row: MemoryDbRow): CloudMemoryItem {
     source: row.source as CloudMemorySource,
     pinned: Boolean(row.pinned),
     roleId: row.role_id ?? null,
+    ...(typeof row.event_at === 'number' && Number.isFinite(row.event_at) ? { eventAt: row.event_at } : {}),
+    ...(typeof row.expires_at === 'number' && Number.isFinite(row.expires_at)
+      ? { expiresAt: row.expires_at }
+      : {}),
+    ...(typeof row.salience === 'number' && Number.isFinite(row.salience)
+      ? { salience: row.salience }
+      : { salience: 1.0 }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -991,6 +1206,36 @@ interface PreparedStatements {
   getRoleReadState: SqliteStatementSync
   upsertRoleReadState: SqliteStatementSync
   deleteRoleReadState: SqliteStatementSync
+
+  getRoleLivingState: SqliteStatementSync
+  upsertRoleLivingState: SqliteStatementSync
+  deleteRoleLivingState: SqliteStatementSync
+
+  listRoleDiaryEntries: SqliteStatementSync
+  getRoleDiaryByDate: SqliteStatementSync
+  upsertRoleDiaryEntry: SqliteStatementSync
+  deleteRoleDiaryEntry: SqliteStatementSync
+  deleteRoleDiaryEntriesByRole: SqliteStatementSync
+
+  listProactiveLogs: SqliteStatementSync
+  insertProactiveLog: SqliteStatementSync
+  pruneProactiveLogs: SqliteStatementSync
+  countProactiveSentSince: SqliteStatementSync
+  listRecentProactiveSent: SqliteStatementSync
+  deleteProactiveLogsByRole: SqliteStatementSync
+
+  listMemoryEmbeddingsByModel: SqliteStatementSync
+  upsertMemoryEmbedding: SqliteStatementSync
+  deleteMemoryEmbedding: SqliteStatementSync
+  pruneOrphanMemoryEmbeddings: SqliteStatementSync
+  listMemoryIdsMissingEmbedding: SqliteStatementSync
+
+  updateAttachmentExtractedText: SqliteStatementSync
+  listReactionsByRole: SqliteStatementSync
+  listReactionsForMessage: SqliteStatementSync
+  insertMessageReaction: SqliteStatementSync
+  deleteMessageReaction: SqliteStatementSync
+  deleteMessageReactionsByRole: SqliteStatementSync
 }
 
 function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
@@ -1113,14 +1358,14 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     ),
 
     listMemories: db.prepare(
-      'SELECT id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at FROM memories ORDER BY pinned DESC, updated_at DESC'
+      'SELECT id, kind, content, tags_json, source, pinned, role_id, event_at, expires_at, salience, created_at, updated_at FROM memories ORDER BY pinned DESC, updated_at DESC'
     ),
     getMemory: db.prepare(
-      'SELECT id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at FROM memories WHERE id = ?'
+      'SELECT id, kind, content, tags_json, source, pinned, role_id, event_at, expires_at, salience, created_at, updated_at FROM memories WHERE id = ?'
     ),
     countMemories: db.prepare('SELECT COUNT(*) AS cnt FROM memories'),
     upsertMemory: db.prepare(
-      'INSERT INTO memories (id, kind, content, tags_json, source, pinned, role_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content, tags_json = excluded.tags_json, source = excluded.source, pinned = excluded.pinned, role_id = excluded.role_id, created_at = excluded.created_at, updated_at = excluded.updated_at'
+      'INSERT INTO memories (id, kind, content, tags_json, source, pinned, role_id, event_at, expires_at, salience, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content, tags_json = excluded.tags_json, source = excluded.source, pinned = excluded.pinned, role_id = excluded.role_id, event_at = excluded.event_at, expires_at = excluded.expires_at, salience = excluded.salience, created_at = excluded.created_at, updated_at = excluded.updated_at'
     ),
     deleteMemory: db.prepare('DELETE FROM memories WHERE id = ?'),
     deleteMemoriesByRole: db.prepare('DELETE FROM memories WHERE role_id = ?'),
@@ -1298,20 +1543,20 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deletePushSubscriptionByEndpoint: db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?'),
 
     listRolesActive: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
     ),
     listRolesAll: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
     ),
     getRole: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE id = ?'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE id = ?'
     ),
     findRoleBySlug: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
     ),
     countActiveRoles: db.prepare('SELECT COUNT(*) AS cnt FROM roles WHERE archived = 0'),
     upsertRole: db.prepare(
-      'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
+      'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, companion_config_json = excluded.companion_config_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
     ),
     updateRoleSessionId: db.prepare('UPDATE roles SET session_id = ?, updated_at = ? WHERE id = ?'),
     updateRoleLastMessage: db.prepare(
@@ -1329,6 +1574,75 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'INSERT INTO role_read_state (role_id, last_read_seq, last_read_at) VALUES (?, ?, ?) ON CONFLICT(role_id) DO UPDATE SET last_read_seq = excluded.last_read_seq, last_read_at = excluded.last_read_at'
     ),
     deleteRoleReadState: db.prepare('DELETE FROM role_read_state WHERE role_id = ?'),
+
+    getRoleLivingState: db.prepare(
+      'SELECT role_id, summary, mood_hint, open_threads_json, last_extracted_entry_id, updated_at FROM role_living_state WHERE role_id = ?'
+    ),
+    upsertRoleLivingState: db.prepare(
+      'INSERT INTO role_living_state (role_id, summary, mood_hint, open_threads_json, last_extracted_entry_id, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(role_id) DO UPDATE SET summary = excluded.summary, mood_hint = excluded.mood_hint, open_threads_json = excluded.open_threads_json, last_extracted_entry_id = excluded.last_extracted_entry_id, updated_at = excluded.updated_at'
+    ),
+    deleteRoleLivingState: db.prepare('DELETE FROM role_living_state WHERE role_id = ?'),
+
+    listRoleDiaryEntries: db.prepare(
+      'SELECT id, role_id, date_key, content, mood, created_at, updated_at FROM role_diary_entries WHERE role_id = ? ORDER BY date_key DESC, updated_at DESC LIMIT ?'
+    ),
+    getRoleDiaryByDate: db.prepare(
+      'SELECT id, role_id, date_key, content, mood, created_at, updated_at FROM role_diary_entries WHERE role_id = ? AND date_key = ?'
+    ),
+    upsertRoleDiaryEntry: db.prepare(
+      'INSERT INTO role_diary_entries (id, role_id, date_key, content, mood, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(role_id, date_key) DO UPDATE SET content = excluded.content, mood = excluded.mood, updated_at = excluded.updated_at'
+    ),
+    deleteRoleDiaryEntry: db.prepare('DELETE FROM role_diary_entries WHERE id = ?'),
+    deleteRoleDiaryEntriesByRole: db.prepare('DELETE FROM role_diary_entries WHERE role_id = ?'),
+
+    listProactiveLogs: db.prepare(
+      'SELECT id, role_id, at, status, trigger, reason, preview FROM proactive_logs WHERE role_id = ? ORDER BY at DESC LIMIT ?'
+    ),
+    insertProactiveLog: db.prepare(
+      'INSERT INTO proactive_logs (id, role_id, at, status, trigger, reason, preview) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ),
+    pruneProactiveLogs: db.prepare(
+      'DELETE FROM proactive_logs WHERE role_id = ? AND id NOT IN (SELECT id FROM proactive_logs WHERE role_id = ? ORDER BY at DESC LIMIT ?)'
+    ),
+    countProactiveSentSince: db.prepare(
+      "SELECT COUNT(*) AS cnt FROM proactive_logs WHERE role_id = ? AND status = 'sent' AND at >= ?"
+    ),
+    listRecentProactiveSent: db.prepare(
+      "SELECT id, role_id, at, status, trigger, reason, preview FROM proactive_logs WHERE role_id = ? AND status = 'sent' ORDER BY at DESC LIMIT ?"
+    ),
+    deleteProactiveLogsByRole: db.prepare('DELETE FROM proactive_logs WHERE role_id = ?'),
+
+    listMemoryEmbeddingsByModel: db.prepare(
+      'SELECT memory_id, model, vector, updated_at FROM memory_embeddings WHERE model = ?'
+    ),
+    upsertMemoryEmbedding: db.prepare(
+      'INSERT INTO memory_embeddings (memory_id, model, vector, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, vector = excluded.vector, updated_at = excluded.updated_at'
+    ),
+    deleteMemoryEmbedding: db.prepare('DELETE FROM memory_embeddings WHERE memory_id = ?'),
+    pruneOrphanMemoryEmbeddings: db.prepare(
+      'DELETE FROM memory_embeddings WHERE memory_id NOT IN (SELECT id FROM memories)'
+    ),
+    listMemoryIdsMissingEmbedding: db.prepare(
+      'SELECT m.id FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = ? WHERE e.memory_id IS NULL ORDER BY m.updated_at DESC LIMIT ?'
+    ),
+
+    updateAttachmentExtractedText: db.prepare(
+      'UPDATE attachments SET extracted_text = ? WHERE id = ?'
+    ),
+
+    listReactionsByRole: db.prepare(
+      'SELECT role_id, message_id, reaction_key, created_at FROM message_reactions WHERE role_id = ? ORDER BY created_at ASC'
+    ),
+    listReactionsForMessage: db.prepare(
+      'SELECT reaction_key FROM message_reactions WHERE role_id = ? AND message_id = ? ORDER BY created_at ASC'
+    ),
+    insertMessageReaction: db.prepare(
+      'INSERT OR IGNORE INTO message_reactions (role_id, message_id, reaction_key, created_at) VALUES (?, ?, ?, ?)'
+    ),
+    deleteMessageReaction: db.prepare(
+      'DELETE FROM message_reactions WHERE role_id = ? AND message_id = ? AND reaction_key = ?'
+    ),
+    deleteMessageReactionsByRole: db.prepare('DELETE FROM message_reactions WHERE role_id = ?'),
   }
 }
 
@@ -1404,6 +1718,14 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 11) {
         CloudStore.applyMigrationV11(db)
+      }
+
+      if (readSchemaVersion(db) < 12) {
+        CloudStore.applyMigrationV12(db)
+      }
+
+      if (readSchemaVersion(db) < 13) {
+        CloudStore.applyMigrationV13(db)
       }
 
       return new CloudStore(db)
@@ -2036,6 +2358,118 @@ export class CloudStore {
       }
 
       db.exec('PRAGMA user_version = 11;')
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /**
+   * v11 → v12：陪伴型 AI 底座（角色级持久化 companionConfig、情景/时效记忆扩展列、
+   * 本地量化向量表 `memory_embeddings`、近期状态 `role_living_state`、角色日记 `role_diary_entries` 与主动关怀日志 `proactive_logs`）。
+   */
+  private static applyMigrationV12(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const hasCol = (table: string, col: string): boolean => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+        return cols.some((c) => c.name === col)
+      }
+
+      if (!hasCol('roles', 'companion_config_json')) {
+        db.exec('ALTER TABLE roles ADD COLUMN companion_config_json TEXT')
+      }
+
+      if (!hasCol('memories', 'event_at')) {
+        db.exec('ALTER TABLE memories ADD COLUMN event_at INTEGER')
+      }
+      if (!hasCol('memories', 'expires_at')) {
+        db.exec('ALTER TABLE memories ADD COLUMN expires_at INTEGER')
+      }
+      if (!hasCol('memories', 'salience')) {
+        db.exec('ALTER TABLE memories ADD COLUMN salience REAL NOT NULL DEFAULT 1.0')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_memories_event_at ON memories(event_at)')
+      db.exec('CREATE INDEX IF NOT EXISTS idx_memories_expires_at ON memories(expires_at)')
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_embeddings (
+          memory_id TEXT PRIMARY KEY,
+          model TEXT NOT NULL,
+          vector BLOB NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model ON memory_embeddings(model);
+
+        CREATE TABLE IF NOT EXISTS role_living_state (
+          role_id TEXT PRIMARY KEY,
+          summary TEXT NOT NULL DEFAULT '',
+          mood_hint TEXT NOT NULL DEFAULT '',
+          open_threads_json TEXT NOT NULL DEFAULT '[]',
+          last_extracted_entry_id TEXT,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS role_diary_entries (
+          id TEXT PRIMARY KEY,
+          role_id TEXT NOT NULL,
+          date_key TEXT NOT NULL,
+          content TEXT NOT NULL,
+          mood TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(role_id, date_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_role_diary_role_date
+          ON role_diary_entries(role_id, date_key DESC);
+
+        CREATE TABLE IF NOT EXISTS proactive_logs (
+          id TEXT PRIMARY KEY,
+          role_id TEXT NOT NULL,
+          at INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          trigger TEXT,
+          reason TEXT NOT NULL DEFAULT '',
+          preview TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_proactive_logs_role_at
+          ON proactive_logs(role_id, at DESC);
+      `)
+
+      db.exec('PRAGMA user_version = 12;')
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v12 → v13：消息轻量反应持久化（Companion Phase 4） */
+  private static applyMigrationV13(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS message_reactions (
+          role_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          reaction_key TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (role_id, message_id, reaction_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_message_reactions_role
+          ON message_reactions(role_id, message_id);
+
+        PRAGMA user_version = 13;
+      `)
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -3024,10 +3458,14 @@ export class CloudStore {
           item.source,
           item.pinned ? 1 : 0,
           item.roleId ?? null,
+          item.eventAt ?? null,
+          item.expiresAt ?? null,
+          typeof item.salience === 'number' && Number.isFinite(item.salience) ? item.salience : 1.0,
           item.createdAt,
           item.updatedAt
         )
       }
+      this.stmts.pruneOrphanMemoryEmbeddings.run()
     })
   }
 
@@ -3041,6 +3479,9 @@ export class CloudStore {
         item.source,
         item.pinned ? 1 : 0,
         item.roleId ?? null,
+        item.eventAt ?? null,
+        item.expiresAt ?? null,
+        typeof item.salience === 'number' && Number.isFinite(item.salience) ? item.salience : 1.0,
         item.createdAt,
         item.updatedAt
       )
@@ -3049,6 +3490,7 @@ export class CloudStore {
 
   deleteMemoryRow(id: string): boolean {
     return this.runTransaction(() => {
+      this.stmts.deleteMemoryEmbedding.run(id)
       const info = this.stmts.deleteMemory.run(id)
       return Number(info.changes) > 0
     })
@@ -3057,6 +3499,7 @@ export class CloudStore {
   deleteMemoriesByRole(roleId: string): number {
     return this.runTransaction(() => {
       const info = this.stmts.deleteMemoriesByRole.run(roleId)
+      this.stmts.pruneOrphanMemoryEmbeddings.run()
       return Number(info.changes)
     })
   }
@@ -3764,6 +4207,9 @@ export class CloudStore {
         JSON.stringify(normalizeCloudRoleCapabilities(role.capabilities)),
         role.memoryPolicy,
         JSON.stringify(role.knowledgeTags),
+        role.companionConfig
+          ? JSON.stringify(normalizeCloudRoleCompanionConfig(role.companionConfig))
+          : null,
         role.isDefault ? 1 : 0,
         role.archived ? 1 : 0,
         Math.floor(role.sortOrder),
@@ -3793,8 +4239,234 @@ export class CloudStore {
     if (this.closed || id === CLOUD_DEFAULT_ROLE_ID) return false
     return this.runTransaction(() => {
       this.stmts.deleteRoleReadState.run(id)
+      this.stmts.deleteRoleLivingState.run(id)
+      this.stmts.deleteRoleDiaryEntriesByRole.run(id)
+      this.stmts.deleteProactiveLogsByRole.run(id)
+      this.stmts.deleteMessageReactionsByRole.run(id)
       const info = this.stmts.deleteRole.run(id)
       return Number(info.changes) > 0
+    })
+  }
+
+  // ------------------------------ 陪伴模式：近期状态 / 角色日记 / 主动关怀日志 / 语义向量（Schema v12） ------------------------------
+
+  getRoleLivingState(roleId: string): CloudRoleLivingStateRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getRoleLivingState.get(roleId) as unknown as RoleLivingStateDbRow | undefined
+    return row ? rowToLivingState(row) : null
+  }
+
+  upsertRoleLivingState(record: CloudRoleLivingStateRecord): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.upsertRoleLivingState.run(
+        record.roleId,
+        record.summary.trim().slice(0, 600),
+        record.moodHint.trim().slice(0, 80),
+        JSON.stringify(record.openThreads.slice(0, 8)),
+        record.lastExtractedEntryId ?? null,
+        record.updatedAt
+      )
+    })
+  }
+
+  deleteRoleLivingState(roleId: string): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.deleteRoleLivingState.run(roleId)
+    })
+  }
+
+  listRoleDiaryEntries(roleId: string, limit = 30): CloudRoleDiaryRecord[] {
+    if (this.closed) return []
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)))
+    const rows = this.stmts.listRoleDiaryEntries.all(roleId, clamped) as unknown as RoleDiaryDbRow[]
+    return rows.map(rowToDiaryRecord)
+  }
+
+  getRoleDiaryByDate(roleId: string, dateKey: string): CloudRoleDiaryRecord | null {
+    if (this.closed) return null
+    const row = this.stmts.getRoleDiaryByDate.get(roleId, dateKey) as unknown as RoleDiaryDbRow | undefined
+    return row ? rowToDiaryRecord(row) : null
+  }
+
+  upsertRoleDiaryEntry(entry: CloudRoleDiaryRecord): CloudRoleDiaryRecord {
+    return this.runTransaction(() => {
+      this.stmts.upsertRoleDiaryEntry.run(
+        entry.id,
+        entry.roleId,
+        entry.dateKey,
+        entry.content.trim().slice(0, 4000),
+        entry.mood ? entry.mood.trim().slice(0, 80) : null,
+        entry.createdAt,
+        entry.updatedAt
+      )
+      return this.getRoleDiaryByDate(entry.roleId, entry.dateKey) ?? entry
+    })
+  }
+
+  deleteRoleDiaryEntry(id: string): boolean {
+    if (this.closed) return false
+    return this.runTransaction(() => {
+      const info = this.stmts.deleteRoleDiaryEntry.run(id)
+      return Number(info.changes) > 0
+    })
+  }
+
+  appendProactiveLog(log: CloudProactiveLogRecord): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.insertProactiveLog.run(
+        log.id,
+        log.roleId,
+        log.at,
+        log.status,
+        log.trigger ?? null,
+        log.reason.slice(0, 300),
+        log.preview ? log.preview.slice(0, 200) : null
+      )
+      this.stmts.pruneProactiveLogs.run(log.roleId, log.roleId, MAX_PROACTIVE_LOGS_PER_ROLE)
+    })
+  }
+
+  listProactiveLogs(roleId: string, limit = 30): CloudProactiveLogRecord[] {
+    if (this.closed) return []
+    const clamped = Math.max(1, Math.min(MAX_PROACTIVE_LOGS_PER_ROLE, Math.floor(limit)))
+    const rows = this.stmts.listProactiveLogs.all(roleId, clamped) as unknown as ProactiveLogDbRow[]
+    return rows.map(rowToProactiveLog)
+  }
+
+  countProactiveSentSince(roleId: string, sinceMs: number): number {
+    if (this.closed) return 0
+    const row = this.stmts.countProactiveSentSince.get(roleId, sinceMs) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+
+  listRecentProactiveSent(roleId: string, limit = 5): CloudProactiveLogRecord[] {
+    if (this.closed) return []
+    const clamped = Math.max(1, Math.min(20, Math.floor(limit)))
+    const rows = this.stmts.listRecentProactiveSent.all(roleId, clamped) as unknown as ProactiveLogDbRow[]
+    return rows.map(rowToProactiveLog)
+  }
+
+  listMemoryEmbeddingsByModel(model: string): CloudMemoryEmbeddingRow[] {
+    if (this.closed) return []
+    const rows = this.stmts.listMemoryEmbeddingsByModel.all(model) as unknown as MemoryEmbeddingDbRow[]
+    return rows.map((row) => ({
+      memoryId: row.memory_id,
+      model: row.model,
+      vector: bufferToFloat32(row.vector),
+      updatedAt: row.updated_at,
+    }))
+  }
+
+  setMemoryEmbedding(memoryId: string, vector: Float32Array, model: string, updatedAt = Date.now()): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.upsertMemoryEmbedding.run(memoryId, model, float32ToBuffer(vector), updatedAt)
+    })
+  }
+
+  clearMemoryEmbedding(memoryId: string): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.deleteMemoryEmbedding.run(memoryId)
+    })
+  }
+
+  listMemoryIdsMissingEmbedding(model: string, limit = 32): string[] {
+    if (this.closed) return []
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)))
+    const rows = this.stmts.listMemoryIdsMissingEmbedding.all(model, clamped) as Array<{ id: string }>
+    return rows.map((r) => r.id)
+  }
+
+  getEmbeddingConfig(): CloudEmbeddingConfigRecord | null {
+    return this.readKv<CloudEmbeddingConfigRecord | null>(KV_EMBEDDING_CONFIG, null)
+  }
+
+  saveEmbeddingConfig(config: CloudEmbeddingConfigRecord): void {
+    this.runTransaction(() => {
+      this.upsertKv(KV_EMBEDDING_CONFIG, config)
+    })
+  }
+
+  getRoleLastUserMessageAt(roleId: string): number | null {
+    const map = this.readKv<Record<string, number>>(KV_ROLE_LAST_USER_MSG_AT, {})
+    const value = map[roleId]
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+  }
+
+  setRoleLastUserMessageAt(roleId: string, at: number): void {
+    if (this.closed || !Number.isFinite(at) || at <= 0) return
+    this.runTransaction(() => {
+      const map = this.readKv<Record<string, number>>(KV_ROLE_LAST_USER_MSG_AT, {})
+      const prev = map[roleId] ?? 0
+      if (at <= prev) return
+      map[roleId] = Math.floor(at)
+      this.upsertKv(KV_ROLE_LAST_USER_MSG_AT, map)
+    })
+  }
+
+  updateAttachmentExtractedText(id: string, extractedText: string | null): void {
+    if (this.closed) return
+    this.runTransaction(() => {
+      this.stmts.updateAttachmentExtractedText.run(extractedText, id)
+    })
+  }
+
+  getVoiceConfig(): CloudVoiceConfigRecord | null {
+    return this.readKv<CloudVoiceConfigRecord | null>(KV_VOICE_CONFIG, null)
+  }
+
+  saveVoiceConfig(config: CloudVoiceConfigRecord): void {
+    this.runTransaction(() => {
+      this.upsertKv(KV_VOICE_CONFIG, config)
+    })
+  }
+
+  listReactionsByRole(roleId: string): CloudMessageReactionRecord[] {
+    if (this.closed) return []
+    const rows = this.stmts.listReactionsByRole.all(roleId) as Array<{
+      role_id: string
+      message_id: string
+      reaction_key: string
+      created_at: number
+    }>
+    return rows.map((row) => ({
+      roleId: row.role_id,
+      messageId: row.message_id,
+      reactionKey: row.reaction_key,
+      createdAt: Number(row.created_at),
+    }))
+  }
+
+  listReactionsForMessage(roleId: string, messageId: string): string[] {
+    if (this.closed) return []
+    const rows = this.stmts.listReactionsForMessage.all(roleId, messageId) as Array<{
+      reaction_key: string
+    }>
+    return rows.map((row) => row.reaction_key)
+  }
+
+  addMessageReaction(
+    roleId: string,
+    messageId: string,
+    reactionKey: string,
+    now = Date.now()
+  ): string[] {
+    if (this.closed) return []
+    return this.runTransaction(() => {
+      this.stmts.insertMessageReaction.run(roleId, messageId, reactionKey, now)
+      return this.listReactionsForMessage(roleId, messageId)
+    })
+  }
+
+  removeMessageReaction(roleId: string, messageId: string, reactionKey: string): string[] {
+    if (this.closed) return []
+    return this.runTransaction(() => {
+      this.stmts.deleteMessageReaction.run(roleId, messageId, reactionKey)
+      return this.listReactionsForMessage(roleId, messageId)
     })
   }
 

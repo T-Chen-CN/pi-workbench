@@ -30,6 +30,7 @@ export const CLOUD_PROTOCOL_CAPABILITIES = [
   'tool-approval',
   'subagents',
   'multi-role',
+  'companion-mode',
 ] as const
 
 export const CLOUD_DEFAULT_ROLE_ID = 'default'
@@ -54,6 +55,213 @@ export const CLOUD_ROLE_AVATARS = [
 export type CloudRoleAvatar = (typeof CLOUD_ROLE_AVATARS)[number]
 export type CloudRoleMemoryPolicy = 'global_plus_role' | 'role_only' | 'global_only'
 export type CloudRoleMcpMode = 'all' | 'selected' | 'none'
+export type CloudRoleMode = 'assistant' | 'companion'
+export type CloudRoleReplyLength = 'short' | 'balanced' | 'detailed'
+export type CloudRoleProactiveLevel = 'off' | 'events_only' | 'gentle'
+
+export interface CloudRoleProactiveConfig {
+  level: CloudRoleProactiveLevel
+  /** 单角色每日主动问候上限（1–4） */
+  maxPerDay: number
+  /** 距上次消息的最小静默冷却小时数（2–24） */
+  minGapHours: number
+}
+
+export interface CloudRoleVoiceConfig {
+  enabled: boolean
+  voiceId?: string
+  speed?: number
+  autoPlay?: boolean
+}
+
+/** 角色级持久化陪伴配置；一旦设为 `mode: 'companion'` 即持续维持直至用户手动修改 */
+export interface CloudRoleCompanionConfig {
+  mode: CloudRoleMode
+  /** 角色对用户的称呼 */
+  userNickname?: string
+  /** 角色与用户的关系定位（如「老朋友」「树洞」「恋人」） */
+  relationship?: string
+  /** 去 AI 腔约束（禁用客服套话与机械清单） */
+  antiSlop: boolean
+  /** 回复篇幅倾向 */
+  replyLength: CloudRoleReplyLength
+  /** 连续短消息输入防抖聚合窗（ms；0 关闭，上限 5000） */
+  burstCoalesceMs: number
+  /** 是否允许将回复按语义拆成连续短气泡展示 */
+  splitReplies: boolean
+  /** 陪伴视图默认隐藏思考链/工具/费用，可手动展开 */
+  showTechnicalDetails?: boolean
+  /** 主动关怀设置（Phase 3 生效） */
+  proactive: CloudRoleProactiveConfig
+  /** 语音偏好（Phase 4 生效） */
+  voice?: CloudRoleVoiceConfig
+}
+
+export const DEFAULT_CLOUD_ROLE_COMPANION_CONFIG: CloudRoleCompanionConfig = {
+  mode: 'assistant',
+  antiSlop: true,
+  replyLength: 'balanced',
+  burstCoalesceMs: 0,
+  splitReplies: false,
+  showTechnicalDetails: false,
+  proactive: {
+    level: 'off',
+    maxPerDay: 1,
+    minGapHours: 6,
+  },
+}
+
+export const DEFAULT_COMPANION_MODE_CONFIG: CloudRoleCompanionConfig = {
+  mode: 'companion',
+  antiSlop: true,
+  replyLength: 'short',
+  burstCoalesceMs: 2000,
+  splitReplies: true,
+  showTechnicalDetails: false,
+  proactive: {
+    level: 'events_only',
+    maxPerDay: 1,
+    minGapHours: 6,
+  },
+}
+
+export const CLOUD_COMPANION_BUBBLE_SPLIT_MARKER = '<<SPLIT>>'
+
+export function isCompanionModeConfig(cfg?: CloudRoleCompanionConfig | null): boolean {
+  return cfg?.mode === 'companion'
+}
+
+export function normalizeCloudRoleCompanionConfig(
+  raw: unknown,
+  fallback: CloudRoleCompanionConfig = DEFAULT_CLOUD_ROLE_COMPANION_CONFIG
+): CloudRoleCompanionConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      proactive: { ...fallback.proactive },
+      ...(fallback.voice ? { voice: { ...fallback.voice } } : {}),
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const mode: CloudRoleMode =
+    obj.mode === 'companion' || obj.mode === 'assistant' ? obj.mode : fallback.mode
+  const modeDefaults =
+    mode === 'companion' && fallback.mode !== 'companion'
+      ? DEFAULT_COMPANION_MODE_CONFIG
+      : fallback
+
+  const replyLength: CloudRoleReplyLength =
+    obj.replyLength === 'short' ||
+    obj.replyLength === 'balanced' ||
+    obj.replyLength === 'detailed'
+      ? obj.replyLength
+      : modeDefaults.replyLength
+
+  const burstRaw =
+    typeof obj.burstCoalesceMs === 'number' && Number.isFinite(obj.burstCoalesceMs)
+      ? Math.round(obj.burstCoalesceMs)
+      : modeDefaults.burstCoalesceMs
+  const burstCoalesceMs = Math.max(0, Math.min(5000, burstRaw))
+
+  const rawProactive =
+    obj.proactive && typeof obj.proactive === 'object' && !Array.isArray(obj.proactive)
+      ? (obj.proactive as Record<string, unknown>)
+      : {}
+  const proactiveLevel: CloudRoleProactiveLevel =
+    rawProactive.level === 'off' ||
+    rawProactive.level === 'events_only' ||
+    rawProactive.level === 'gentle'
+      ? rawProactive.level
+      : modeDefaults.proactive.level
+  const maxPerDayRaw =
+    typeof rawProactive.maxPerDay === 'number' && Number.isFinite(rawProactive.maxPerDay)
+      ? Math.round(rawProactive.maxPerDay)
+      : modeDefaults.proactive.maxPerDay
+  const minGapRaw =
+    typeof rawProactive.minGapHours === 'number' && Number.isFinite(rawProactive.minGapHours)
+      ? Math.round(rawProactive.minGapHours)
+      : modeDefaults.proactive.minGapHours
+
+  const userNickname =
+    typeof obj.userNickname === 'string'
+      ? obj.userNickname.trim().slice(0, 40)
+      : fallback.userNickname
+  const relationship =
+    typeof obj.relationship === 'string'
+      ? obj.relationship.trim().slice(0, 80)
+      : fallback.relationship
+
+  let voice: CloudRoleVoiceConfig | undefined = fallback.voice ? { ...fallback.voice } : undefined
+  if (obj.voice && typeof obj.voice === 'object' && !Array.isArray(obj.voice)) {
+    const v = obj.voice as Record<string, unknown>
+    const speedRaw =
+      typeof v.speed === 'number' && Number.isFinite(v.speed) ? v.speed : voice?.speed
+    const clampedSpeed =
+      speedRaw !== undefined ? Math.max(0.5, Math.min(2.0, Math.round(speedRaw * 100) / 100)) : undefined
+    const voiceId =
+      typeof v.voiceId === 'string' ? v.voiceId.trim().slice(0, 80) : voice?.voiceId
+    voice = {
+      enabled: typeof v.enabled === 'boolean' ? v.enabled : (voice?.enabled ?? false),
+      ...(voiceId ? { voiceId } : {}),
+      ...(clampedSpeed !== undefined ? { speed: clampedSpeed } : {}),
+      ...(typeof v.autoPlay === 'boolean'
+        ? { autoPlay: v.autoPlay }
+        : voice?.autoPlay !== undefined
+          ? { autoPlay: voice.autoPlay }
+          : {}),
+    }
+  }
+
+  return {
+    mode,
+    ...(userNickname ? { userNickname } : {}),
+    ...(relationship ? { relationship } : {}),
+    antiSlop: typeof obj.antiSlop === 'boolean' ? obj.antiSlop : modeDefaults.antiSlop,
+    replyLength,
+    burstCoalesceMs,
+    splitReplies:
+      typeof obj.splitReplies === 'boolean' ? obj.splitReplies : modeDefaults.splitReplies,
+    showTechnicalDetails:
+      typeof obj.showTechnicalDetails === 'boolean'
+        ? obj.showTechnicalDetails
+        : (fallback.showTechnicalDetails ?? false),
+    proactive: {
+      level: proactiveLevel,
+      maxPerDay: Math.max(1, Math.min(4, maxPerDayRaw)),
+      minGapHours: Math.max(2, Math.min(24, minGapRaw)),
+    },
+    ...(voice ? { voice } : {}),
+  }
+}
+
+/** 将陪伴模式回复按 `<<SPLIT>>` 切分为连续短气泡；流式态隐藏尾部未闭合分隔符前缀防止闪屏 */
+export function splitCompanionReplyBubbles(
+  rawText: string,
+  options?: { streaming?: boolean }
+): string[] {
+  let text = rawText
+  if (options?.streaming && text.length > 0) {
+    const marker = CLOUD_COMPANION_BUBBLE_SPLIT_MARKER
+    for (let len = marker.length - 1; len >= 1; len -= 1) {
+      if (text.endsWith(marker.slice(0, len))) {
+        text = text.slice(0, -len)
+        break
+      }
+    }
+  }
+  const parts = text
+    .split(/\s*<<SPLIT>>\s*/g)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0)
+  if (parts.length > 0) return parts
+  const fallback = text.trim()
+  return fallback ? [fallback] : []
+}
+
+/** 清理回复中的 `<<SPLIT>>` 标记为自然段落（用于预览摘要与 Markdown 导出） */
+export function stripCompanionSplitMarkers(rawText: string): string {
+  return rawText.replace(/\s*<<SPLIT>>\s*/g, '\n\n').trim()
+}
 
 export interface CloudRoleCapabilities {
   webSearch: boolean
@@ -548,8 +756,10 @@ const cloudAttachmentMetaSchema = z
     id: idStr,
     filename: nonEmptyStr.max(256),
     mimeType: nonEmptyStr.max(128),
-    kind: z.enum(['image', 'document']),
+    kind: z.enum(['image', 'document', 'audio']),
     sizeBytes: nonNegInt,
+    durationSec: finiteNum.min(0).max(3600).optional(),
+    transcript: z.string().max(16_000).optional(),
   })
   .loose()
 
@@ -865,6 +1075,15 @@ const cloudEventSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('authorizations_updated'),
       authorizations: z.array(cloudAuthorizationViewSchema).max(500),
+      at: finiteNum,
+    })
+    .loose(),
+  z
+    .object({
+      type: z.literal('reaction_updated'),
+      roleId: roleIdStr,
+      messageId: idStr,
+      reactions: z.array(nonEmptyStr.max(32)).max(24),
       at: finiteNum,
     })
     .loose(),
@@ -1550,8 +1769,10 @@ export interface CloudAttachmentMeta {
   id: string
   filename: string
   mimeType: string
-  kind: 'image' | 'document'
+  kind: 'image' | 'document' | 'audio'
   sizeBytes: number
+  durationSec?: number
+  transcript?: string
 }
 
 export interface CloudChatMessage {
@@ -1667,6 +1888,8 @@ export interface CloudRoleSummary {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 角色级持久化陪伴模式配置（缺省按 assistant 助理模式处理） */
+  companionConfig?: CloudRoleCompanionConfig
   status: CloudAgentStatus
   canStopReply: boolean
   unreadCount: number
@@ -1813,6 +2036,14 @@ export type CloudEvent =
   | {
       type: 'authorizations_updated'
       authorizations: CloudAuthorizationView[]
+      at: number
+    }
+  /** 消息轻量反应变更同步（Companion Phase 4） */
+  | {
+      type: 'reaction_updated'
+      roleId: string
+      messageId: string
+      reactions: string[]
       at: number
     }
 

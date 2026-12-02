@@ -17,21 +17,27 @@ import type {
   CloudConfigResult,
   CloudDocItemContract,
   CloudDreamItemContract,
+  CloudEmbeddingStatusContract,
   CloudKnowledgeDocItemContract,
   CloudKnowledgeSearchHitContract,
   CloudMemoryItemContract,
+  CloudMessageReactionContract,
   CloudNotificationConfigContract,
   CloudNotificationPrefsContract,
   CloudNotificationTestResultContract,
   CloudPendingApprovalContract,
+  CloudProactiveLogContract,
   CloudPushSubscriptionItemContract,
   CloudRoleDetailContract,
+  CloudRoleDiaryContract,
+  CloudRoleLivingStateContract,
   CloudRoleTemplateContract,
   CloudScheduleItemContract,
   CloudScheduleRunItemContract,
   CloudSessionStatusContract,
   CloudSubagentRunItemContract,
   CloudToolApprovalPolicyItemContract,
+  CloudVoiceConfigViewContract,
 } from './contract.js'
 import {
   mcpServerIdInputSchema,
@@ -905,6 +911,23 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true, dataUrl }
   })
 
+  handleTypedIpc('cloud:attachments:audioUrl', async (_event, id) => {
+    const cleanId = String(id ?? '').trim()
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
+      return { success: false, error: 'Invalid attachment id' }
+    }
+    const fetched = await fetchCloudAttachmentBinary(cleanId, 5 * 1024 * 1024)
+    if (!fetched.ok) return { success: false, error: fetched.error }
+    const baseMime = fetched.contentType.split(';')[0]?.trim().toLowerCase() ?? ''
+    if (!/^audio\/(webm|mp4|x-m4a|m4a|mpeg|mp3|ogg|wav|x-wav)$/.test(baseMime)) {
+      return { success: false, error: 'Attachment is not a playable audio file' }
+    }
+    return {
+      success: true,
+      dataUrl: `data:${baseMime};base64,${fetched.bytes.toString('base64')}`,
+    }
+  })
+
   handleTypedIpc('cloud:knowledge:list', async () => {
     const res = await cloudRequest('GET', '/v1/knowledge')
     if (!res.ok) return { success: false, docs: [], error: res.error }
@@ -1193,6 +1216,173 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     const res = await cloudRequest('DELETE', `/v1/roles/${encodeURIComponent(id)}${qs}`)
     if (!res.ok) return { success: false, error: res.error }
     return { success: true }
+  })
+
+  handleTypedIpc('cloud:roles:livingState:get', async (_event, roleId) => {
+    const id = String(roleId ?? '').trim()
+    if (!id) return { success: false, error: 'roleId is required' }
+    const res = await cloudRequest('GET', `/v1/roles/${encodeURIComponent(id)}/living-state`)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      livingState: (res.data.livingState as CloudRoleLivingStateContract | null) ?? null,
+    }
+  })
+
+  handleTypedIpc('cloud:roles:livingState:save', async (_event, input) => {
+    const id = String(input?.roleId ?? '').trim()
+    if (!id) return { success: false, error: 'roleId is required' }
+    const res = await cloudRequest('PUT', `/v1/roles/${encodeURIComponent(id)}/living-state`, {
+      summary: input.summary,
+      moodHint: input.moodHint,
+      openThreads: input.openThreads,
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      livingState: (res.data.livingState as CloudRoleLivingStateContract | null) ?? null,
+    }
+  })
+
+  handleTypedIpc('cloud:roles:diary:list', async (_event, roleId, limit) => {
+    const id = String(roleId ?? '').trim()
+    if (!id) return { success: false, entries: [], error: 'roleId is required' }
+    const qs = typeof limit === 'number' && Number.isFinite(limit) ? `?limit=${Math.floor(limit)}` : ''
+    const res = await cloudRequest('GET', `/v1/roles/${encodeURIComponent(id)}/diary${qs}`)
+    if (!res.ok) return { success: false, entries: [], error: res.error }
+    return {
+      success: true,
+      entries: Array.isArray(res.data.entries)
+        ? (res.data.entries as CloudRoleDiaryContract[])
+        : [],
+    }
+  })
+
+  handleTypedIpc('cloud:roles:diary:save', async (_event, input) => {
+    const id = String(input?.roleId ?? '').trim()
+    if (!id) return { success: false, error: 'roleId is required' }
+    const res = await cloudRequest('PUT', `/v1/roles/${encodeURIComponent(id)}/diary`, {
+      dateKey: input.dateKey,
+      content: input.content,
+      mood: input.mood ?? null,
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, entry: res.data.entry as CloudRoleDiaryContract | undefined }
+  })
+
+  handleTypedIpc('cloud:roles:diary:delete', async (_event, input) => {
+    const id = String(input?.roleId ?? '').trim()
+    const entryId = String(input?.entryId ?? '').trim()
+    if (!id || !entryId) return { success: false, error: 'roleId and entryId are required' }
+    const res = await cloudRequest(
+      'DELETE',
+      `/v1/roles/${encodeURIComponent(id)}/diary/${encodeURIComponent(entryId)}`
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
+  handleTypedIpc('cloud:roles:proactiveLogs', async (_event, roleId, limit) => {
+    const id = String(roleId ?? '').trim()
+    if (!id) return { success: false, logs: [], error: 'roleId is required' }
+    const qs = typeof limit === 'number' && Number.isFinite(limit) ? `?limit=${Math.floor(limit)}` : ''
+    const res = await cloudRequest('GET', `/v1/roles/${encodeURIComponent(id)}/proactive-logs${qs}`)
+    if (!res.ok) return { success: false, logs: [], error: res.error }
+    return {
+      success: true,
+      logs: Array.isArray(res.data.logs) ? (res.data.logs as CloudProactiveLogContract[]) : [],
+    }
+  })
+
+  handleTypedIpc('cloud:embedding:get', async () => {
+    const res = await cloudRequest('GET', '/v1/embedding-config')
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data.config as CloudEmbeddingStatusContract | undefined }
+  })
+
+  handleTypedIpc('cloud:embedding:save', async (_event, input) => {
+    const res = await cloudRequest('PUT', '/v1/embedding-config', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data.config as CloudEmbeddingStatusContract | undefined }
+  })
+
+  handleTypedIpc('cloud:embedding:warmup', async () => {
+    const res = await cloudRequest('POST', '/v1/embedding/warmup', {}, 120_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: Boolean(res.data.ok !== false),
+      status: res.data.status as CloudEmbeddingStatusContract | undefined,
+      indexed: typeof res.data.indexed === 'number' ? res.data.indexed : 0,
+      ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:embedding:unload', async () => {
+    const res = await cloudRequest('POST', '/v1/embedding/unload', {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data.config as CloudEmbeddingStatusContract | undefined }
+  })
+
+  handleTypedIpc('cloud:voice:get', async () => {
+    const res = await cloudRequest('GET', '/v1/voice-config')
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data.config as CloudVoiceConfigViewContract | undefined }
+  })
+
+  handleTypedIpc('cloud:voice:save', async (_event, input) => {
+    const res = await cloudRequest('PUT', '/v1/voice-config', input ?? {})
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, config: res.data.config as CloudVoiceConfigViewContract | undefined }
+  })
+
+  handleTypedIpc('cloud:voice:transcribe', async (_event, attachmentId) => {
+    const clean = String(attachmentId ?? '').trim()
+    if (!clean) return { success: false, error: 'attachmentId is required' }
+    const res = await cloudRequest('POST', '/v1/voice/transcribe', { attachmentId: clean }, 45_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      transcript: typeof res.data.transcript === 'string' ? res.data.transcript : '',
+    }
+  })
+
+  handleTypedIpc('cloud:voice:tts', async (_event, input) => {
+    const res = await cloudRequest('POST', '/v1/voice/tts', input ?? {}, 45_000)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      audioBase64: typeof res.data.audioBase64 === 'string' ? res.data.audioBase64 : undefined,
+      mimeType: typeof res.data.mimeType === 'string' ? res.data.mimeType : 'audio/mpeg',
+      cached: Boolean(res.data.cached),
+    }
+  })
+
+  handleTypedIpc('cloud:roles:reactions:list', async (_event, roleId) => {
+    const id = String(roleId ?? '').trim()
+    if (!id) return { success: false, reactions: [], error: 'roleId is required' }
+    const res = await cloudRequest('GET', `/v1/roles/${encodeURIComponent(id)}/reactions`)
+    if (!res.ok) return { success: false, reactions: [], error: res.error }
+    return {
+      success: true,
+      reactions: Array.isArray(res.data.reactions)
+        ? (res.data.reactions as CloudMessageReactionContract[])
+        : [],
+    }
+  })
+
+  handleTypedIpc('cloud:roles:reactions:toggle', async (_event, input) => {
+    const id = String(input?.roleId ?? '').trim()
+    if (!id) return { success: false, error: 'roleId is required' }
+    const res = await cloudRequest('POST', `/v1/roles/${encodeURIComponent(id)}/reactions`, {
+      messageId: input.messageId,
+      reactionKey: input.reactionKey,
+      action: 'toggle',
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      reactions: Array.isArray(res.data.reactions) ? (res.data.reactions as string[]) : [],
+    }
   })
 
   // ------------------------------ 云端通知配置与测试推送（Phase 1） ------------------------------

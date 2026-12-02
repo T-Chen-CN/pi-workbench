@@ -15,6 +15,7 @@ import type { CloudAttachmentRecord, CloudStore } from '../store/store.js'
 import { extractCloudPdfText } from './cloud-pdf.js'
 
 export const MAX_CLOUD_IMAGE_BYTES = 5 * 1024 * 1024
+export const MAX_CLOUD_AUDIO_BYTES = 5 * 1024 * 1024
 export const MAX_CLOUD_DOCUMENT_BYTES = 15 * 1024 * 1024
 export const MAX_ATTACHMENTS_PER_MESSAGE = 6
 export const MAX_ATTACHMENT_TEXT_CHARS = 32_000
@@ -25,6 +26,65 @@ const IMAGE_EXT_BY_MIME: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
+}
+
+const AUDIO_EXT_BY_MIME: Record<string, string> = {
+  'audio/webm': 'webm',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+}
+
+/** 识别常见浏览器录音与语音消息音频魔数（WebM/MP4/M4A/OGG/WAV/MP3），防止 HTML/脚本伪装音频上传 */
+export function sniffAudioMime(bytes: Buffer, declaredMime?: string): string | null {
+  if (bytes.length < 4) return null
+  // WebM / Matroska EBML header: 1A 45 DF A3
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return 'audio/webm'
+  }
+  // Ogg: OggS
+  if (bytes.subarray(0, 4).toString('ascii') === 'OggS') {
+    return 'audio/ogg'
+  }
+  // WAV: RIFF....WAVE
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return 'audio/wav'
+  }
+  // MP4 / M4A: ....ftyp
+  if (bytes.length >= 8 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return 'audio/mp4'
+  }
+  // MP3: ID3 tag or MPEG sync frame (FF FB / FF F3 / FF F2 / FF E3)
+  if (
+    bytes.subarray(0, 3).toString('ascii') === 'ID3' ||
+    (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)
+  ) {
+    return 'audio/mpeg'
+  }
+  // 兜底：若声明为白名单音频 MIME 且文件头绝非 HTML/XML/脚本，放行（兼容部分无前导帧头短录音）
+  const clean = String(declaredMime ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  if (clean && Object.prototype.hasOwnProperty.call(AUDIO_EXT_BY_MIME, clean)) {
+    const headAscii = bytes.subarray(0, 32).toString('utf8').trimStart().toLowerCase()
+    if (
+      headAscii.startsWith('<!doctype') ||
+      headAscii.startsWith('<html') ||
+      headAscii.startsWith('<svg') ||
+      headAscii.startsWith('<script')
+    ) {
+      return null
+    }
+    return clean
+  }
+  return null
 }
 
 /** 通过文件头魔数严格识别常见安全图片格式，不盲信客户端 Content-Type */
@@ -183,7 +243,59 @@ export class CloudAttachmentStore {
       }
     }
 
-    // 非图片：先校验格式与大小并提取文本，全部通过后再落盘与入库，失败回滚磁盘文件
+    // 音频附件（Phase 4 微信式语音条）：严格白名单 + ≤ 5 MB
+    const detectedAudioMime =
+      rawDeclaredMime.startsWith('audio/') ||
+      /\.(webm|m4a|mp4|mp3|ogg|wav)$/i.test(filename)
+        ? sniffAudioMime(bytes, rawDeclaredMime)
+        : null
+    if (detectedAudioMime) {
+      if (bytes.length > MAX_CLOUD_AUDIO_BYTES) {
+        throw new Error(
+          `Audio exceeds the ${Math.round(MAX_CLOUD_AUDIO_BYTES / 1024 / 1024)} MB limit.`
+        )
+      }
+      await this.init()
+      const ext = AUDIO_EXT_BY_MIME[detectedAudioMime] ?? safeExt(filename, 'webm')
+      const storageName = `${id}.${ext}`
+      const targetPath = path.join(this.dir, storageName)
+      await fs.writeFile(targetPath, bytes)
+      const record: CloudAttachmentRecord = {
+        id,
+        filename,
+        mimeType: detectedAudioMime,
+        kind: 'audio',
+        sizeBytes: bytes.length,
+        sha256,
+        storageName,
+        extractedText: null,
+        createdAt: now,
+        usedAt: null,
+      }
+      try {
+        this.store.insertAttachment(record)
+      } catch (error) {
+        await fs.unlink(targetPath).catch(() => undefined)
+        throw error
+      }
+      return {
+        attachment: {
+          id: record.id,
+          filename: record.filename,
+          mimeType: record.mimeType,
+          kind: record.kind,
+          sizeBytes: record.sizeBytes,
+          createdAt: record.createdAt,
+        },
+      }
+    }
+    if (rawDeclaredMime.startsWith('audio/')) {
+      throw new Error(
+        'Unsupported or invalid audio format. Only WebM, MP4/M4A, MP3, OGG, and WAV are allowed.'
+      )
+    }
+
+    // 非图片/音频：先校验格式与大小并提取文本，全部通过后再落盘与入库，失败回滚磁盘文件
     if (rawDeclaredMime.startsWith('image/')) {
       throw new Error('Unsupported or corrupted image format. Only PNG, JPEG, WebP, and GIF are allowed.')
     }
@@ -265,8 +377,23 @@ export class CloudAttachmentStore {
     return deleted
   }
 
-  /** 将用户 `say` 帧携带的 attachmentIds 解析为多模态图片载荷 + 文档文本块 + 轻量化展示元数据 */
-  async resolveForChat(attachmentIds: readonly string[]): Promise<ResolvedChatAttachments> {
+  setTranscript(id: string, transcript: string | null): void {
+    const clean = transcript ? transcript.trim().slice(0, MAX_ATTACHMENT_TEXT_CHARS) : null
+    this.store.updateAttachmentExtractedText(id, clean)
+  }
+
+  /** 将用户 `say` 帧携带的 attachmentIds 解析为多模态图片载荷 + 文档/语音转写文本块 + 轻量化展示元数据 */
+  async resolveForChat(
+    attachmentIds: readonly string[],
+    options?: {
+      transcribeAudio?: (input: {
+        id: string
+        bytes: Buffer
+        filename: string
+        mimeType: string
+      }) => Promise<string | null>
+    }
+  ): Promise<ResolvedChatAttachments> {
     const uniqueIds = [...new Set(attachmentIds.map((id) => id.trim()).filter(Boolean))].slice(
       0,
       MAX_ATTACHMENTS_PER_MESSAGE
@@ -281,6 +408,7 @@ export class CloudAttachmentStore {
       if (!record) {
         throw new Error(`Attachment not found or expired: ${id}`)
       }
+      let effectiveTranscript = record.extractedText
       if (record.kind === 'image') {
         const loaded = await this.readBinary(record.id)
         if (!loaded) {
@@ -290,6 +418,31 @@ export class CloudAttachmentStore {
           data: loaded.bytes.toString('base64'),
           mimeType: record.mimeType,
         })
+      } else if (record.kind === 'audio') {
+        if (!effectiveTranscript && options?.transcribeAudio) {
+          const loaded = await this.readBinary(record.id)
+          if (loaded) {
+            const transcribed = await options
+              .transcribeAudio({
+                id: record.id,
+                bytes: loaded.bytes,
+                filename: record.filename,
+                mimeType: record.mimeType,
+              })
+              .catch(() => null)
+            if (transcribed && transcribed.trim()) {
+              effectiveTranscript = transcribed.trim()
+              this.setTranscript(record.id, effectiveTranscript)
+            }
+          }
+        }
+        if (effectiveTranscript) {
+          documentBlocks.push({
+            id: record.id,
+            filename: `${record.filename} (语音转写)`,
+            text: effectiveTranscript,
+          })
+        }
       } else if (record.extractedText) {
         documentBlocks.push({
           id: record.id,
@@ -304,6 +457,9 @@ export class CloudAttachmentStore {
         mimeType: record.mimeType,
         kind: record.kind,
         sizeBytes: record.sizeBytes,
+        ...(record.kind === 'audio' && effectiveTranscript
+          ? { transcript: effectiveTranscript }
+          : {}),
       })
     }
 

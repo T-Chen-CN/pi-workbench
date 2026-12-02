@@ -384,8 +384,18 @@ function normalizeCloudAttachments(raw: unknown): CloudAttachmentRow[] {
       id: String(item.id ?? ''),
       filename: String(item.filename ?? 'attachment'),
       mimeType: String(item.mimeType ?? 'application/octet-stream'),
-      kind: (item.kind === 'image' ? 'image' : 'document') as 'image' | 'document',
+      kind: (item.kind === 'image'
+        ? 'image'
+        : item.kind === 'audio'
+          ? 'audio'
+          : 'document') as 'image' | 'document' | 'audio',
       sizeBytes: Number(item.sizeBytes ?? 0),
+      ...(typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
+        ? { durationSec: item.durationSec }
+        : {}),
+      ...(typeof item.transcript === 'string' && item.transcript.trim()
+        ? { transcript: item.transcript.trim() }
+        : {}),
     }))
     .filter((item) => Boolean(item.id))
 }
@@ -1440,6 +1450,35 @@ export function applyCloudFrame(
           unreadCount: incrementUnread && unreadWorthy ? base.unreadCount + 1 : base.unreadCount,
         },
         unreadWorthy,
+        snapshotUnread: false,
+      }
+    }
+    case 'reaction_updated': {
+      const roleId =
+        typeof event.roleId === 'string' && event.roleId.trim()
+          ? event.roleId.trim()
+          : CLOUD_DEFAULT_ROLE_ID
+      const messageId = typeof event.messageId === 'string' ? event.messageId.trim() : ''
+      if (!messageId) return { state: base, unreadWorthy: false, snapshotUnread: false }
+      const list = Array.isArray(event.reactions)
+        ? event.reactions.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        : []
+      const prevRoleMap = base.reactionsByRole?.[roleId] ?? {}
+      const nextRoleMap = { ...prevRoleMap }
+      if (list.length > 0) {
+        nextRoleMap[messageId] = list
+      } else {
+        delete nextRoleMap[messageId]
+      }
+      return {
+        state: {
+          ...base,
+          reactionsByRole: {
+            ...(base.reactionsByRole ?? {}),
+            [roleId]: nextRoleMap,
+          },
+        },
+        unreadWorthy: false,
         snapshotUnread: false,
       }
     }

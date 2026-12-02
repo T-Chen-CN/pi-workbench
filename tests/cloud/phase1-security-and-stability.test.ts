@@ -317,8 +317,8 @@ describe('Phase 1: Security, Data-Loss Prevention & Infinite-Loop Stop-Gap', () 
     const kb = new CloudKnowledgeService(store)
 
     try {
-      expect(CLOUD_DB_SCHEMA_VERSION).toBe(11)
-      expect(store.getSchemaVersion()).toBe(11)
+      expect(CLOUD_DB_SCHEMA_VERSION).toBeGreaterThanOrEqual(11)
+      expect(store.getSchemaVersion()).toBe(CLOUD_DB_SCHEMA_VERSION)
 
       // Build a large markdown note producing > 35 chunks
       const sections: string[] = []

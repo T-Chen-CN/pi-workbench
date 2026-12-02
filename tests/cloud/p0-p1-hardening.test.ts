@@ -126,8 +126,8 @@ describe('Schema v10 -> v11 migration & store helpers', () => {
 
     const store = await CloudStore.open(dir)
     openStores.push(store)
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(11)
-    expect(store.getSchemaVersion()).toBe(11)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBeGreaterThanOrEqual(11)
+    expect(store.getSchemaVersion()).toBe(CLOUD_DB_SCHEMA_VERSION)
 
     store.updateRoleLastMessage('researcher', 'Latest cold preview', now + 500)
     const role = store.getRole('researcher')

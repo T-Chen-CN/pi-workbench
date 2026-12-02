@@ -19,7 +19,17 @@ import * as path from 'node:path'
 import { readJsonAsyncWithBackup, writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
 import type { CloudStore } from '../store/store.js'
 
-export const CLOUD_MEMORY_KINDS = ['fact', 'preference', 'project', 'decision', 'todo'] as const
+export const CLOUD_MEMORY_KINDS = [
+  'fact',
+  'preference',
+  'project',
+  'decision',
+  'todo',
+  'episode',
+  'milestone',
+  'boundary',
+  'relationship',
+] as const
 export type CloudMemoryKind = (typeof CLOUD_MEMORY_KINDS)[number]
 export type CloudMemorySource = 'auto' | 'dream' | 'manual'
 
@@ -40,6 +50,12 @@ export interface CloudMemoryItem {
   pinned: boolean
   /** 作用域：`null` 或缺省表示全局共享记忆，非空表示归属特定角色的私有记忆 */
   roleId?: string | null
+  /** 事件发生或目标纪念日/日程的时间戳（ms，可选） */
+  eventAt?: number | null
+  /** 临时近况自动衰减失效时间戳（ms，可选；如感冒/出差） */
+  expiresAt?: number | null
+  /** 记忆重要度权重（0.5–2.0，默认 1.0） */
+  salience?: number
   createdAt: number
   updatedAt: number
 }
@@ -98,6 +114,24 @@ function normalizeTags(raw: unknown): string[] {
     if (out.length >= 8) break
   }
   return out
+}
+
+function normalizeOptionalTimestamp(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value)
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
+  }
+  return null
+}
+
+function normalizeSalience(value: unknown, fallback = 1.0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0.5, Math.min(2.0, Math.round(value * 100) / 100))
+  }
+  return fallback
 }
 
 function normalizeTextKey(text: string): string {
@@ -309,6 +343,9 @@ export class CloudMemoryStore {
     source?: CloudMemorySource
     pinned?: boolean
     roleId?: string | null
+    eventAt?: number | string | null
+    expiresAt?: number | string | null
+    salience?: number
     now?: number
   }): Promise<CloudMemoryItem> {
     const content = input.content.trim().slice(0, MAX_CONTENT_LEN)
@@ -316,6 +353,9 @@ export class CloudMemoryStore {
     const now = input.now ?? Date.now()
     const normalizedRoleId =
       typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : null
+    const eventAt = normalizeOptionalTimestamp(input.eventAt)
+    const expiresAt = normalizeOptionalTimestamp(input.expiresAt)
+    const salience = normalizeSalience(input.salience, 1.0)
     const item: CloudMemoryItem = {
       id: `mem-${randomBytes(4).toString('hex')}`,
       kind: normalizeMemoryKind(input.kind),
@@ -324,6 +364,9 @@ export class CloudMemoryStore {
       source: input.source ?? 'manual',
       pinned: Boolean(input.pinned),
       ...(normalizedRoleId ? { roleId: normalizedRoleId } : { roleId: null }),
+      ...(eventAt !== null ? { eventAt } : {}),
+      ...(expiresAt !== null ? { expiresAt } : {}),
+      salience,
       createdAt: now,
       updatedAt: now,
     }
@@ -342,10 +385,14 @@ export class CloudMemoryStore {
       tags?: unknown
       pinned?: boolean
       roleId?: string | null
+      eventAt?: number | string | null
+      expiresAt?: number | string | null
+      salience?: number
     },
     now = Date.now()
   ): Promise<CloudMemoryItem | null> {
-    return this.mutateMemories((items) => {
+    let contentChanged = false
+    const result = await this.mutateMemories((items) => {
       const index = items.findIndex((item) => item.id === id)
       if (index < 0) return { next: items, result: null, changed: false }
       const current = items[index]
@@ -354,12 +401,23 @@ export class CloudMemoryStore {
           ? patch.content.trim().slice(0, MAX_CONTENT_LEN)
           : current.content
       if (!nextContent) throw new Error('Memory content cannot be empty')
+      if (nextContent !== current.content) contentChanged = true
       const nextRoleId =
         patch.roleId === undefined
           ? (current.roleId ?? null)
           : typeof patch.roleId === 'string' && patch.roleId.trim()
             ? patch.roleId.trim()
             : null
+      const nextEventAt =
+        patch.eventAt === undefined ? (current.eventAt ?? null) : normalizeOptionalTimestamp(patch.eventAt)
+      const nextExpiresAt =
+        patch.expiresAt === undefined
+          ? (current.expiresAt ?? null)
+          : normalizeOptionalTimestamp(patch.expiresAt)
+      const nextSalience =
+        patch.salience === undefined
+          ? (current.salience ?? 1.0)
+          : normalizeSalience(patch.salience, current.salience ?? 1.0)
       const updated: CloudMemoryItem = {
         ...current,
         kind: patch.kind !== undefined ? normalizeMemoryKind(patch.kind) : current.kind,
@@ -367,6 +425,9 @@ export class CloudMemoryStore {
         tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
         pinned: typeof patch.pinned === 'boolean' ? patch.pinned : current.pinned,
         roleId: nextRoleId,
+        eventAt: nextEventAt,
+        expiresAt: nextExpiresAt,
+        salience: nextSalience,
         source: 'manual',
         updatedAt: now,
       }
@@ -375,6 +436,10 @@ export class CloudMemoryStore {
         result: updated,
       }
     })
+    if (contentChanged && result && this.cloudStore) {
+      this.cloudStore.clearMemoryEmbedding?.(id)
+    }
+    return result
   }
 
   async deleteMemory(id: string): Promise<boolean> {
@@ -422,7 +487,14 @@ export class CloudMemoryStore {
    * - 超出上限时优先淘汰最旧的非置顶自动条目。
    */
   async mergeAutoMemories(
-    candidates: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>,
+    candidates: Array<{
+      kind?: unknown
+      content?: unknown
+      tags?: unknown
+      eventAt?: unknown
+      expiresAt?: unknown
+      salience?: unknown
+    }>,
     source: 'auto' | 'dream' = 'auto',
     now = Date.now(),
     roleId: string | null = null,
@@ -446,6 +518,9 @@ export class CloudMemoryStore {
         const key = normalizeTextKey(content)
         if (!key || key.length < 4 || existingKeys.has(key)) continue
         existingKeys.add(key)
+        const eventAt = normalizeOptionalTimestamp(candidate.eventAt)
+        const expiresAt = normalizeOptionalTimestamp(candidate.expiresAt)
+        const salience = normalizeSalience(candidate.salience, 1.0)
         added.push({
           id: `mem-${randomBytes(4).toString('hex')}`,
           kind: normalizeMemoryKind(candidate.kind),
@@ -454,6 +529,9 @@ export class CloudMemoryStore {
           source,
           pinned: false,
           roleId: normalizedRoleId,
+          ...(eventAt !== null ? { eventAt } : {}),
+          ...(expiresAt !== null ? { expiresAt } : {}),
+          salience,
           createdAt: now,
           updatedAt: now,
         })
@@ -473,7 +551,14 @@ export class CloudMemoryStore {
   async applyDreamConsolidation(
     input: {
       removeIds: string[]
-      upsert: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>
+      upsert: Array<{
+        kind?: unknown
+        content?: unknown
+        tags?: unknown
+        eventAt?: unknown
+        expiresAt?: unknown
+        salience?: unknown
+      }>
     },
     now = Date.now(),
     scopeRoleId: string | null = null
@@ -489,7 +574,14 @@ export class CloudMemoryStore {
     batches: Array<{
       scopeRoleId: string | null
       removeIds: string[]
-      upsert: Array<{ kind?: unknown; content?: unknown; tags?: unknown }>
+      upsert: Array<{
+        kind?: unknown
+        content?: unknown
+        tags?: unknown
+        eventAt?: unknown
+        expiresAt?: unknown
+        salience?: unknown
+      }>
     }>,
     now = Date.now()
   ): Promise<{ added: number; removed: number }> {
@@ -530,6 +622,9 @@ export class CloudMemoryStore {
           const key = normalizeTextKey(content)
           if (!key || key.length < 4 || existingKeys.has(key)) continue
           existingKeys.add(key)
+          const eventAt = normalizeOptionalTimestamp(candidate.eventAt)
+          const expiresAt = normalizeOptionalTimestamp(candidate.expiresAt)
+          const salience = normalizeSalience(candidate.salience, 1.0)
           added.push({
             id: `mem-${randomBytes(4).toString('hex')}`,
             kind: normalizeMemoryKind(candidate.kind),
@@ -538,6 +633,9 @@ export class CloudMemoryStore {
             source: 'dream',
             pinned: false,
             roleId: normalizedScope,
+            ...(eventAt !== null ? { eventAt } : {}),
+            ...(expiresAt !== null ? { expiresAt } : {}),
+            salience,
             createdAt: now,
             updatedAt: now,
           })

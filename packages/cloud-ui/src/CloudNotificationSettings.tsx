@@ -80,6 +80,7 @@ export const CloudNotificationSettings: React.FC<CloudNotificationSettingsProps>
   const [subagentFinished, setSubagentFinished] = useState(true)
   const [scheduleFired, setScheduleFired] = useState(true)
   const [taskAttention, setTaskAttention] = useState(true)
+  const [companionCheckin, setCompanionCheckin] = useState(true)
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(false)
   const [quietStartHour, setQuietStartHour] = useState(23)
   const [quietEndHour, setQuietEndHour] = useState(8)
@@ -99,6 +100,7 @@ export const CloudNotificationSettings: React.FC<CloudNotificationSettingsProps>
     setSubagentFinished(prefs.subagentFinished)
     setScheduleFired(prefs.scheduleFired)
     setTaskAttention(prefs.taskAttention)
+    setCompanionCheckin(prefs.companionCheckin !== false)
     setQuietHoursEnabled(prefs.quietHoursEnabled)
     setQuietStartHour(prefs.quietStartHour)
     setQuietEndHour(prefs.quietEndHour)
@@ -116,6 +118,7 @@ export const CloudNotificationSettings: React.FC<CloudNotificationSettingsProps>
         subagentFinished,
         scheduleFired,
         taskAttention,
+        companionCheckin,
         quietHoursEnabled,
         quietStartHour,
         quietEndHour,
@@ -294,6 +297,15 @@ export const CloudNotificationSettings: React.FC<CloudNotificationSettingsProps>
               onChange={(event) => setTaskAttention(event.target.checked)}
             />
             <span>{t('cloudNotificationsEventTask')}</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 type-body text-ink">
+            <input
+              type="checkbox"
+              disabled={!enabled}
+              checked={companionCheckin}
+              onChange={(event) => setCompanionCheckin(event.target.checked)}
+            />
+            <span>{t('cloudNotifyEventCompanionCheckin')}</span>
           </label>
         </div>
       </div>
