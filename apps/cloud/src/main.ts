@@ -1892,19 +1892,33 @@ export async function createCloudServer(
             logger,
             resolveRoleContext: async (queryText) => {
               const role = store.getRole(roleId)
-              const [roleSoulText, roleUserProfileText, roleExamplesText, semanticScores] =
-                await Promise.all([
-                  role
-                    ? readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
-                    : Promise.resolve(undefined),
-                  role
-                    ? readRoleUserProfileFromDisk(config.dataDir, role.id)
-                    : Promise.resolve(undefined),
-                  role
-                    ? readRoleExamplesFromDisk(config.dataDir, role.id)
-                    : Promise.resolve(undefined),
-                  embeddingService.scoreMemoriesForQuery(queryText),
-                ])
+              const [
+                roleSoulText,
+                roleUserProfileText,
+                roleExamplesText,
+                semanticScores,
+                contextUsageRes,
+              ] = await Promise.all([
+                role
+                  ? readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
+                  : Promise.resolve(undefined),
+                role
+                  ? readRoleUserProfileFromDisk(config.dataDir, role.id)
+                  : Promise.resolve(undefined),
+                role
+                  ? readRoleExamplesFromDisk(config.dataDir, role.id)
+                  : Promise.resolve(undefined),
+                embeddingService.scoreMemoriesForQuery(queryText),
+                typeof agent.getContextUsage === 'function'
+                  ? agent.getContextUsage(sessionId).catch(() => null)
+                  : Promise.resolve(null),
+              ])
+              const contextWindowTokens =
+                contextUsageRes &&
+                contextUsageRes.success &&
+                typeof contextUsageRes.usage?.contextWindow === 'number'
+                  ? contextUsageRes.usage.contextWindow
+                  : undefined
               const delegatableRoles = role?.capabilities.subagents
                 ? store.listRoles({ includeArchived: false })
                 : undefined
@@ -1921,6 +1935,7 @@ export async function createCloudServer(
                 delegatableRoles,
                 livingState,
                 semanticScores,
+                ...(contextWindowTokens ? { contextWindowTokens } : {}),
                 temporalContext: {
                   nowMs: Date.now(),
                   timezone: notifPrefs?.quietTimezone || 'Asia/Shanghai',

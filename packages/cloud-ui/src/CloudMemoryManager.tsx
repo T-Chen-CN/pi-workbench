@@ -14,6 +14,7 @@ import {
   Textarea,
 } from '@pi-workbench/ui'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
+import { CloudDocBudgetHint } from './CloudDocBudgetHint'
 import { formatCloudTime, parseCloudTagsInput } from './format'
 import type {
   CloudDocItem,
@@ -786,6 +787,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
         placeholder={docPlaceholder}
         onChange={(event) => onDocDraftChange(selectedDoc, event.target.value)}
       />
+      <CloudDocBudgetHint docName={selectedDoc} content={currentDocValue} language={language} />
       {!isTabs && docFeedback && (
         <Caption className={docFeedback.tone === 'error' ? 'text-danger' : 'text-accent'}>
           {docFeedback.text}

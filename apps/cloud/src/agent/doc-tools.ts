@@ -14,8 +14,10 @@ import { createHash } from 'node:crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_DEFAULT_ROLE_ID,
+  evaluateCloudDocBudget,
   isCompanionModeConfig,
   sanitizeApprovalText,
+  type CloudDocBudgetKey,
 } from 'pi-bridge'
 import { toolError, toolText } from './cloud-session.js'
 import type { CloudPreparedApproval } from './approval-broker.js'
@@ -581,6 +583,11 @@ export function buildDocDiffPreview(
  * 审批卡弹出前的前置校验与预览构建：
  * 任何越权、文档不存在/归档、patch 未命中或无变更都会在此直接返回失败，避免弹出无效审批卡。
  */
+function budgetKeyOfTarget(target: ResolvedDocTarget): CloudDocBudgetKey {
+  if (target.scope === 'role' && target.doc === 'USER.md') return 'ROLE_USER.md'
+  return target.doc as CloudDocBudgetKey
+}
+
 export async function prepareCloudDocUpdateApproval(
   deps: CloudDocToolsDeps,
   guard: CloudDocApprovalGuard,
@@ -621,9 +628,13 @@ export async function prepareCloudDocUpdateApproval(
     (target.scope === 'global' && target.doc === 'AGENTS.md') || clearingNonEmpty || largeRewrite
 
   const modeLabel = mode === 'patch' ? '局部替换' : mode === 'append' ? '文末追加' : '全文重写'
+  const nextBudget = evaluateCloudDocBudget(budgetKeyOfTarget(target), nextContent)
   const summaryParts = [
-    `${modeLabel} · ${loaded.content.length} → ${nextContent.length} 字符（+${diff.addedLines} / -${diff.removedLines} 行）`,
+    `${modeLabel} · ${loaded.content.length} → ${nextContent.length} 字符（约 ${nextBudget.estimatedTokens} / ${nextBudget.maxTokens} tokens，+${diff.addedLines} / -${diff.removedLines} 行）`,
   ]
+  if (nextBudget.status === 'truncated') {
+    summaryParts.push('注意：已超出单份注入上限，发送给模型时将保留头尾并截断中间部分')
+  }
   if (reason) {
     summaryParts.push(`说明：${reason}`)
   }
@@ -796,18 +807,26 @@ export function createCloudDocToolsExtension(
         const target = targetCheck.target
         const loaded = await readTargetDoc(deps, target)
         const bytes = Buffer.byteLength(loaded.content, 'utf8')
+        const budget = evaluateCloudDocBudget(budgetKeyOfTarget(target), loaded.content)
         const updatedLine = loaded.updatedAt
           ? new Date(loaded.updatedAt).toISOString()
           : 'never'
         if (!loaded.exists || !loaded.content) {
           return toolText(
-            `Document: ${target.displayLabel}\nStatus: empty (0 / ${target.maxBytes} bytes, updated=${updatedLine})`
+            `Document: ${target.displayLabel}\nStatus: empty (0 / ${budget.maxTokens} tokens, recommended <= ${budget.recommendedTokens}, 0 / ${target.maxBytes} bytes, updated=${updatedLine})`
           )
         }
+        const budgetWarning =
+          budget.status === 'truncated'
+            ? `WARNING: Exceeds per-doc injection cap (${budget.estimatedTokens} > ${budget.maxTokens} tokens); middle content is truncated when injected.`
+            : budget.status === 'advisory'
+              ? `Note: Above lean recommendation (${budget.estimatedTokens} > ${budget.recommendedTokens} tokens), still injected in full.`
+              : null
         return toolText(
           [
             `Document: ${target.displayLabel}`,
-            `Size: ${loaded.content.length} chars (${bytes} / ${target.maxBytes} bytes, updated=${updatedLine})`,
+            `Size: ${loaded.content.length} chars · ~${budget.estimatedTokens} / ${budget.maxTokens} tokens (recommended <= ${budget.recommendedTokens}) · ${bytes} / ${target.maxBytes} bytes · updated=${updatedLine}`,
+            ...(budgetWarning ? [budgetWarning] : []),
             '---',
             loaded.content,
           ].join('\n')

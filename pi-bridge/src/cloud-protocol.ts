@@ -13,6 +13,20 @@
  */
 
 import { z } from 'zod'
+export {
+  CLOUD_COMPANION_CONTEXT_MAX_TOKENS,
+  CLOUD_DOC_BUDGETS,
+  CLOUD_MEMORY_CONTEXT_MAX_TOKENS,
+  clipTextToTokenBudget,
+  estimateCloudPromptTokens,
+  evaluateCloudDocBudget,
+  resolveEffectiveContextTokenBudget,
+  type ClipToTokenBudgetResult,
+  type CloudDocBudgetEvaluation,
+  type CloudDocBudgetKey,
+  type CloudDocBudgetSpec,
+  type CloudDocBudgetStatus,
+} from './cloud-doc-budget.js'
 import type { AgentTraceEvent } from './types.js'
 
 /** 协议版本范围：破坏性帧变更时递增 CLOUD_PROTOCOL_VERSION，同时通过 capabilities 协商可选增量能力 */

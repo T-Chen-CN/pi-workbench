@@ -18,6 +18,7 @@ import {
   Textarea,
 } from '@pi-workbench/ui'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
+import { CloudDocBudgetHint } from './CloudDocBudgetHint'
 import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
 import { CloudRoleWizardPanel } from './CloudRoleWizardPanel'
 import { parseCloudTagsInput } from './format'
@@ -843,6 +844,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                     placeholder={t('cloudRolesFieldExamplesPlaceholder')}
                     rows={4}
                   />
+                  <CloudDocBudgetHint docName="EXAMPLES.md" content={examples} language={language} />
                 </Field>
               </div>
             )}
@@ -969,6 +971,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
               placeholder={t('cloudRolesFieldPromptPlaceholder')}
               rows={5}
             />
+            <CloudDocBudgetHint docName="SOUL.md" content={systemPrompt} language={language} />
           </Field>
 
           <div className="space-y-3 rounded-sm border border-rule-hairline bg-sunken p-3">
@@ -1006,6 +1009,11 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                 }}
                 placeholder={t('cloudRolesFieldUserProfilePlaceholder')}
                 rows={4}
+              />
+              <CloudDocBudgetHint
+                docName="ROLE_USER.md"
+                content={userProfile}
+                language={language}
               />
             </Field>
           </div>
