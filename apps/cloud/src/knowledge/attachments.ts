@@ -10,9 +10,9 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import type { CloudAttachmentMeta } from 'pi-bridge'
 import { validateChatImages, type ChatImageInput } from 'pi-bridge/images'
-import { extractDocumentTextFromBuffer, type ExtractPdfResult } from 'pi-bridge/documents'
+import type { ExtractPdfResult } from 'pi-bridge/documents'
 import type { CloudAttachmentRecord, CloudStore } from '../store/store.js'
-import { extractCloudPdfText } from './cloud-pdf.js'
+import { extractDocumentSafely } from './doc-extract-worker.js'
 
 export const MAX_CLOUD_IMAGE_BYTES = 5 * 1024 * 1024
 export const MAX_CLOUD_AUDIO_BYTES = 5 * 1024 * 1024
@@ -20,6 +20,8 @@ export const MAX_CLOUD_DOCUMENT_BYTES = 15 * 1024 * 1024
 export const MAX_ATTACHMENTS_PER_MESSAGE = 6
 export const MAX_ATTACHMENT_TEXT_CHARS = 32_000
 const UNUSED_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000
+/** 已使用附件默认保留 7 天，到期由定时维护清理 */
+export const DEFAULT_USED_ATTACHMENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 const IMAGE_EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png',
@@ -40,8 +42,8 @@ const AUDIO_EXT_BY_MIME: Record<string, string> = {
   'audio/x-wav': 'wav',
 }
 
-/** 识别常见浏览器录音与语音消息音频魔数（WebM/MP4/M4A/OGG/WAV/MP3），防止 HTML/脚本伪装音频上传 */
-export function sniffAudioMime(bytes: Buffer, declaredMime?: string): string | null {
+/** 识别常见浏览器录音与语音消息音频魔数（WebM/MP4/M4A/OGG/WAV/MP3/AAC），严格基于文件头魔数防止伪装音频上传 */
+export function sniffAudioMime(bytes: Buffer, _declaredMime?: string): string | null {
   if (bytes.length < 4) return null
   // WebM / Matroska EBML header: 1A 45 DF A3
   if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
@@ -63,26 +65,12 @@ export function sniffAudioMime(bytes: Buffer, declaredMime?: string): string | n
   if (bytes.length >= 8 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
     return 'audio/mp4'
   }
-  // MP3: ID3 tag or MPEG sync frame (FF FB / FF F3 / FF F2 / FF E3)
+  // MP3 / ADTS AAC: ID3 tag or MPEG sync frame (FF FB / FF F3 / FF F2 / FF F1 / FF F9)
   if (
     bytes.subarray(0, 3).toString('ascii') === 'ID3' ||
     (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)
   ) {
     return 'audio/mpeg'
-  }
-  // 兜底：若声明为白名单音频 MIME 且文件头绝非 HTML/XML/脚本，放行（兼容部分无前导帧头短录音）
-  const clean = String(declaredMime ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
-  if (clean && Object.prototype.hasOwnProperty.call(AUDIO_EXT_BY_MIME, clean)) {
-    const headAscii = bytes.subarray(0, 32).toString('utf8').trimStart().toLowerCase()
-    if (
-      headAscii.startsWith('<!doctype') ||
-      headAscii.startsWith('<html') ||
-      headAscii.startsWith('<svg') ||
-      headAscii.startsWith('<script')
-    ) {
-      return null
-    }
-    return clean
   }
   return null
 }
@@ -179,9 +167,6 @@ export class CloudAttachmentStore {
     return this.options.now?.() ?? Date.now()
   }
 
-  private extractPdf = (bytes: Buffer, maxPages: number, maxChars?: number) =>
-    (this.options.extractPdf ?? extractCloudPdfText)(bytes, maxPages, maxChars)
-
   async init(): Promise<void> {
     await fs.mkdir(this.dir, { recursive: true })
   }
@@ -190,6 +175,7 @@ export class CloudAttachmentStore {
     bytes: Buffer
     filename: string
     mimeType?: string
+    roleId?: string | null
   }): Promise<AttachmentUploadResult> {
     const bytes = input.bytes
     if (!bytes || bytes.length === 0) {
@@ -199,6 +185,8 @@ export class CloudAttachmentStore {
     const detectedImageMime = sniffImageMime(bytes)
     const rawDeclaredMime = String(input.mimeType ?? '').split(';')[0].trim().toLowerCase()
     const declaredMime = sanitizeDeclaredMime(input.mimeType)
+    const roleId =
+      typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : null
 
     const id = `att-${randomBytes(6).toString('hex')}`
     const sha256 = createHash('sha256').update(bytes).digest('hex')
@@ -222,6 +210,7 @@ export class CloudAttachmentStore {
         sha256,
         storageName,
         extractedText: null,
+        roleId,
         createdAt: now,
         usedAt: null,
       }
@@ -269,6 +258,7 @@ export class CloudAttachmentStore {
         sha256,
         storageName,
         extractedText: null,
+        roleId,
         createdAt: now,
         usedAt: null,
       }
@@ -305,8 +295,8 @@ export class CloudAttachmentStore {
       )
     }
 
-    const extracted = await extractDocumentTextFromBuffer(bytes, filename, {
-      extractPdf: this.extractPdf,
+    const extracted = await extractDocumentSafely(bytes, filename, {
+      extractPdf: this.options.extractPdf,
       maxChars: MAX_ATTACHMENT_TEXT_CHARS,
     })
     await this.init()
@@ -333,6 +323,7 @@ export class CloudAttachmentStore {
       sha256,
       storageName,
       extractedText: extracted.text,
+      roleId,
       createdAt: now,
       usedAt: null,
     }
@@ -367,6 +358,22 @@ export class CloudAttachmentStore {
     }
   }
 
+  /** 解析附件磁盘路径与真实大小（供 HTTP 流式下载与 RFC 7233 Range 分段响应使用，避免整文件读入内存） */
+  async resolveFilePath(
+    id: string
+  ): Promise<{ record: CloudAttachmentRecord; filePath: string; sizeBytes: number } | null> {
+    const record = this.store.getAttachment(id)
+    if (!record) return null
+    const filePath = path.join(this.dir, path.basename(record.storageName))
+    try {
+      const stat = await fs.stat(filePath)
+      if (!stat.isFile()) return null
+      return { record, filePath, sizeBytes: stat.size }
+    } catch {
+      return null
+    }
+  }
+
   async delete(id: string): Promise<boolean> {
     const record = this.store.getAttachment(id)
     if (!record) return false
@@ -375,6 +382,14 @@ export class CloudAttachmentStore {
       await fs.unlink(path.join(this.dir, path.basename(record.storageName))).catch(() => undefined)
     }
     return deleted
+  }
+
+  /** 批量标记附件已实际被消息消费并绑定所属角色（若上传时未携带 roleId） */
+  markUsed(ids: readonly string[], roleId?: string | null): void {
+    const now = this.now()
+    for (const id of ids) {
+      this.store.markAttachmentUsed(id, now, roleId)
+    }
   }
 
   setTranscript(id: string, transcript: string | null): void {
@@ -392,6 +407,9 @@ export class CloudAttachmentStore {
         filename: string
         mimeType: string
       }) => Promise<string | null>
+      /** 缺省 true；CloudSession 可传 false 并在投递提交后再调用 markUsed 避免发送失败吞附件 */
+      markUsed?: boolean
+      roleId?: string | null
     }
   ): Promise<ResolvedChatAttachments> {
     const uniqueIds = [...new Set(attachmentIds.map((id) => id.trim()).filter(Boolean))].slice(
@@ -469,9 +487,8 @@ export class CloudAttachmentStore {
       throw new Error(validated.error)
     }
 
-    const now = this.now()
-    for (const id of resolvedIds) {
-      this.store.markAttachmentUsed(id, now)
+    if (options?.markUsed !== false) {
+      this.markUsed(resolvedIds, options?.roleId)
     }
 
     return {
@@ -494,6 +511,62 @@ export class CloudAttachmentStore {
       if (deleted) {
         await fs.unlink(path.join(this.dir, path.basename(item.storageName))).catch(() => undefined)
         removed += 1
+      }
+    }
+    return removed
+  }
+
+  /** 按保留期（默认 7 天）自动清理已使用的旧附件（库行与磁盘文件同步删除，防止长期运行撑爆磁盘） */
+  async pruneExpiredUsed(retentionMs = DEFAULT_USED_ATTACHMENT_RETENTION_MS): Promise<number> {
+    const cutoff = this.now() - retentionMs
+    const expired = this.store.listExpiredUsedAttachments(cutoff)
+    let removed = 0
+    for (const item of expired) {
+      const deleted = this.store.deleteAttachment(item.id)
+      if (deleted) {
+        await fs.unlink(path.join(this.dir, path.basename(item.storageName))).catch(() => undefined)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
+  /** 删除指定角色归属的全部附件（含磁盘文件与数据库记录，供硬删除角色时调用） */
+  async deleteByRole(roleId: string): Promise<number> {
+    const cleanRoleId = roleId.trim()
+    if (!cleanRoleId) return 0
+    const records = this.store.listAttachmentsByRole(cleanRoleId)
+    if (records.length === 0) return 0
+    const removedCount = this.store.deleteAttachmentsByRole(cleanRoleId)
+    await Promise.allSettled(
+      records.map((item) =>
+        fs.unlink(path.join(this.dir, path.basename(item.storageName))).catch(() => undefined)
+      )
+    )
+    return removedCount
+  }
+
+  /** 对账清理磁盘上无数据库记录且超过宽限期的孤儿文件 */
+  async reconcileDiskOrphans(minAgeMs = 60 * 60 * 1000): Promise<number> {
+    const known = this.store.listAllAttachmentStorageNames()
+    let entries: string[]
+    try {
+      entries = await fs.readdir(this.dir)
+    } catch {
+      return 0
+    }
+    const cutoff = this.now() - minAgeMs
+    let removed = 0
+    for (const name of entries) {
+      if (name.startsWith('.') || known.has(name)) continue
+      const fullPath = path.join(this.dir, name)
+      try {
+        const stat = await fs.lstat(fullPath)
+        if (!stat.isFile() || stat.mtimeMs > cutoff) continue
+        await fs.unlink(fullPath)
+        removed += 1
+      } catch {
+        // ignore concurrent deletion
       }
     }
     return removed

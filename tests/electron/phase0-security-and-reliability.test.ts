@@ -566,7 +566,7 @@ describe('R-2 / R-3 / R-4：WS 重放游标重置、事件合并保真与 cancel
     expect(sent).toHaveLength(0)
     hub.replayDevicePending('dev-1')
 
-    expect(sent[0]).toEqual({ v: 1, type: 'ack', seq: 0 })
+    expect(sent[0]).toEqual({ v: 1, type: 'ack', seq: 0, bootId: hub.bootId })
     expect(sent[1]).toMatchObject({ type: 'task_cancel', seq: 1, taskId: 'T-1' })
   })
 

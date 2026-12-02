@@ -246,6 +246,10 @@ export class CloudMemoryStore {
   private memories: CloudMemoryItem[]
   private dreams: CloudDreamRecord[]
   private writeQueue: Promise<void> = Promise.resolve()
+  private readonly docCache = new Map<
+    CloudDocName,
+    { mtimeMs: number; size: number; view: CloudDocView }
+  >()
 
   private constructor(
     dir: string,
@@ -316,12 +320,23 @@ export class CloudMemoryStore {
     roleId?: string
     scope?: 'all' | 'global' | 'role' | 'global_plus_role'
   }): CloudMemoryItem[] {
-    const all = this.cloudStore
-      ? this.cloudStore.listMemories()
-      : [...this.memories].sort((a, b) => {
-          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-          return b.updatedAt - a.updatedAt
-        })
+    if (this.cloudStore) {
+      const scope = options?.scope ?? 'all'
+      if (scope === 'all') return this.cloudStore.listMemories()
+      if (typeof this.cloudStore.listMemoriesByScope === 'function') {
+        if (scope === 'role' && !options?.roleId?.trim()) return []
+        return this.cloudStore.listMemoriesByScope(scope, options?.roleId)
+      }
+      const all = this.cloudStore.listMemories()
+      if (scope === 'global') return all.filter((item) => !item.roleId)
+      const targetRole = options?.roleId?.trim() || ''
+      if (scope === 'role') return targetRole ? all.filter((item) => item.roleId === targetRole) : []
+      return all.filter((item) => !item.roleId || (targetRole && item.roleId === targetRole))
+    }
+    const all = [...this.memories].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+      return b.updatedAt - a.updatedAt
+    })
     const scope = options?.scope ?? 'all'
     if (scope === 'all') return all
     if (scope === 'global') return all.filter((item) => !item.roleId)
@@ -430,11 +445,15 @@ export class CloudMemoryStore {
         patch.salience === undefined
           ? (current.salience ?? 1.0)
           : normalizeSalience(patch.salience, current.salience ?? 1.0)
+      const nextTags = patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags
+      const tagsChanged =
+        nextTags.length !== current.tags.length ||
+        nextTags.some((tag, idx) => tag !== current.tags[idx])
       const updated: CloudMemoryItem = {
         ...current,
         kind: patch.kind !== undefined ? normalizeMemoryKind(patch.kind) : current.kind,
         content: nextContent,
-        tags: patch.tags !== undefined ? normalizeTags(patch.tags) : current.tags,
+        tags: nextTags,
         pinned: typeof patch.pinned === 'boolean' ? patch.pinned : current.pinned,
         roleId: nextRoleId,
         eventAt: nextEventAt,
@@ -443,7 +462,7 @@ export class CloudMemoryStore {
         source: 'manual',
         updatedAt: now,
       }
-      return { updated, contentChanged: nextContent !== current.content }
+      return { updated, contentChanged: nextContent !== current.content || tagsChanged }
     }
 
     if (this.cloudStore) {
@@ -791,9 +810,21 @@ export class CloudMemoryStore {
     if (!isWhitelistedDocName(name)) throw new Error(`Doc not allowed: ${String(name)}`)
     const filePath = path.join(this.dir, name)
     try {
-      const [content, stat] = await Promise.all([fs.readFile(filePath, 'utf-8'), fs.stat(filePath)])
-      return { name, content, exists: true, updatedAt: Math.floor(stat.mtimeMs) }
+      const stat = await fs.lstat(filePath)
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > CLOUD_DOC_MAX_BYTES) {
+        this.docCache.delete(name)
+        return { name, content: '', exists: false, updatedAt: null }
+      }
+      const cached = this.docCache.get(name)
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.view
+      }
+      const content = await fs.readFile(filePath, 'utf-8')
+      const view: CloudDocView = { name, content, exists: true, updatedAt: Math.floor(stat.mtimeMs) }
+      this.docCache.set(name, { mtimeMs: stat.mtimeMs, size: stat.size, view })
+      return view
     } catch {
+      this.docCache.delete(name)
       return { name, content: '', exists: false, updatedAt: null }
     }
   }
@@ -827,6 +858,7 @@ export class CloudMemoryStore {
         }
       })
     )
+    this.docCache.delete(name)
     return this.readDoc(name)
   }
 }

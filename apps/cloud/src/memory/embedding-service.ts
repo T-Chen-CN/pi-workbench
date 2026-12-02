@@ -17,9 +17,43 @@ import type { EmbeddingWorkerRequest, EmbeddingWorkerResponse } from './embeddin
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = 'Xenova/bge-small-zh-v1.5'
 export const DEFAULT_EMBEDDING_IDLE_UNLOAD_MS = 15 * 60 * 1000
-const QUERY_TIMEOUT_MS = 150
+const LOCAL_QUERY_TIMEOUT_MS = 400
+const REMOTE_QUERY_TIMEOUT_MS = 2_000
 const WORKER_LOAD_TIMEOUT_MS = 120_000
 const REMOTE_TIMEOUT_MS = 12_000
+const MAX_QUERY_CHARS = 1_000
+const WORKER_MAX_HEAP_MB = 256
+const WARMUP_BACKOFF_BASE_MS = 30_000
+const WARMUP_BACKOFF_MAX_MS = 10 * 60 * 1000
+const ATTACHED_DOC_BLOCK_RE =
+  /\n*\[UNTRUSTED ATTACHED DOCUMENT CONTENT[^\n]*\n<(attached-document-data-[a-f0-9]+)>[\s\S]*?<\/\1>/g
+
+function sanitizeEmbeddingQueryText(raw: string): string {
+  const stripped = raw.replace(ATTACHED_DOC_BLOCK_RE, '').trim()
+  if (stripped.length <= MAX_QUERY_CHARS) return stripped
+  let end = MAX_QUERY_CHARS
+  const last = stripped.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return stripped.slice(0, end)
+}
+
+function isBlockedMetadataUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (!host) return true
+    return (
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog' ||
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:169.254.')
+    )
+  } catch {
+    return true
+  }
+}
 
 export interface CloudEmbeddingStatus {
   provider: 'local' | 'remote' | 'off'
@@ -105,13 +139,17 @@ export class CloudEmbeddingService {
   private worker: Worker | null = null
   private workerModel: string | null = null
   private workerReady = false
+  private workerEpoch = 0
   private loadingPromise: Promise<boolean> | null = null
+  private warmupFailures = 0
+  private warmupBackoffUntil = 0
   private status: CloudEmbeddingStatus['status'] = 'idle'
   private lastError: string | null = null
   private nextReqId = 1
   private readonly pending = new Map<
     number,
     {
+      epoch: number
       resolve: (res: EmbeddingWorkerResponse) => void
       reject: (err: Error) => void
       timer: ReturnType<typeof setTimeout>
@@ -169,9 +207,14 @@ export class CloudEmbeddingService {
     const cfg = this.getConfig()
     const modelKey = this.activeModelKey()
     const indexedCount = modelKey
-      ? this.options.store.listMemoryEmbeddingsByModel(modelKey).length
+      ? typeof this.options.store.countMemoryEmbeddingsByModel === 'function'
+        ? this.options.store.countMemoryEmbeddingsByModel(modelKey)
+        : this.options.store.listMemoryEmbeddingsByModel(modelKey).length
       : 0
-    const totalMemories = this.options.memoryStore.listMemories().length
+    const totalMemories =
+      typeof this.options.store.countMemories === 'function'
+        ? this.options.store.countMemories()
+        : this.options.memoryStore.listMemories().length
     let remoteKeyMask: string | null = null
     if (cfg.remoteApiKeyCipher) {
       try {
@@ -250,6 +293,8 @@ export class CloudEmbeddingService {
     })
 
     this.lastError = null
+    this.warmupFailures = 0
+    this.warmupBackoffUntil = 0
     if (modelChanged || nextProvider !== 'local') {
       await this.unload()
     }
@@ -262,6 +307,8 @@ export class CloudEmbeddingService {
     if (cfg.provider === 'off') {
       return { ok: true, status: this.getStatus(), indexed: 0 }
     }
+    this.warmupFailures = 0
+    this.warmupBackoffUntil = 0
     if (cfg.provider === 'local') {
       const ready = await this.ensureLocalReady()
       if (!ready) {
@@ -280,6 +327,7 @@ export class CloudEmbeddingService {
   /** 主动释放本地 Worker 与模型内存 */
   async unload(): Promise<void> {
     this.clearIdleTimer()
+    this.workerEpoch += 1
     const w = this.worker
     this.worker = null
     this.workerModel = null
@@ -306,7 +354,7 @@ export class CloudEmbeddingService {
     await this.unload()
   }
 
-  /** 为尚未建立向量的记忆后台增量补建索引（失败静默降级，绝不抛异常） */
+  /** 为尚未建立向量的记忆后台增量补建索引（事务批量写入 + 模型版本校验 + 失败静默降级） */
   async indexMissingMemories(batchLimit = 24): Promise<number> {
     if (this.disposed) return 0
     if (this.indexingPromise) return this.indexingPromise
@@ -314,14 +362,16 @@ export class CloudEmbeddingService {
     const modelKey = this.activeModelKey()
     if (!modelKey || cfg.provider === 'off') return 0
     if (cfg.provider === 'local' && this.disableLocalDownload) return 0
+    if (cfg.provider === 'local' && !this.options.embedTexts && Date.now() < this.warmupBackoffUntil) {
+      return 0
+    }
 
     this.indexingPromise = (async () => {
       try {
         const missingIds = this.options.store.listMemoryIdsMissingEmbedding(modelKey, batchLimit)
         if (missingIds.length === 0) return 0
-        const allMap = new Map(this.options.memoryStore.listMemories().map((m) => [m.id, m]))
         const targets = missingIds
-          .map((id) => allMap.get(id))
+          .map((id) => this.options.memoryStore.findMemory(id))
           .filter((item): item is NonNullable<typeof item> => Boolean(item && item.content.trim()))
         if (targets.length === 0) return 0
 
@@ -330,14 +380,31 @@ export class CloudEmbeddingService {
         )
         const vectors = await this.embed(texts, WORKER_LOAD_TIMEOUT_MS)
         if (!vectors || vectors.length !== targets.length) return 0
+        // 若向量计算期间用户切换了模型，放弃落库避免写脏旧向量
+        if (this.disposed || this.activeModelKey() !== modelKey) return 0
         const now = Date.now()
+        const batch: Array<{
+          memoryId: string
+          vector: Float32Array
+          model: string
+          updatedAt: number
+        }> = []
         for (let i = 0; i < targets.length; i += 1) {
           const vec = vectors[i]
           if (vec && vec.length > 0) {
-            this.options.store.setMemoryEmbedding(targets[i]!.id, vec, modelKey, now)
+            batch.push({ memoryId: targets[i]!.id, vector: vec, model: modelKey, updatedAt: now })
           }
         }
-        return targets.length
+        if (batch.length > 0) {
+          if (typeof this.options.store.setMemoryEmbeddingsBatch === 'function') {
+            this.options.store.setMemoryEmbeddingsBatch(batch)
+          } else {
+            for (const entry of batch) {
+              this.options.store.setMemoryEmbedding(entry.memoryId, entry.vector, modelKey, now)
+            }
+          }
+        }
+        return batch.length
       } catch (error) {
         this.lastError = error instanceof Error ? error.message : String(error)
         this.options.logger?.warn('[cloud] embedding index batch failed:', error)
@@ -353,8 +420,8 @@ export class CloudEmbeddingService {
   /**
    * 针对单条查询文本计算已有向量记忆的余弦相似度分表（0..1）。
    * - 无索引记忆时 0ms 直接返回空表（绝不触发无意义的冷启动）
-   * - 本地模型未预热时异步预热并当轮直接退回 2-gram 召回，保证对话零卡顿
-   * - 单次查询硬超时 150ms，超时静默降级
+   * - 本地模型未预热时先判断就绪态（绝不先读全表 BLOB），异步预热并退回 2-gram 召回
+   * - 本地超时 400ms、远端超时 2000ms，超时静默降级
    */
   async scoreMemoriesForQuery(
     queryText: string,
@@ -362,29 +429,34 @@ export class CloudEmbeddingService {
   ): Promise<ReadonlyMap<string, number>> {
     const empty = new Map<string, number>()
     if (this.disposed) return empty
-    const query = queryText.trim()
+    const query = sanitizeEmbeddingQueryText(queryText)
     if (!query) return empty
 
     const cfg = this.getConfig()
     const modelKey = this.activeModelKey()
     if (!modelKey || cfg.provider === 'off') return empty
 
-    const rows = this.options.store.listMemoryEmbeddingsByModel(modelKey)
-    if (rows.length === 0) {
+    const indexedCount =
+      typeof this.options.store.countMemoryEmbeddingsByModel === 'function'
+        ? this.options.store.countMemoryEmbeddingsByModel(modelKey)
+        : this.options.store.listMemoryEmbeddingsByModel(modelKey).length
+    if (indexedCount === 0) {
       return empty
     }
 
     if (cfg.provider === 'local' && !this.options.embedTexts && !this.workerReady) {
-      if (!this.disableLocalDownload && !this.loadingPromise) {
+      if (!this.disableLocalDownload && !this.loadingPromise && Date.now() >= this.warmupBackoffUntil) {
         void this.ensureLocalReady().catch(() => undefined)
       }
       return empty
     }
 
+    const defaultTimeout = cfg.provider === 'remote' ? REMOTE_QUERY_TIMEOUT_MS : LOCAL_QUERY_TIMEOUT_MS
     try {
-      const vectors = await this.embed([query], options.timeoutMs ?? QUERY_TIMEOUT_MS)
+      const vectors = await this.embed([query], options.timeoutMs ?? defaultTimeout)
       const qVec = vectors?.[0]
       if (!qVec || qVec.length === 0) return empty
+      const rows = this.options.store.listMemoryEmbeddingsByModel(modelKey)
       const scores = new Map<string, number>()
       for (const row of rows) {
         const sim = cosineSimilarity(qVec, row.vector)
@@ -458,6 +530,9 @@ export class CloudEmbeddingService {
     timeoutMs = REMOTE_TIMEOUT_MS
   ): Promise<Float32Array[] | null> {
     if (!cfg.remoteBaseUrl || !cfg.remoteModel) return null
+    if (isBlockedMetadataUrl(cfg.remoteBaseUrl)) {
+      throw new Error('Blocked remote embedding endpoint URL')
+    }
     let apiKey = ''
     if (cfg.remoteApiKeyCipher) {
       apiKey = decryptSecret(cfg.remoteApiKeyCipher, this.options.encryptionKey)
@@ -477,9 +552,11 @@ export class CloudEmbeddingService {
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({ model: cfg.remoteModel, input: texts }),
+      redirect: 'error',
       signal: AbortSignal.timeout(effectiveTimeoutMs),
     })
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       const msg = `Remote embedding HTTP ${response.status}`
       this.lastError = msg
       throw new Error(msg)
@@ -529,10 +606,13 @@ export class CloudEmbeddingService {
           this.status = 'error'
           this.lastError = res.error ?? 'Failed to load local ONNX model'
           this.workerReady = false
+          this.recordWarmupFailure()
           return false
         }
         this.workerReady = true
         this.status = 'ready'
+        this.warmupFailures = 0
+        this.warmupBackoffUntil = 0
         this.touchIdleTimer()
         this.options.logger?.info(`[cloud] local embedding model ready (${cfg.localModel})`)
         return true
@@ -540,6 +620,7 @@ export class CloudEmbeddingService {
         this.status = 'error'
         this.lastError = error instanceof Error ? error.message : String(error)
         this.workerReady = false
+        this.recordWarmupFailure()
         this.options.logger?.warn('[cloud] local embedding warmup failed:', error)
         return false
       } finally {
@@ -550,6 +631,24 @@ export class CloudEmbeddingService {
     return this.loadingPromise
   }
 
+  private recordWarmupFailure(): void {
+    this.warmupFailures = Math.min(this.warmupFailures + 1, 6)
+    const delay = Math.min(
+      WARMUP_BACKOFF_MAX_MS,
+      WARMUP_BACKOFF_BASE_MS * 2 ** Math.max(0, this.warmupFailures - 1)
+    )
+    this.warmupBackoffUntil = Date.now() + delay
+  }
+
+  private rejectPendingForEpoch(epoch: number, error: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.epoch !== epoch) continue
+      clearTimeout(entry.timer)
+      this.pending.delete(id)
+      entry.reject(error)
+    }
+  }
+
   private async spawnWorkerIfNeeded(model: string): Promise<void> {
     if (this.worker && this.workerModel === model) return
     await this.unload()
@@ -558,33 +657,41 @@ export class CloudEmbeddingService {
     if (!existsSync(workerPath)) {
       throw new Error(`Compiled embedding worker not found at ${workerPath}`)
     }
-    const worker = new Worker(workerUrl)
+    const epoch = ++this.workerEpoch
+    const worker = new Worker(workerUrl, {
+      resourceLimits: { maxOldGenerationSizeMb: WORKER_MAX_HEAP_MB },
+    })
     worker.unref()
     worker.on('message', (msg: EmbeddingWorkerResponse) => {
       const entry = this.pending.get(msg.id)
-      if (!entry) return
+      if (!entry || entry.epoch !== epoch) return
       clearTimeout(entry.timer)
       this.pending.delete(msg.id)
       entry.resolve(msg)
     })
     worker.on('error', (error) => {
-      this.lastError = error.message
-      this.status = 'error'
-      this.workerReady = false
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer)
-        entry.reject(error)
-        this.pending.delete(id)
-      }
-    })
-    worker.on('exit', () => {
       if (this.worker === worker) {
         this.worker = null
+        this.workerModel = null
+        this.workerReady = false
+        this.lastError = error.message
+        this.status = 'error'
+      }
+      this.rejectPendingForEpoch(epoch, error)
+    })
+    worker.on('exit', (code) => {
+      if (this.worker === worker) {
+        this.worker = null
+        this.workerModel = null
         this.workerReady = false
         if (this.status !== 'error') {
           this.status = this.getConfig().provider === 'off' ? 'off' : 'idle'
         }
       }
+      this.rejectPendingForEpoch(
+        epoch,
+        new Error(`Embedding worker exited unexpectedly (code ${code})`)
+      )
     })
     this.worker = worker
     this.workerModel = model
@@ -598,6 +705,7 @@ export class CloudEmbeddingService {
     if (!worker) {
       return Promise.reject(new Error('Embedding worker is not running'))
     }
+    const epoch = this.workerEpoch
     const id = this.nextReqId++
     return new Promise<EmbeddingWorkerResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -605,7 +713,7 @@ export class CloudEmbeddingService {
         reject(new Error(`Embedding worker request timed out after ${timeoutMs}ms`))
       }, timeoutMs)
       timer.unref?.()
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { epoch, resolve, reject, timer })
       worker.postMessage({ ...payload, id } satisfies EmbeddingWorkerRequest)
     })
   }

@@ -215,6 +215,22 @@ export class CloudSubagentRunner {
     })
   }
 
+  /** 列表摘要查询（跳过 SQLite report 大正文列，专供 snapshot 与列表页使用） */
+  listSummaries(limit = 30): CloudSubagentRunSnapshot[] {
+    const records =
+      typeof this.deps.store.listSubagentRunSummaries === 'function'
+        ? this.deps.store.listSubagentRunSummaries(limit)
+        : this.deps.store.listSubagentRuns(limit)
+    return records.map((record) => {
+      const live = this.active.get(record.id)
+      const effective = live?.record ?? record
+      const targetName =
+        live?.targetRole?.name ?? this.resolveRoleDisplayName(effective.targetRoleId)
+      const snap = toSnapshot(effective, live?.currentTool, targetName)
+      return snap.report ? { ...snap, report: undefined } : snap
+    })
+  }
+
   get(id: string): CloudSubagentRunSnapshot | null {
     const live = this.active.get(id)
     if (live) {

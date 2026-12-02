@@ -174,8 +174,11 @@ describe('Multi-Role Schema v9 migration & per-role disk assets', () => {
       DROP TABLE IF EXISTS roles;
       DROP TABLE IF EXISTS role_read_state;
       DROP INDEX IF EXISTS idx_memories_role_pinned;
+      DROP INDEX IF EXISTS idx_memories_role_pinned_updated;
       DROP INDEX IF EXISTS idx_schedules_role;
       DROP INDEX IF EXISTS idx_tasks_role;
+      DROP INDEX IF EXISTS idx_tasks_role_status;
+      DROP INDEX IF EXISTS idx_subagent_runs_schedule;
       ALTER TABLE memories DROP COLUMN role_id;
       ALTER TABLE schedules DROP COLUMN role_id;
       ALTER TABLE subagent_runs DROP COLUMN caller_role_id;

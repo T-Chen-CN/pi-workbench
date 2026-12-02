@@ -94,16 +94,20 @@ interface StoredFrame {
 }
 
 export class BoundedLog {
-  private entries: StoredFrame[] = []
+  private buffer: Array<StoredFrame | undefined>
+  private head = 0
+  private count = 0
   private lastSeq = 0
   /** 已因容量/过期被淘汰的最大 seq；用于判断空日志下旧游标是否已发生溢出 */
   private evictedUpTo = 0
 
   constructor(
-    private readonly maxEntries = CLOUD_OUTBOX_MAX_ENTRIES,
+    maxEntries = CLOUD_OUTBOX_MAX_ENTRIES,
     private readonly maxAgeMs = CLOUD_OUTBOX_MAX_AGE_MS,
     private readonly now: () => number = Date.now
-  ) {}
+  ) {
+    this.buffer = new Array<StoredFrame | undefined>(Math.max(1, maxEntries))
+  }
 
   get lastSeqValue(): number {
     return this.lastSeq
@@ -111,7 +115,9 @@ export class BoundedLog {
 
   /** 分支回退时清空历史增量并推进 evictedUpTo，确保离线重连客户端强制拉取最新 snapshot */
   invalidateHistory(): void {
-    this.entries = []
+    this.buffer.fill(undefined)
+    this.head = 0
+    this.count = 0
     this.evictedUpTo = Math.max(this.evictedUpTo, this.lastSeq + 1)
   }
 
@@ -129,54 +135,92 @@ export class BoundedLog {
     return { seq: this.lastSeq, frame }
   }
 
+  private atIndex(offset: number): StoredFrame {
+    return this.buffer[(this.head + offset) % this.buffer.length]!
+  }
+
   private push(entry: StoredFrame): void {
-    this.entries.push(entry)
-    this.trim()
+    const cap = this.buffer.length
+    if (this.count === cap) {
+      const oldest = this.buffer[this.head]
+      if (oldest) this.evictedUpTo = Math.max(this.evictedUpTo, oldest.seq)
+      this.buffer[this.head] = entry
+      this.head = (this.head + 1) % cap
+    } else {
+      const tail = (this.head + this.count) % cap
+      this.buffer[tail] = entry
+      this.count += 1
+    }
+    this.trimExpired()
   }
 
   /** 续读：返回 lastAckSeq 之后的帧；overflow 表示中间有容量/过期淘汰或服务端重启游标归零（dropTask 造成的空洞不是溢出） */
   since(lastAckSeq: number): { frames: StoredFrame[]; overflow: boolean } {
-    this.trim()
+    this.trimExpired()
     const overflow =
       lastAckSeq > this.lastSeq || (lastAckSeq > 0 && lastAckSeq < this.evictedUpTo)
-    return {
-      frames: this.entries.filter((entry) => entry.seq > lastAckSeq),
-      overflow,
+    if (this.count === 0) return { frames: [], overflow }
+    // 二分查找首个 seq > lastAckSeq 的偏移量，避免满环线性扫描
+    let lo = 0
+    let hi = this.count
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (this.atIndex(mid).seq <= lastAckSeq) lo = mid + 1
+      else hi = mid
     }
+    const frames: StoredFrame[] = []
+    for (let i = lo; i < this.count; i += 1) {
+      frames.push(this.atIndex(i))
+    }
+    return { frames, overflow }
   }
 
   ackUpTo(seq: number): void {
-    this.entries = this.entries.filter((entry) => entry.seq > seq)
+    const cap = this.buffer.length
+    while (this.count > 0 && this.atIndex(0).seq <= seq) {
+      this.buffer[this.head] = undefined
+      this.head = (this.head + 1) % cap
+      this.count -= 1
+    }
   }
 
   /** 工单进终态：清掉该工单的待投递项（已取消的活儿不该在重连后被重放） */
   dropTask(taskId: string): void {
-    this.entries = this.entries.filter((entry) => entry.taskId !== taskId)
+    if (this.count === 0) return
+    const kept: StoredFrame[] = []
+    for (let i = 0; i < this.count; i += 1) {
+      const entry = this.atIndex(i)
+      if (entry.taskId !== taskId) kept.push(entry)
+    }
+    this.buffer.fill(undefined)
+    for (let i = 0; i < kept.length; i += 1) {
+      this.buffer[i] = kept[i]
+    }
+    this.head = 0
+    this.count = kept.length
   }
 
   clear(): void {
-    this.entries = []
+    this.buffer.fill(undefined)
+    this.head = 0
+    this.count = 0
   }
 
   size(): number {
-    return this.entries.length
+    return this.count
   }
 
-  private trim(): void {
+  private trimExpired(): void {
+    if (this.count === 0) return
     const now = this.now()
-    if (this.entries.length > this.maxEntries) {
-      const cut = this.entries.length - this.maxEntries
-      const dropped = this.entries[cut - 1]
-      if (dropped) this.evictedUpTo = Math.max(this.evictedUpTo, dropped.seq)
-      this.entries = this.entries.slice(cut)
-    }
-    if (this.entries.length > 0 && now - this.entries[0].at > this.maxAgeMs) {
-      const kept: StoredFrame[] = []
-      for (const entry of this.entries) {
-        if (now - entry.at <= this.maxAgeMs) kept.push(entry)
-        else this.evictedUpTo = Math.max(this.evictedUpTo, entry.seq)
-      }
-      this.entries = kept
+    const cap = this.buffer.length
+    while (this.count > 0) {
+      const oldest = this.atIndex(0)
+      if (now - oldest.at <= this.maxAgeMs) break
+      this.evictedUpTo = Math.max(this.evictedUpTo, oldest.seq)
+      this.buffer[this.head] = undefined
+      this.head = (this.head + 1) % cap
+      this.count -= 1
     }
   }
 }
@@ -207,9 +251,13 @@ export interface DevicePeer extends PeerBase {
   deviceId: string
   /** 建连时声明的游标；延后至设备首帧 hello 与对账完成后再重放，避免未冲完 task_interrupted 前抢投 */
   pendingResumeFrom?: number | null
+  /** 设备侧上次记忆的服务端 bootId；与当前进程 bootId 不一致时强制重放并重置游标 */
+  deviceBootId?: string | null
   /** 建连瞬间已存在于 deviceLog 的最大 seq，重放首包只补该水位之前的历史帧，防止对账期新发帧重复投递 */
   replayCutoffSeq?: number
   replayed?: boolean
+  /** 仅当首帧 hello、对账与离线队列重放全部完成后置为 true，避免早于对账就派发新工单 */
+  ready: boolean
 }
 
 export type HubPeer = ClientPeer | DevicePeer
@@ -324,6 +372,8 @@ export class Hub {
     })
     void this.sendInitial(peer, resumeFrom, clientBootId).catch((error) => {
       this.handlers.logger.warn('[cloud] failed to send initial client snapshot:', error)
+      // 防止首包失败残留 initialized=false 僵尸连接占用槽位
+      this.terminatePeer(peer, 'initial-snapshot-failed')
     })
     return peer
   }
@@ -420,7 +470,12 @@ export class Hub {
     }
   }
 
-  addDevice(socket: WebSocket, deviceId: string, resumeFrom: number | null): DevicePeer {
+  addDevice(
+    socket: WebSocket,
+    deviceId: string,
+    resumeFrom: number | null,
+    deviceBootId?: string | null
+  ): DevicePeer {
     Hub.counter += 1
     const previous = this.devices.get(deviceId)
     if (previous) {
@@ -439,8 +494,10 @@ export class Hub {
       lastSeenAt: this.now(),
       deviceId,
       pendingResumeFrom: resumeFrom,
+      deviceBootId: deviceBootId ?? null,
       replayCutoffSeq: this.deviceLog(deviceId).lastSeqValue,
       replayed: false,
+      ready: false,
     }
     this.devices.set(deviceId, peer)
     socket.on('message', (raw: unknown) => this.handleDeviceMessage(peer, raw))
@@ -459,27 +516,61 @@ export class Hub {
         this.handlers.onDeviceOffline(deviceId)
       }
     })
-    this.handlers.onDeviceOnline(deviceId)
     return peer
   }
 
-  /** 设备首帧 hello 与对账完成后重放建连前积压的待投递帧（每连接只执行一次） */
-  replayDevicePending(deviceId: string): void {
+  /** 设备首帧 hello 与对账完成后重放建连前积压的待投递帧，再标记设备就绪并通知调度器（每连接只执行一次） */
+  replayDevicePending(
+    deviceId: string,
+    options?: { bootId?: string | null; announceBootId?: boolean }
+  ): void {
     const peer = this.devices.get(deviceId)
     if (!peer || peer.replayed) return
     peer.replayed = true
-    this.replayDeviceLog(peer, peer.pendingResumeFrom ?? null, peer.replayCutoffSeq)
+    const effectiveBootId = options?.bootId ?? peer.deviceBootId ?? null
+    const bootMismatch = Boolean(effectiveBootId && effectiveBootId !== this.bootId)
+    this.replayDeviceLog(
+      peer,
+      bootMismatch ? null : (peer.pendingResumeFrom ?? null),
+      peer.replayCutoffSeq,
+      bootMismatch
+    )
+    // 支持 bootId 协商的终端在首连/无溢出时也收到当前 bootId，便于下次重连精准检测服务端重启
+    if (!bootMismatch && options?.announceBootId && peer.socket.readyState === WS_OPEN) {
+      this.safeSend(
+        peer,
+        encodeFrame({
+          v: CLOUD_PROTOCOL_VERSION,
+          type: 'ack',
+          seq: this.deviceLog(deviceId).lastSeqValue,
+          bootId: this.bootId,
+        })
+      )
+    }
+    peer.ready = true
+    this.handlers.onDeviceOnline(deviceId)
   }
 
   /** 响应设备主动发送的 `resume` 帧，按指定游标补发待投递帧 */
-  replayDevice(peer: DevicePeer, lastAckSeq: number): void {
+  replayDevice(peer: DevicePeer, lastAckSeq: number, deviceBootId?: string | null): void {
     if (this.devices.get(peer.deviceId) !== peer) return
+    const wasReady = peer.ready
     peer.replayed = true
-    this.replayDeviceLog(peer, lastAckSeq)
+    const bootMismatch = Boolean(deviceBootId && deviceBootId !== this.bootId)
+    this.replayDeviceLog(peer, bootMismatch ? null : lastAckSeq, undefined, bootMismatch)
+    if (!wasReady) {
+      peer.ready = true
+      this.handlers.onDeviceOnline(peer.deviceId)
+    }
   }
 
   isDeviceOnline(deviceId: string): boolean {
     return this.devices.has(deviceId)
+  }
+
+  /** 设备是否已完成首帧 hello 与对账重放，允许承接新工单 */
+  isDeviceReady(deviceId: string): boolean {
+    return this.devices.get(deviceId)?.ready === true
   }
 
   onlineDeviceIds(): string[] {
@@ -574,27 +665,6 @@ export class Hub {
       this.safeSend(peer, text)
     }
     return seq
-  }
-
-  /**
-   * 广播完整快照到所有已初始化客户端并使旧增量日志失效（Personal Agent M2b）：
-   * 用于 `retry` / `edit_resend` 分支回退后将多端历史与 JSONL 唯一真相源对齐。
-   */
-  async broadcastSnapshot(): Promise<void> {
-    this.clientLog.invalidateHistory()
-    if (this.clients.size === 0) return
-    const snapshot = await this.handlers.buildSnapshot()
-    const enrichedSnapshot = snapshot.bootId ? snapshot : { ...snapshot, bootId: this.bootId }
-    const payload = encodeFrame({
-      v: CLOUD_PROTOCOL_VERSION,
-      type: 'snapshot',
-      seq: enrichedSnapshot.lastSeq,
-      snapshot: enrichedSnapshot,
-    })
-    for (const peer of [...this.clients]) {
-      if (!peer.initialized) continue
-      this.safeSend(peer, payload)
-    }
   }
 
   /** 工单帧投给设备；设备离线或触发背压断开时返回 false（调用方按 F-21 处理） */
@@ -731,17 +801,19 @@ export class Hub {
   private replayDeviceLog(
     peer: DevicePeer,
     resumeFrom: number | null,
-    maxSeqInclusive?: number
+    maxSeqInclusive?: number,
+    forceReset = false
   ): void {
     const log = this.deviceLog(peer.deviceId)
     const { frames, overflow } = log.since(resumeFrom ?? 0)
-    // 服务端重启游标归零或设备日志溢出：发送 ack(seq: 0) 重置终端游标并重放当前全部待投递帧，防止静默丢帧
-    const rawReplay = overflow ? log.since(0).frames : frames
+    // 服务端重启（bootId 失配或游标归零）或设备日志溢出：发送 ack(seq: 0, bootId) 重置终端游标并重放当前全部待投递帧，防止静默丢帧
+    const shouldReset = forceReset || overflow
+    const rawReplay = shouldReset ? log.since(0).frames : frames
     const toReplay =
       maxSeqInclusive !== undefined
         ? rawReplay.filter((entry) => entry.seq <= maxSeqInclusive)
         : rawReplay
-    if (overflow) {
+    if (shouldReset) {
       if (
         !this.safeSend(
           peer,
@@ -749,6 +821,7 @@ export class Hub {
             v: CLOUD_PROTOCOL_VERSION,
             type: 'ack',
             seq: 0,
+            bootId: this.bootId,
           })
         )
       ) {
@@ -817,7 +890,12 @@ export class Hub {
     requireTracked = true
   ): void {
     if (peer.syncEpoch !== expectedEpoch || (requireTracked && !this.clients.has(peer))) return
-    const { frames } = this.clientLog.since(fromSeq)
+    const { frames, overflow } = this.clientLog.since(fromSeq)
+    if (overflow) {
+      // 异步 buildSnapshot() 期间 clientLog 发生溢出，主动断开让客户端重连拿完整快照，避免静默丢事件
+      this.terminatePeer(peer, 'initial-replay-overflow')
+      return
+    }
     for (const entry of frames) {
       const sent = this.safeSend(
         peer,

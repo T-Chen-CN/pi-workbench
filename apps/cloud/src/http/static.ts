@@ -9,8 +9,12 @@ import { createHash } from 'crypto'
 import { existsSync, promises as fs } from 'fs'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib'
 import type { ServerResponse } from 'http'
+
+const brotliCompressAsync = promisify(brotliCompress)
+const gzipAsync = promisify(gzip)
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -57,10 +61,10 @@ const SAFE_ASSET_FILE = /^[a-zA-Z0-9._-]+\.(?:js|css|woff2|woff|ttf|svg|png)$/
 
 /**
  * 严格 CSP：零 `eval`、零 `wasm-unsafe-eval`、零外网资源；
- * `img-src` 允许 `data:` 与 `blob:` 以支持 Mermaid SVG/PNG 预览与导出。
+ * `img-src` 与 `media-src` 允许 `blob:` / `data:` 以支持 Mermaid 预览及语音条 / TTS 播放。
  */
 const CSP_HEADER =
-  "default-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+  "default-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
 
 const COMPRESSIBLE_EXTS = new Set(['.js', '.css', '.html', '.svg', '.webmanifest'])
 
@@ -68,7 +72,9 @@ interface CachedStaticEntry {
   body: Buffer
   br?: Buffer
   gzip?: Buffer
-  etag: string
+  etagRaw: string
+  etagBr?: string
+  etagGzip?: string
   type: string
   immutable?: boolean
   compressible: boolean
@@ -82,9 +88,11 @@ export interface ServeStaticOptions {
 
 const MAX_STATIC_CACHE_ENTRIES = 256
 const cache = new Map<string, CachedStaticEntry>()
+const inflightLoads = new Map<string, Promise<CachedStaticEntry | null>>()
 
 export function clearStaticCache(): void {
   cache.clear()
+  inflightLoads.clear()
 }
 
 function setStaticCache(key: string, entry: CachedStaticEntry): void {
@@ -95,9 +103,9 @@ function setStaticCache(key: string, entry: CachedStaticEntry): void {
   cache.set(key, entry)
 }
 
-function computeEtag(body: Buffer): string {
+function computeEtag(body: Buffer, suffix?: 'br' | 'gzip'): string {
   const hash = createHash('sha256').update(body).digest('base64url').slice(0, 16)
-  return `"${hash}"`
+  return suffix ? `"${hash}-${suffix}"` : `"${hash}"`
 }
 
 function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
@@ -113,28 +121,63 @@ function matchesIfNoneMatch(header: string | string[] | undefined, etag: string)
   return false
 }
 
-function buildCachedEntry(
+async function buildCachedEntry(
   body: Buffer,
   type: string,
   ext: string,
   immutable?: boolean,
   serviceWorker?: boolean
-): CachedStaticEntry {
-  const etag = computeEtag(body)
+): Promise<CachedStaticEntry> {
+  const etagRaw = computeEtag(body)
   const compressible = COMPRESSIBLE_EXTS.has(ext)
   if (!compressible) {
-    return { body, etag, type, immutable, compressible: false, serviceWorker }
+    return { body, etagRaw, type, immutable, compressible: false, serviceWorker }
   }
-  // 首次读取时预压缩并缓存，后续请求按 Accept-Encoding 直接复用，避免重复占用主线程 CPU
-  const br = brotliCompressSync(body, {
-    params: {
-      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
-      [zlibConstants.BROTLI_PARAM_QUALITY]: 6,
-      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: body.length,
-    },
-  })
-  const gzip = gzipSync(body, { level: 6 })
-  return { body, br, gzip, etag, type, immutable, compressible: true, serviceWorker }
+  // 异步卸载压缩至 libuv 线程池，避免冷启动大包同步压缩阻塞事件循环与 WS 心跳
+  const [br, gz] = await Promise.all([
+    brotliCompressAsync(body, {
+      params: {
+        [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+        [zlibConstants.BROTLI_PARAM_QUALITY]: 6,
+        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: body.length,
+      },
+    }),
+    gzipAsync(body, { level: 6 }),
+  ])
+  return {
+    body,
+    br,
+    gzip: gz,
+    etagRaw,
+    etagBr: computeEtag(body, 'br'),
+    etagGzip: computeEtag(body, 'gzip'),
+    type,
+    immutable,
+    compressible: true,
+    serviceWorker,
+  }
+}
+
+async function loadStaticEntrySingleFlight(
+  key: string,
+  loader: () => Promise<CachedStaticEntry | null>
+): Promise<CachedStaticEntry | null> {
+  const cached = cache.get(key)
+  if (cached) return cached
+  const inflight = inflightLoads.get(key)
+  if (inflight) return inflight
+  const task: Promise<CachedStaticEntry | null> = loader()
+    .then((entry) => {
+      if (entry) setStaticCache(key, entry)
+      return entry
+    })
+    .finally(() => {
+      if (inflightLoads.get(key) === task) {
+        inflightLoads.delete(key)
+      }
+    })
+  inflightLoads.set(key, task)
+  return task
 }
 
 function negotiateEncoding(acceptEncoding?: string | string[]): 'br' | 'gzip' | null {
@@ -173,19 +216,22 @@ function writeResponse(
 ): void {
   let payload = cached.body
   let contentEncoding: 'br' | 'gzip' | undefined
+  let etag = cached.etagRaw
   if (cached.compressible) {
     const encoding = negotiateEncoding(acceptEncoding)
     if (encoding === 'br' && cached.br) {
       payload = cached.br
       contentEncoding = 'br'
+      etag = cached.etagBr ?? cached.etagRaw
     } else if (encoding === 'gzip' && cached.gzip) {
       payload = cached.gzip
       contentEncoding = 'gzip'
+      etag = cached.etagGzip ?? cached.etagRaw
     }
   }
 
   const baseHeaders: Record<string, string> = {
-    etag: cached.etag,
+    etag,
     'cache-control': cached.immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
@@ -198,7 +244,7 @@ function writeResponse(
     baseHeaders['vary'] = 'Accept-Encoding'
   }
 
-  if (matchesIfNoneMatch(options.ifNoneMatch, cached.etag)) {
+  if (matchesIfNoneMatch(options.ifNoneMatch, etag)) {
     res.writeHead(304, baseHeaders)
     res.end()
     return
@@ -239,17 +285,18 @@ export async function serveStatic(
     const mime = ASSET_MIME[ext]
     if (!mime) return false
     const key = `${dirKey}:asset:${fileName}`
-    let cached = cache.get(key)
-    if (!cached) {
+    const cached = await loadStaticEntrySingleFlight(key, async () => {
       try {
         const body = await fs.readFile(path.join(dirKey, 'assets', fileName))
-        cached = buildCachedEntry(body, mime, ext, true)
-        setStaticCache(key, cached)
+        return await buildCachedEntry(body, mime, ext, true)
       } catch {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end(isHead ? undefined : 'Not found')
-        return true
+        return null
       }
+    })
+    if (!cached) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(isHead ? undefined : 'Not found')
+      return true
     }
     writeResponse(res, cached, acceptEncoding, options)
     return true
@@ -258,18 +305,19 @@ export async function serveStatic(
   const entry = ROOT_FILES[pathname]
   if (!entry) return false
   const key = `${dirKey}:${entry.file}`
-  let cached = cache.get(key)
-  if (!cached) {
+  const cached = await loadStaticEntrySingleFlight(key, async () => {
     try {
       const body = await fs.readFile(path.join(dirKey, entry.file))
       const ext = path.extname(entry.file).toLowerCase()
-      cached = buildCachedEntry(body, entry.type, ext, false, entry.serviceWorker)
-      setStaticCache(key, cached)
+      return await buildCachedEntry(body, entry.type, ext, false, entry.serviceWorker)
     } catch {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end(isHead ? undefined : 'Not found')
-      return true
+      return null
     }
+  })
+  if (!cached) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end(isHead ? undefined : 'Not found')
+    return true
   }
   writeResponse(res, cached, acceptEncoding, options)
   return true

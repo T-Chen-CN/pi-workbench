@@ -196,11 +196,8 @@ const CLOUD_WEB_GUARD_TOOLS = new Set<string>(WEB_SEARCH_TOOL_NAMES)
 function hasDisallowedProxyParam(input: unknown): boolean {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false
   const record = input as Record<string, unknown>
-  if (!('proxy' in record)) return false
-  const value = record.proxy
-  if (value === undefined || value === null) return false
-  if (typeof value === 'string') return value.trim().length > 0
-  return true
+  // 任何显式传入的 proxy（含空串 ""，pi-web-access 会解释为强制直连绕过宿主代理）一律禁止
+  return 'proxy' in record && record.proxy !== undefined
 }
 
 /**

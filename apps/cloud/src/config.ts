@@ -170,6 +170,12 @@ export function loadConfig(overrides: Partial<CloudConfig> = {}): CloudConfig {
   if (!Buffer.isBuffer(config.encryptionKey) || config.encryptionKey.length !== 32) {
     throw new Error('encryptionKey must be a 32-byte Buffer')
   }
+  if (typeof config.cookieSecret !== 'string' || !config.cookieSecret.trim()) {
+    throw new Error('cookieSecret must be a non-empty string')
+  }
+  if (config.secureCookies && config.cookieSecret.trim().length < 16) {
+    throw new Error('PI_CLOUD_COOKIE_SECRET must be at least 16 characters in production')
+  }
   if (
     config.worktreeReclaimDelayMs !== undefined &&
     (!Number.isFinite(config.worktreeReclaimDelayMs) || config.worktreeReclaimDelayMs < 0)

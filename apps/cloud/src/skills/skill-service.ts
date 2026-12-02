@@ -30,6 +30,7 @@ import {
 import { ZipArchive, ZipError } from 'pi-bridge/documents'
 import { withCloudFileLock } from '../memory/memory-store.js'
 import type { CloudRoleRecord, CloudStore } from '../store/store.js'
+import { writeTextAtomic } from '../utils/atomic-text.js'
 
 /** 技能目录内允许读取与管理的文本/脚本扩展名（兼顾 `references/` 文档与 `scripts/` 可执行文本脚本） */
 export const CLOUD_SKILL_ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -128,12 +129,17 @@ export function parseSkillFrontmatterMeta(markdown: string): {
   return result
 }
 
-/** 根据技能目录路径和物理文件路径反推出对应的 Skill ID（优先目录名，用于 read-guard 与过滤器对齐） */
+/** 根据技能目录路径和物理文件路径反推出对应的 Skill ID（兼容目录型 `<id>/SKILL.md` 与根级 `<id>.md`，与 read-guard 对齐） */
 export function extractSkillIdFromSkillRecord(skill: {
   name: string
   filePath: string
   baseDir: string
 }): string {
+  const fileBase = skill.filePath ? path.basename(skill.filePath) : ''
+  if (fileBase && fileBase.toLowerCase() !== 'skill.md' && fileBase.toLowerCase().endsWith('.md')) {
+    const stem = fileBase.slice(0, -3).trim().toLowerCase()
+    if (isValidCloudSkillId(stem)) return stem
+  }
   const baseName = path.basename(skill.baseDir || path.dirname(skill.filePath)).trim().toLowerCase()
   if (isValidCloudSkillId(baseName)) return baseName
   return skill.name.trim().toLowerCase()
@@ -152,31 +158,39 @@ function containsBinaryNullByte(buf: Buffer): boolean {
   return buf.includes(0)
 }
 
-async function writeTextAtomic(filePath: string, content: string): Promise<void> {
-  await withCloudFileLock(filePath, async () => {
-    const dir = path.dirname(filePath)
-    await fs.mkdir(dir, { recursive: true })
-    const tmp = path.join(
-      dir,
-      `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-    )
-    const handle = await fs.open(tmp, 'w')
+function isPathInsideDir(rootReal: string, targetReal: string): boolean {
+  const normRoot = process.platform === 'win32' ? path.resolve(rootReal).toLowerCase() : path.resolve(rootReal)
+  const normTarget = process.platform === 'win32' ? path.resolve(targetReal).toLowerCase() : path.resolve(targetReal)
+  const rel = path.relative(normRoot, normTarget)
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+async function assertPathInsideSkillRoot(skillDir: string, targetPath: string): Promise<boolean> {
+  let rootReal: string
+  try {
+    rootReal = await fs.realpath(skillDir)
+  } catch {
+    rootReal = path.resolve(skillDir)
+  }
+  // 向上定位最近存在的祖先并解析 realpath，拒绝沿途符号链接跳出技能根目录
+  let cursor = path.resolve(targetPath)
+  const trailing: string[] = []
+  for (let depth = 0; depth < MAX_SKILL_REL_DEPTH + 4; depth += 1) {
     try {
-      await handle.writeFile(content, 'utf8')
-      await handle.sync()
+      const stat = await fs.lstat(cursor)
+      if (stat.isSymbolicLink()) return false
+      const real = await fs.realpath(cursor)
+      const fullReal = trailing.length > 0 ? path.join(real, ...trailing) : real
+      return isPathInsideDir(rootReal, fullReal)
     } catch (error) {
-      await handle.close().catch(() => undefined)
-      await fs.unlink(tmp).catch(() => undefined)
-      throw error
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false
+      const parent = path.dirname(cursor)
+      if (parent === cursor) return false
+      trailing.unshift(path.basename(cursor))
+      cursor = parent
     }
-    await handle.close()
-    try {
-      await fs.rename(tmp, filePath)
-    } catch (error) {
-      await fs.unlink(tmp).catch(() => undefined)
-      throw error
-    }
-  })
+  }
+  return false
 }
 
 async function collectSkillFiles(
@@ -294,7 +308,15 @@ export class CloudSkillService {
     const discovered = await this.discoverAll()
     const found = discovered.find((item) => item.id === cleanId)
     if (!found) return null
-    const content = await fs.readFile(found.filePath, 'utf8').catch(() => '')
+    let content = ''
+    try {
+      const stat = await fs.lstat(found.filePath)
+      if (!stat.isSymbolicLink() && stat.isFile() && stat.size <= CLOUD_SKILL_MAX_FILE_BYTES) {
+        content = await fs.readFile(found.filePath, 'utf8')
+      }
+    } catch {
+      content = ''
+    }
     const { files, totalBytes, latestMtimeMs } = await collectSkillFiles(found.baseDir, found.editable)
     const activeRoles = this.deps.store.listRoles({ includeArchived: false })
     const assignedRoleCount = activeRoles.filter((role) => isSkillAllowedForRole(role, found.id)).length
@@ -334,6 +356,9 @@ export class CloudSkillService {
       return { ok: false, code: 'not_found', error: `Skill not found: ${cleanId}` }
     }
     const fullPath = path.join(found.baseDir, ...relPath.split('/'))
+    if (!(await assertPathInsideSkillRoot(found.baseDir, fullPath))) {
+      return { ok: false, code: 'invalid', error: 'Target file is outside the skill directory.' }
+    }
     try {
       const stat = await fs.lstat(fullPath)
       if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -391,13 +416,19 @@ export class CloudSkillService {
       }
     }
     const skillDir = path.join(this.userSkillsDir, cleanId)
-    await fs.mkdir(skillDir, { recursive: true })
-    await writeTextAtomic(path.join(skillDir, SKILL_MAIN_FILENAME), content)
-    const detail = await this.getSkill(cleanId)
-    if (!detail) {
-      return { ok: false, code: 'invalid', error: 'Failed to reload saved skill.' }
-    }
-    return { ok: true, skill: detail }
+    return withCloudFileLock(skillDir, async () => {
+      await fs.mkdir(skillDir, { recursive: true })
+      const mainPath = path.join(skillDir, SKILL_MAIN_FILENAME)
+      if (!(await assertPathInsideSkillRoot(skillDir, mainPath))) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Target path is outside the skill directory.' }
+      }
+      await writeTextAtomic(mainPath, content)
+      const detail = await this.getSkill(cleanId)
+      if (!detail) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Failed to reload saved skill.' }
+      }
+      return { ok: true as const, skill: detail }
+    })
   }
 
   /** 新建或更新用户自定义技能内的配套文本/脚本文件（支持 `SKILL.md`、`references/...`、`scripts/...`） */
@@ -430,45 +461,50 @@ export class CloudSkillService {
       }
     }
     const skillDir = path.join(this.userSkillsDir, cleanId)
-    if (!existsSync(path.join(skillDir, SKILL_MAIN_FILENAME))) {
-      return { ok: false, code: 'not_found', error: `User skill not found: ${cleanId}` }
-    }
-    if (typeof content !== 'string' || content.includes('\0')) {
-      return { ok: false, code: 'invalid', error: 'File content must be valid UTF-8 text.' }
-    }
-    const bytes = Buffer.byteLength(content, 'utf8')
-    if (bytes > CLOUD_SKILL_MAX_FILE_BYTES) {
-      return {
-        ok: false,
-        code: 'too_large',
-        error: `File exceeds ${CLOUD_SKILL_MAX_FILE_BYTES} bytes limit.`,
+    return withCloudFileLock(skillDir, async () => {
+      if (!existsSync(path.join(skillDir, SKILL_MAIN_FILENAME))) {
+        return { ok: false as const, code: 'not_found' as const, error: `User skill not found: ${cleanId}` }
       }
-    }
-    const existing = await collectSkillFiles(skillDir, true)
-    const alreadyExists = existing.files.some((f) => f.path === relPath)
-    const prevBytes = existing.files.find((f) => f.path === relPath)?.sizeBytes ?? 0
-    if (!alreadyExists && existing.files.length >= CLOUD_SKILL_MAX_FILES_PER_SKILL) {
-      return {
-        ok: false,
-        code: 'too_large',
-        error: `Skill cannot contain more than ${CLOUD_SKILL_MAX_FILES_PER_SKILL} files.`,
+      if (typeof content !== 'string' || content.includes('\0')) {
+        return { ok: false as const, code: 'invalid' as const, error: 'File content must be valid UTF-8 text.' }
       }
-    }
-    if (existing.totalBytes - prevBytes + bytes > CLOUD_SKILL_MAX_TOTAL_BYTES) {
-      return {
-        ok: false,
-        code: 'too_large',
-        error: `Skill total size exceeds ${CLOUD_SKILL_MAX_TOTAL_BYTES} bytes limit.`,
+      const bytes = Buffer.byteLength(content, 'utf8')
+      if (bytes > CLOUD_SKILL_MAX_FILE_BYTES) {
+        return {
+          ok: false as const,
+          code: 'too_large' as const,
+          error: `File exceeds ${CLOUD_SKILL_MAX_FILE_BYTES} bytes limit.`,
+        }
       }
-    }
+      const existing = await collectSkillFiles(skillDir, true)
+      const alreadyExists = existing.files.some((f) => f.path === relPath)
+      const prevBytes = existing.files.find((f) => f.path === relPath)?.sizeBytes ?? 0
+      if (!alreadyExists && existing.files.length >= CLOUD_SKILL_MAX_FILES_PER_SKILL) {
+        return {
+          ok: false as const,
+          code: 'too_large' as const,
+          error: `Skill cannot contain more than ${CLOUD_SKILL_MAX_FILES_PER_SKILL} files.`,
+        }
+      }
+      if (existing.totalBytes - prevBytes + bytes > CLOUD_SKILL_MAX_TOTAL_BYTES) {
+        return {
+          ok: false as const,
+          code: 'too_large' as const,
+          error: `Skill total size exceeds ${CLOUD_SKILL_MAX_TOTAL_BYTES} bytes limit.`,
+        }
+      }
 
-    const targetPath = path.join(skillDir, ...relPath.split('/'))
-    await writeTextAtomic(targetPath, content)
-    const detail = await this.getSkill(cleanId)
-    if (!detail) {
-      return { ok: false, code: 'invalid', error: 'Failed to reload updated skill.' }
-    }
-    return { ok: true, skill: detail, path: relPath }
+      const targetPath = path.join(skillDir, ...relPath.split('/'))
+      if (!(await assertPathInsideSkillRoot(skillDir, targetPath))) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Target path is outside the skill directory.' }
+      }
+      await writeTextAtomic(targetPath, content)
+      const detail = await this.getSkill(cleanId)
+      if (!detail) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Failed to reload updated skill.' }
+      }
+      return { ok: true as const, skill: detail, path: relPath }
+    })
   }
 
   /** 删除用户自定义技能内的单个配套文件（不允许通过此接口删主文件 `SKILL.md`） */
@@ -495,32 +531,40 @@ export class CloudSkillService {
       return { ok: false, code: 'readonly', error: `Skill "${cleanId}" is read-only.` }
     }
     const skillDir = path.join(this.userSkillsDir, cleanId)
-    const targetPath = path.join(skillDir, ...relPath.split('/'))
-    try {
-      const stat = await fs.lstat(targetPath)
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        return { ok: false, code: 'not_found', error: `File not found: ${relPath}` }
+    return withCloudFileLock(skillDir, async () => {
+      const targetPath = path.join(skillDir, ...relPath.split('/'))
+      if (!(await assertPathInsideSkillRoot(skillDir, targetPath))) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Target path is outside the skill directory.' }
       }
-      await fs.unlink(targetPath)
-      // 顺手清理空的子目录（绝不向上越过 skillDir）
-      let cursor = path.dirname(targetPath)
-      while (cursor !== skillDir && cursor.startsWith(skillDir)) {
-        const remaining = await fs.readdir(cursor).catch(() => [])
-        if (remaining.length > 0) break
-        await fs.rmdir(cursor).catch(() => undefined)
-        cursor = path.dirname(cursor)
+      try {
+        const stat = await fs.lstat(targetPath)
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          return { ok: false as const, code: 'not_found' as const, error: `File not found: ${relPath}` }
+        }
+        await fs.unlink(targetPath)
+        // 顺手清理空的子目录（严格路径边界校验，绝不向上越过 skillDir）
+        const resolvedSkillDir = path.resolve(skillDir)
+        let cursor = path.dirname(path.resolve(targetPath))
+        while (cursor !== resolvedSkillDir) {
+          const rel = path.relative(resolvedSkillDir, cursor)
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) break
+          const remaining = await fs.readdir(cursor).catch(() => [])
+          if (remaining.length > 0) break
+          await fs.rmdir(cursor).catch(() => undefined)
+          cursor = path.dirname(cursor)
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return { ok: false as const, code: 'not_found' as const, error: `File not found: ${relPath}` }
+        }
+        return { ok: false as const, code: 'invalid' as const, error: 'Failed to delete skill file.' }
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        return { ok: false, code: 'not_found', error: `File not found: ${relPath}` }
+      const detail = await this.getSkill(cleanId)
+      if (!detail) {
+        return { ok: false as const, code: 'not_found' as const, error: `Skill not found: ${cleanId}` }
       }
-      return { ok: false, code: 'invalid', error: 'Failed to delete skill file.' }
-    }
-    const detail = await this.getSkill(cleanId)
-    if (!detail) {
-      return { ok: false, code: 'not_found', error: `Skill not found: ${cleanId}` }
-    }
-    return { ok: true, skill: detail }
+      return { ok: true as const, skill: detail }
+    })
   }
 
   /** 删除整个用户自定义技能目录 */
@@ -537,11 +581,13 @@ export class CloudSkillService {
       }
     }
     const skillDir = path.join(this.userSkillsDir, cleanId)
-    if (!existsSync(skillDir)) {
-      return { ok: false, code: 'not_found', error: `Skill not found: ${cleanId}` }
-    }
-    await fs.rm(skillDir, { recursive: true, force: true })
-    return { ok: true }
+    return withCloudFileLock(skillDir, async () => {
+      if (!existsSync(skillDir)) {
+        return { ok: false as const, code: 'not_found' as const, error: `Skill not found: ${cleanId}` }
+      }
+      await fs.rm(skillDir, { recursive: true, force: true })
+      return { ok: true as const }
+    })
   }
 
   /** 从标准 `.zip` 技能包导入/覆盖用户自定义技能（保留 `SKILL.md`、`references/` 与 `scripts/` 文本脚本） */
@@ -562,7 +608,11 @@ export class CloudSkillService {
 
     let archive: ZipArchive
     try {
-      archive = ZipArchive.open(zipBytes)
+      // 传入紧凑的条目/总解压上限，防伪造中央目录大小的 ZIP Bomb 在内存中展开 64–128 MiB
+      archive = ZipArchive.open(zipBytes, {
+        maxEntryBytes: CLOUD_SKILL_MAX_FILE_BYTES,
+        maxTotalBytes: CLOUD_SKILL_MAX_TOTAL_BYTES,
+      })
     } catch (error) {
       const msg = error instanceof ZipError ? error.message : 'Invalid ZIP archive.'
       return { ok: false, code: 'invalid', error: msg }
@@ -698,64 +748,66 @@ export class CloudSkillService {
 
     await fs.mkdir(this.userSkillsDir, { recursive: true })
     const targetDir = path.join(this.userSkillsDir, inferredId)
-    const alreadyExists = existsSync(targetDir)
-    if (alreadyExists && !options?.overwrite) {
-      return {
-        ok: false,
-        code: 'conflict',
-        error: `Skill "${inferredId}" already exists. Enable overwrite to replace it.`,
-      }
-    }
-
-    const stagingDir = path.join(
-      this.userSkillsDir,
-      `.${inferredId}.import-${randomBytes(4).toString('hex')}`
-    )
-    const backupDir = path.join(
-      this.userSkillsDir,
-      `.${inferredId}.bak-${randomBytes(4).toString('hex')}`
-    )
-    try {
-      await fs.mkdir(stagingDir, { recursive: true })
-      for (const [relPath, text] of extracted.entries()) {
-        const dest = path.join(stagingDir, ...relPath.split('/'))
-        await fs.mkdir(path.dirname(dest), { recursive: true })
-        await fs.writeFile(dest, text, 'utf8')
-      }
-      if (alreadyExists) {
-        await fs.rename(targetDir, backupDir)
-      }
-      try {
-        await fs.rename(stagingDir, targetDir)
-      } catch (swapError) {
-        if (alreadyExists && existsSync(backupDir)) {
-          await fs.rename(backupDir, targetDir).catch(() => undefined)
+    return withCloudFileLock(targetDir, async () => {
+      const alreadyExists = existsSync(targetDir)
+      if (alreadyExists && !options?.overwrite) {
+        return {
+          ok: false as const,
+          code: 'conflict' as const,
+          error: `Skill "${inferredId}" already exists. Enable overwrite to replace it.`,
         }
-        throw swapError
       }
-      if (existsSync(backupDir)) {
-        await fs.rm(backupDir, { recursive: true, force: true }).catch(() => undefined)
-      }
-    } catch (error) {
-      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
-      return {
-        ok: false,
-        code: 'invalid',
-        error: error instanceof Error ? error.message : 'Failed to install imported skill.',
-      }
-    }
 
-    const detail = await this.getSkill(inferredId)
-    if (!detail) {
-      return { ok: false, code: 'invalid', error: 'Skill imported but could not be loaded.' }
-    }
-    return {
-      ok: true,
-      skill: detail,
-      importedFiles: [...extracted.keys()].sort(),
-      skippedFiles,
-      overwritten: alreadyExists,
-    }
+      const stagingDir = path.join(
+        this.userSkillsDir,
+        `.${inferredId}.import-${randomBytes(4).toString('hex')}`
+      )
+      const backupDir = path.join(
+        this.userSkillsDir,
+        `.${inferredId}.bak-${randomBytes(4).toString('hex')}`
+      )
+      try {
+        await fs.mkdir(stagingDir, { recursive: true })
+        for (const [relPath, text] of extracted.entries()) {
+          const dest = path.join(stagingDir, ...relPath.split('/'))
+          await fs.mkdir(path.dirname(dest), { recursive: true })
+          await fs.writeFile(dest, text, 'utf8')
+        }
+        if (alreadyExists) {
+          await fs.rename(targetDir, backupDir)
+        }
+        try {
+          await fs.rename(stagingDir, targetDir)
+        } catch (swapError) {
+          if (alreadyExists && existsSync(backupDir)) {
+            await fs.rename(backupDir, targetDir).catch(() => undefined)
+          }
+          throw swapError
+        }
+        if (existsSync(backupDir)) {
+          await fs.rm(backupDir, { recursive: true, force: true }).catch(() => undefined)
+        }
+      } catch (error) {
+        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+        return {
+          ok: false as const,
+          code: 'invalid' as const,
+          error: error instanceof Error ? error.message : 'Failed to install imported skill.',
+        }
+      }
+
+      const detail = await this.getSkill(inferredId)
+      if (!detail) {
+        return { ok: false as const, code: 'invalid' as const, error: 'Skill imported but could not be loaded.' }
+      }
+      return {
+        ok: true as const,
+        skill: detail,
+        importedFiles: [...extracted.keys()].sort(),
+        skippedFiles,
+        overwritten: alreadyExists,
+      }
+    })
   }
 
   private async hasReadOnlySkill(skillId: string): Promise<boolean> {

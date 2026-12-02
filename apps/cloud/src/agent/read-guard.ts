@@ -79,11 +79,27 @@ export function expandCloudReadPath(rawPath: string, cwd: string): string {
   return path.isAbsolute(cleaned) ? cleaned : path.resolve(cwd, cleaned)
 }
 
+const DIR_REALPATH_CACHE_TTL_MS = 30_000
+const DIR_REALPATH_CACHE_MAX = 64
+const dirRealpathCache = new Map<string, { value: string; expiresAt: number }>()
+
 export async function resolveDirRealpathBestEffort(dirPath: string): Promise<string> {
+  const key = path.resolve(dirPath)
+  const now = Date.now()
+  const cached = dirRealpathCache.get(key)
+  if (cached && cached.expiresAt > now) {
+    return cached.value
+  }
   try {
-    return await fs.realpath(dirPath)
+    const real = await fs.realpath(dirPath)
+    if (dirRealpathCache.size >= DIR_REALPATH_CACHE_MAX) {
+      const oldest = dirRealpathCache.keys().next().value
+      if (oldest !== undefined) dirRealpathCache.delete(oldest)
+    }
+    dirRealpathCache.set(key, { value: real, expiresAt: now + DIR_REALPATH_CACHE_TTL_MS })
+    return real
   } catch {
-    return path.resolve(dirPath)
+    return key
   }
 }
 

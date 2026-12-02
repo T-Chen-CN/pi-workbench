@@ -52,6 +52,7 @@ export class CloudSessionPool {
   private readonly sessions = new Map<string, CloudSession>()
   private readonly opening = new Map<string, Promise<{ ok: boolean; error?: string }>>()
   private readonly roleLocks = new Map<string, Promise<void>>()
+  private evictionLock: Promise<void> = Promise.resolve()
   private readonly lastUsedAt = new Map<string, number>()
   private readonly sessionIdToRoleId = new Map<string, string>()
 
@@ -166,6 +167,7 @@ export class CloudSessionPool {
       onActivity: () => {
         this.lastUsedAt.set(id, this.now())
       },
+      onCloseRequested: () => this.closeRoleUnderLock(id),
       ready: async () => {
         const opened = await this.ensureOpen(id)
         return opened.ok
@@ -173,6 +175,15 @@ export class CloudSessionPool {
     })
     this.sessions.set(id, session)
     return session
+  }
+
+  /** 在角色串行锁内关闭会话（供轮末延迟归档卸载回调复用，防止与并发 ensureOpen 竞态） */
+  private async closeRoleUnderLock(roleId: string): Promise<void> {
+    await this.withRoleLock(roleId, async () => {
+      const session = this.sessions.get(roleId)
+      if (!session || session.isBusy()) return
+      await session.close()
+    })
   }
 
   get defaultSession(): CloudSession {
@@ -247,55 +258,68 @@ export class CloudSessionPool {
     return { ok: true, session, role: freshRole }
   }
 
-  /** 当内存中打开（含正在打开）的角色数达到 LRU 上限时，释放最久未活跃且空闲的非默认角色控制器 */
+  /** 当内存中打开（含正在打开）的角色数达到 LRU 上限时，串行释放最久未活跃且空闲的非默认角色控制器 */
   private async evictIdleIfNeeded(protectRoleId: string): Promise<void> {
-    const limit = this.maxHotSessions()
-    const openEntries = [...this.sessions.entries()].filter(
-      ([roleId, session]) => roleId !== protectRoleId && session.currentSessionId !== null
-    )
-    const otherOpeningCount = [...this.opening.keys()].filter(
-      (roleId) => roleId !== protectRoleId && !openEntries.some(([id]) => id === roleId)
-    ).length
-    const projectedCount = openEntries.length + otherOpeningCount + 1
-    if (projectedCount <= limit) return
-
-    // 保护 default、正在打开、忙碌中或有挂起待投递事件的角色不被淘汰
-    const candidates = openEntries
-      .filter(
-        ([roleId, session]) =>
-          roleId !== CLOUD_DEFAULT_ROLE_ID &&
-          !this.opening.has(roleId) &&
-          !session.isBusy() &&
-          !session.hasPendingEvents()
+    const prev = this.evictionLock
+    let release!: () => void
+    this.evictionLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev.catch(() => undefined)
+    try {
+      const limit = this.maxHotSessions()
+      const openEntries = [...this.sessions.entries()].filter(
+        ([roleId, session]) => roleId !== protectRoleId && session.currentSessionId !== null
       )
-      .sort(([idA], [idB]) => (this.lastUsedAt.get(idA) ?? 0) - (this.lastUsedAt.get(idB) ?? 0))
+      const otherOpeningCount = [...this.opening.keys()].filter(
+        (roleId) => roleId !== protectRoleId && !openEntries.some(([id]) => id === roleId)
+      ).length
+      const projectedCount = openEntries.length + otherOpeningCount + 1
+      if (projectedCount <= limit) return
 
-    let toEvict = projectedCount - limit
-    for (const [evictRoleId, session] of candidates) {
-      if (toEvict <= 0) break
-      const evicted = await this.withRoleLock(evictRoleId, async () => {
-        if (
-          this.opening.has(evictRoleId) ||
-          session.currentSessionId === null ||
-          session.isBusy() ||
-          session.hasPendingEvents()
-        ) {
-          return false
+      // 保护 default、正在打开、已有角色锁在途、忙碌中或有挂起待投递事件的角色不被淘汰（避免跨锁死锁）
+      const candidates = openEntries
+        .filter(
+          ([roleId, session]) =>
+            roleId !== CLOUD_DEFAULT_ROLE_ID &&
+            !this.opening.has(roleId) &&
+            !this.roleLocks.has(roleId) &&
+            !session.isBusy() &&
+            !session.hasPendingEvents()
+        )
+        .sort(([idA], [idB]) => (this.lastUsedAt.get(idA) ?? 0) - (this.lastUsedAt.get(idB) ?? 0))
+
+      let toEvict = projectedCount - limit
+      for (const [evictRoleId, session] of candidates) {
+        if (toEvict <= 0) break
+        if (this.roleLocks.has(evictRoleId)) continue
+        const evicted = await this.withRoleLock(evictRoleId, async () => {
+          if (
+            this.opening.has(evictRoleId) ||
+            session.currentSessionId === null ||
+            session.isBusy() ||
+            session.hasPendingEvents()
+          ) {
+            return false
+          }
+          await session.close()
+          return true
+        })
+        if (evicted) {
+          this.deps.logger.info(`[cloud] evicted idle session from LRU cache (role=${evictRoleId})`)
+          toEvict -= 1
         }
-        await session.close()
-        return true
-      })
-      if (evicted) {
-        this.deps.logger.info(`[cloud] evicted idle session from LRU cache (role=${evictRoleId})`)
-        toEvict -= 1
       }
+    } finally {
+      release()
     }
   }
 
-  /** 是否有任意角色正在回复（用于保护全局配置 / MCP 轮换不在回复中途拆引擎） */
+  /** 是否有任意角色正在回复、正在打开会话或处于连发防抖等待（用于保护全局配置 / MCP 轮换不在中途拆引擎） */
   hasAnyBusy(): boolean {
+    if (this.opening.size > 0) return true
     for (const session of this.sessions.values()) {
-      if (session.isBusy()) return true
+      if (session.isBusy() || session.hasBurstPending()) return true
     }
     return false
   }

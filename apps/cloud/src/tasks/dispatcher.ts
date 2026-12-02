@@ -83,6 +83,22 @@ export function toUnitView(unit: UnitRecord): CloudUnitView {
 const MAX_TASKS_PER_UNIT = 20
 /** 干净工作树自动回收的默认空闲延迟（10 分钟），为 2s 节流唤醒后的 sameUnit 跟单留足窗口 */
 export const DEFAULT_WORKTREE_RECLAIM_DELAY_MS = 10 * 60 * 1000
+/** 终端回 assigned 后迟迟未进入 running（如建 worktree / 装依赖永久卡死）的默认启动超时（5 分钟） */
+export const DEFAULT_ASSIGNED_START_TIMEOUT_MS = 5 * 60 * 1000
+
+/** 解析 `T-1000` 这类递增工单号的数字部分，避免词典序把 `T-1000` 排到 `T-999` 前面 */
+function parseTaskNum(id: string): number {
+  const match = /^T-(\d+)$/.exec(id)
+  return match ? Number.parseInt(match[1], 10) : Number.POSITIVE_INFINITY
+}
+
+function compareTaskFifo(a: CloudTaskSnapshot, b: CloudTaskSnapshot): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+  const numA = parseTaskNum(a.id)
+  const numB = parseTaskNum(b.id)
+  if (numA !== numB) return numA - numB
+  return a.id.localeCompare(b.id)
+}
 
 export class TaskDispatcher {
   /** 单设备在途已下发但尚未收到 assigned 的工单（防并发 tryDispatch 同时下发多条 queued） */
@@ -94,8 +110,8 @@ export class TaskDispatcher {
   private drainingQueue = false
   private drainQueuePending = false
   private sweepingTimeouts = false
-  /** 同一工具停滞只报一次（收到新里程碑/终态后清除，C-02） */
-  private reportedToolStalls = new Set<string>()
+  /** 同一工具停滞按窗口去重（记录最近告警时间戳，支持恢复后二次停滞仍能告警；收到新里程碑/终态后清除，C-02） */
+  private reportedToolStalls = new Map<string, number>()
   /** 同一静默窗口只唤醒一次：记录已告警时的 lastEventAt（C-02） */
   private reportedSilenceAt = new Map<string, number>()
   /** 干净工作树延迟回收定时器（按 unitId 管理，同单元新派活 / 手动关闭 / dispose 时取消） */
@@ -117,6 +133,8 @@ export class TaskDispatcher {
       maxConcurrentTasks?: number
       /** 云端静默巡检阈值（C-02，默认 20 分钟） */
       silenceCheckMs?: number
+      /** 终端回 assigned 后启动超时阈值（默认 5 分钟） */
+      assignedStartTimeoutMs?: number
       /** 服务重启后对未重连设备的僵尸运行中工单宽限时长（默认 60s） */
       offlineRecoveryGraceMs?: number
       /** 干净工作树空闲自动回收延迟（毫秒，默认 10 分钟；测试可注入短延迟） */
@@ -125,6 +143,18 @@ export class TaskDispatcher {
     }
   ) {
     this.bootAt = deps.now?.() ?? Date.now()
+  }
+
+  private isDeviceDispatchable(deviceId: string): boolean {
+    if (!this.deps.hub.isDeviceOnline(deviceId)) return false
+    if (typeof this.deps.hub.isDeviceReady === 'function') {
+      return this.deps.hub.isDeviceReady(deviceId)
+    }
+    return true
+  }
+
+  private assignedStartTimeoutMs(): number {
+    return Math.max(1_000, this.deps.assignedStartTimeoutMs ?? DEFAULT_ASSIGNED_START_TIMEOUT_MS)
   }
 
   private reclaimDelayMs(): number {
@@ -205,7 +235,7 @@ export class TaskDispatcher {
 
   private clearStallMarkers(taskId: string): void {
     this.reportedSilenceAt.delete(taskId)
-    for (const key of [...this.reportedToolStalls]) {
+    for (const key of [...this.reportedToolStalls.keys()]) {
       if (key.startsWith(`${taskId}:`)) this.reportedToolStalls.delete(key)
     }
   }
@@ -261,6 +291,10 @@ export class TaskDispatcher {
       | { ok: true; task: CloudTaskSnapshot; reused?: boolean }
       | { ok: false; code: string; message: string }
     > => {
+      // 在持有单元锁后再次复核设备在线状态，防止排队等锁期间设备掉线却误扣授权配额
+      if (!this.deps.hub.isDeviceOnline(request.deviceId)) {
+        return { ok: false, code: 'device-offline', message: 'Device is offline.' }
+      }
       // 已结束 / 正在回收的单元不再接新工单：工作树马上要消失，派下去只会重建一棵新的
       const existingUnit = store.findUnit(request.workUnitId)
       if (existingUnit && (existingUnit.closedAt !== null || existingUnit.closeRequestedAt)) {
@@ -442,15 +476,12 @@ export class TaskDispatcher {
       )
       return
     }
-    // 严格 FIFO：同一设备存在更早的可派发排队工单时禁止插队
+    // 严格 FIFO：同一设备存在更早的可派发排队工单时禁止插队（按创建时间 + 数字工单号比较，防 T-1000 < T-999）
     const olderQueued = openOnDevice.find((item) => {
       if (item.id === fresh.id || item.status !== 'queued' || item.dispatchedAt !== null) return false
       const unit = store.findUnit(item.spec.workUnitId)
       if (unit && (unit.closedAt !== null || unit.closeRequestedAt)) return false
-      return (
-        item.createdAt < fresh.createdAt ||
-        (item.createdAt === fresh.createdAt && item.id < fresh.id)
-      )
+      return compareTaskFifo(item, fresh) < 0
     })
     if (olderQueued) {
       this.deps.logger.info(`[cloud] task ${fresh.id} queued behind older queued ${olderQueued.id}`)
@@ -471,7 +502,7 @@ export class TaskDispatcher {
       })
       return
     }
-    if (!this.deps.hub.isDeviceOnline(deviceId)) return
+    if (!this.isDeviceDispatchable(deviceId)) return
     // 同步占位，防止并发 dispatch 在 await saveTask 期间同时发第二张工单或绕过全站上限
     this.inFlightDispatches.set(deviceId, fresh.id)
     const dispatched: CloudTaskSnapshot = { ...fresh, dispatchedAt: this.now() }
@@ -515,7 +546,7 @@ export class TaskDispatcher {
     }
   }
 
-  /** 向处于 waiting_human 的工单下发回答并恢复为 running */
+  /** 向处于 waiting_human 的工单下发回答并恢复为 running；发送失败时回滚状态避免静默丢回答 */
   async answerTask(taskId: string, text: string, questionId?: string): Promise<boolean> {
     const task = this.deps.store.findTask(taskId)
     if (!task || task.status !== 'waiting_human') return false
@@ -525,8 +556,7 @@ export class TaskDispatcher {
     if (!moved.changed) return false
     const updated: CloudTaskSnapshot = { ...moved.task, question: undefined }
     await this.deps.store.saveTask(updated)
-    this.publishTask(updated)
-    this.deps.hub.sendToDevice(
+    const delivered = this.deps.hub.sendToDevice(
       task.spec.deviceId,
       {
         v: 1,
@@ -538,6 +568,17 @@ export class TaskDispatcher {
       },
       task.id
     )
+    if (!delivered) {
+      // 投递失败（背压断开或瞬间掉线）：撤回已写入 deviceLog 的帧并回滚回 waiting_human
+      this.deps.hub.dropDeviceTask(task.spec.deviceId, task.id)
+      const current = this.deps.store.findTask(task.id)
+      if (current && current.status === 'running') {
+        await this.deps.store.saveTask(task)
+        this.publishTask(task)
+      }
+      return false
+    }
+    this.publishTask(updated)
     return true
   }
 
@@ -555,8 +596,11 @@ export class TaskDispatcher {
         if (!task || task.spec.deviceId !== deviceId || isTerminalTaskStatus(task.status)) return
         const toolName = typeof frame.toolName === 'string' && frame.toolName ? frame.toolName : undefined
         const stallKey = `${task.id}:${toolName ?? ''}`
-        if (this.reportedToolStalls.has(stallKey)) return
-        this.reportedToolStalls.add(stallKey)
+        const now = this.now()
+        const prevReportedAt = this.reportedToolStalls.get(stallKey)
+        // 同一工具在 60s 窗口内不重复刷屏；若恢复输出后再次静默超时则允许重新上报
+        if (prevReportedAt !== undefined && now - prevReportedAt < 60_000) return
+        this.reportedToolStalls.set(stallKey, now)
         const minutes = Math.max(1, Math.round((Number(frame.idleMs) || 0) / 60_000))
         const label = toolName ? `工具 ${toolName}` : '当前操作'
         const summary = `工单 ${task.id} 的${label}已 ${minutes} 分钟无输出增量，可能已停滞；请用 manage_task(action="get") 查看并告知用户是否需要停止。`
@@ -564,7 +608,7 @@ export class TaskDispatcher {
           type: 'notice',
           level: 'warn',
           text: `工单 ${task.id} 可能停滞：${label}已 ${minutes} 分钟无输出`,
-          at: this.now(),
+          at: now,
           key: `task-stalled-${stallKey}`,
         })
         await this.wake(task, 'stalled', summary)
@@ -608,19 +652,35 @@ export class TaskDispatcher {
         const task = this.deps.store.findTask(frame.taskId)
         if (!task || task.spec.deviceId !== deviceId || isTerminalTaskStatus(task.status)) return
         const now = this.now()
+        const nextQuestion = {
+          id: typeof frame.questionId === 'string' && frame.questionId ? frame.questionId : `q-${now}`,
+          text: frame.text,
+          at: now,
+        }
         const moved = transition(task, 'waiting_human', { now })
         if (moved.changed) {
           const withQuestion: CloudTaskSnapshot = {
             ...moved.task,
-            question: {
-              id: typeof frame.questionId === 'string' && frame.questionId ? frame.questionId : `q-${now}`,
-              text: frame.text,
-              at: now,
-            },
+            question: nextQuestion,
           }
           await this.deps.store.saveTask(withQuestion)
           this.publishTask(withQuestion)
           await this.wake(withQuestion, 'question', frame.text)
+          return
+        }
+        // 已处于 waiting_human 时收到新问题：仍须同步覆盖 question 并广播，防止 UI 与 answerTask 脑裂
+        if (
+          task.status === 'waiting_human' &&
+          (task.question?.id !== nextQuestion.id || task.question?.text !== nextQuestion.text)
+        ) {
+          const updatedQuestion: CloudTaskSnapshot = {
+            ...task,
+            updatedAt: now,
+            question: nextQuestion,
+          }
+          await this.deps.store.saveTask(updatedQuestion)
+          this.publishTask(updatedQuestion)
+          await this.wake(updatedQuestion, 'question', frame.text)
           return
         }
         await this.wake(moved.task, 'question', frame.text)
@@ -1080,19 +1140,25 @@ export class TaskDispatcher {
     await this.dispatchNextFor(deviceId)
   }
 
-  /** 超时收敛：`queued` 未 ack → expired；`waiting_human` 超 2 h → failed；服务重启后离线设备的僵尸活跃工单宽限期后取消（F-21 / F-25） */
+  /** 超时收敛：`queued` 未 ack → expired；`assigned` 启动超时 → failed；`waiting_human` 超 2 h → failed；服务重启后离线设备的僵尸活跃工单宽限期后取消；陈旧 `closeRequestedAt` 单元重发回收（F-21 / F-25） */
   async sweepTimeouts(): Promise<void> {
     if (this.sweepingTimeouts) return
     this.sweepingTimeouts = true
+    const deferredWakes: Array<() => Promise<void>> = []
     try {
       const now = this.now()
       const offlineGraceMs = this.offlineRecoveryGraceMs()
       const pastBootGrace = now - this.bootAt >= offlineGraceMs
+      const assignedTimeoutMs = this.assignedStartTimeoutMs()
       const candidates =
         typeof this.deps.store.listNonTerminalTasks === 'function'
           ? this.deps.store.listNonTerminalTasks()
           : this.deps.store.listTasks()
-      for (const task of candidates) {
+      for (const candidate of candidates) {
+        // 每轮迭代前必须回表复读最新状态，防止上一条 await 期间终端状态已迁移却被旧快照覆盖
+        const task = this.deps.store.findTask(candidate.id)
+        if (!task || isTerminalTaskStatus(task.status)) continue
+
         if (isAckExpired(task, now, CLOUD_QUEUED_ACK_WINDOW_MS)) {
           const moved = transition(task, 'expired', { now, reason: 'ack-timeout' })
           if (!moved.changed) continue
@@ -1107,8 +1173,37 @@ export class TaskDispatcher {
             )
           }
           await this.dispatchNextFor(moved.task.spec.deviceId)
-          await this.wake(moved.task, 'expired', '工单超时未被终端接收（ack 窗口 60 s）')
+          deferredWakes.push(() =>
+            this.wake(moved.task, 'expired', '工单超时未被终端接收（ack 窗口 60 s）')
+          )
           continue
+        }
+        if (task.status === 'assigned') {
+          const assignedAt = task.startedAt ?? task.updatedAt
+          if (now - assignedAt >= assignedTimeoutMs) {
+            const moved = transition(task, 'failed', {
+              now,
+              reason: 'failed',
+              error: '终端接单后启动超时（未进入执行阶段）',
+            })
+            if (moved.changed) {
+              this.clearInFlight(task.spec.deviceId, task.id)
+              await this.deps.store.saveTask(moved.task)
+              this.finish(moved.task)
+              if (this.deps.hub.isDeviceOnline(task.spec.deviceId)) {
+                this.deps.hub.sendToDevice(
+                  task.spec.deviceId,
+                  { v: 1, type: 'task_cancel', seq: 0, taskId: task.id, reason: 'assigned-timeout' },
+                  task.id
+                )
+              }
+              await this.dispatchNextFor(moved.task.spec.deviceId)
+              deferredWakes.push(() =>
+                this.wake(moved.task, 'failed', '终端接单后长时间未进入执行阶段，工单已超时失败')
+              )
+              continue
+            }
+          }
         }
         if (isWaitingHumanExpired(task, now, CLOUD_WAITING_HUMAN_TIMEOUT_MS)) {
           const moved = transition(task, 'failed', {
@@ -1133,7 +1228,7 @@ export class TaskDispatcher {
             )
           }
           await this.dispatchNextFor(moved.task.spec.deviceId)
-          await this.wake(moved.task, 'failed', '等待用户决定超时，工单已失败')
+          deferredWakes.push(() => this.wake(moved.task, 'failed', '等待用户决定超时，工单已失败'))
           continue
         }
         // 服务端重启后若原执行设备未在宽限期内重连，必须取消残留非终态工单（含 queued），防止永久占死槽位
@@ -1153,16 +1248,34 @@ export class TaskDispatcher {
           if (silentMs >= this.silenceCheckMs() && this.reportedSilenceAt.get(task.id) !== lastEventAt) {
             this.reportedSilenceAt.set(task.id, lastEventAt)
             const minutes = Math.max(1, Math.round(silentMs / 60_000))
-            await this.wake(
-              task,
-              'stalled',
-              `工单 ${task.id} 已超过 ${minutes} 分钟无进度事件，请调用 manage_task(action="get") 主动检查状态并向用户汇报。`
+            deferredWakes.push(() =>
+              this.wake(
+                task,
+                'stalled',
+                `工单 ${task.id} 已超过 ${minutes} 分钟无进度事件，请调用 manage_task(action="get") 主动检查状态并向用户汇报。`
+              )
             )
           }
         }
       }
+
+      // 巡检挂起超 60s 未收到回执的回收请求：设备在线且无活跃工单时重发 close_unit，防止永久卡死在「回收中」
+      for (const unit of this.deps.store.listUnits()) {
+        if (unit.closedAt !== null || unit.closeRequestedAt === undefined) continue
+        if (now - unit.closeRequestedAt < 60_000) continue
+        if (!this.isDeviceDispatchable(unit.deviceId)) continue
+        if (this.hasOpenTaskInUnit(unit.unitId)) continue
+        await this.requestUnitClose(unit.unitId, 'sweep')
+      }
     } finally {
       this.sweepingTimeouts = false
+    }
+
+    // 全部状态迁移落盘后再依次执行慢唤醒，避免单个 LLM 唤醒阻塞后续工单超时收敛
+    for (const runWake of deferredWakes) {
+      await runWake().catch((error) => {
+        this.deps.logger.warn('[cloud] deferred timeout wake failed:', error)
+      })
     }
   }
 
@@ -1262,12 +1375,12 @@ export class TaskDispatcher {
             : this.deps.store.listTasks().filter((task) => task.status === 'queued')
         const queued = allQueued
           .filter((task) => task.status === 'queued' && task.dispatchedAt === null)
-          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+          .sort(compareTaskFifo)
         for (const task of queued) {
           if (this.activeGlobalCount() >= this.maxConcurrent()) break
           const unit = this.deps.store.findUnit(task.spec.workUnitId)
           if (unit && (unit.closedAt !== null || unit.closeRequestedAt)) continue
-          if (!this.deps.hub.isDeviceOnline(task.spec.deviceId)) continue
+          if (!this.isDeviceDispatchable(task.spec.deviceId)) continue
           await this.tryDispatch(task)
         }
       } while (this.drainQueuePending)

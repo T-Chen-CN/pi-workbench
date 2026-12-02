@@ -24,17 +24,30 @@ export interface EmbeddingWorkerResponse {
   error?: string
 }
 
-type FeatureExtractionFn = (
+type FeatureExtractionFn = ((
   inputs: string | string[],
   options?: { pooling?: 'mean' | 'cls' | 'none'; normalize?: boolean }
 ) => Promise<{
   tolist?: () => unknown
   data?: Float32Array | number[]
   dims?: number[]
-}>
+  dispose?: () => void
+}>) & {
+  dispose?: () => Promise<void> | void
+}
 
+const EMBED_MICRO_BATCH_SIZE = 8
 let cachedModel: string | null = null
 let cachedExtractor: FeatureExtractionFn | null = null
+
+async function disposeCachedExtractor(): Promise<void> {
+  const prev = cachedExtractor
+  cachedExtractor = null
+  cachedModel = null
+  if (prev && typeof prev.dispose === 'function') {
+    await Promise.resolve(prev.dispose()).catch(() => undefined)
+  }
+}
 
 async function ensureExtractor(
   model: string,
@@ -44,6 +57,7 @@ async function ensureExtractor(
   if (cachedExtractor && cachedModel === model) {
     return cachedExtractor
   }
+  await disposeCachedExtractor()
   const transformers = await import('@huggingface/transformers')
   const { env, pipeline } = transformers
   if (cacheDir) {
@@ -107,45 +121,56 @@ function normalizeVectors(output: {
 
 const port = parentPort
 if (port) {
+  // 严格串行处理 Worker 消息队列，避免并发 init/embed/unload 竞态加载两份 ONNX 权重
+  let messageChain: Promise<void> = Promise.resolve()
   port.on('message', (msg: EmbeddingWorkerRequest) => {
-    void (async () => {
-      try {
-        if (msg.type === 'unload') {
-          cachedExtractor = null
-          cachedModel = null
-          port.postMessage({ id: msg.id, ok: true } satisfies EmbeddingWorkerResponse)
-          return
-        }
-        const model = (msg.model ?? '').trim()
-        if (!model) {
+    messageChain = messageChain
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          if (msg.type === 'unload') {
+            await disposeCachedExtractor()
+            port.postMessage({ id: msg.id, ok: true } satisfies EmbeddingWorkerResponse)
+            return
+          }
+          const model = (msg.model ?? '').trim()
+          if (!model) {
+            port.postMessage({
+              id: msg.id,
+              ok: false,
+              error: 'Embedding model is required',
+            } satisfies EmbeddingWorkerResponse)
+            return
+          }
+          const extractor = await ensureExtractor(model, msg.cacheDir, msg.hfEndpoint)
+          if (msg.type === 'init') {
+            port.postMessage({ id: msg.id, ok: true } satisfies EmbeddingWorkerResponse)
+            return
+          }
+          const texts = Array.isArray(msg.texts) ? msg.texts.map((t) => String(t ?? '')) : []
+          if (texts.length === 0) {
+            port.postMessage({ id: msg.id, ok: true, vectors: [] } satisfies EmbeddingWorkerResponse)
+            return
+          }
+          const pooling = model.toLowerCase().includes('bge') ? 'cls' : 'mean'
+          const vectors: number[][] = []
+          for (let i = 0; i < texts.length; i += EMBED_MICRO_BATCH_SIZE) {
+            const slice = texts.slice(i, i + EMBED_MICRO_BATCH_SIZE)
+            const output = await extractor(slice, { pooling, normalize: true })
+            try {
+              vectors.push(...normalizeVectors(output, slice.length))
+            } finally {
+              output.dispose?.()
+            }
+          }
+          port.postMessage({ id: msg.id, ok: true, vectors } satisfies EmbeddingWorkerResponse)
+        } catch (error) {
           port.postMessage({
             id: msg.id,
             ok: false,
-            error: 'Embedding model is required',
+            error: error instanceof Error ? error.message : String(error),
           } satisfies EmbeddingWorkerResponse)
-          return
         }
-        const extractor = await ensureExtractor(model, msg.cacheDir, msg.hfEndpoint)
-        if (msg.type === 'init') {
-          port.postMessage({ id: msg.id, ok: true } satisfies EmbeddingWorkerResponse)
-          return
-        }
-        const texts = Array.isArray(msg.texts) ? msg.texts.map((t) => String(t ?? '')) : []
-        if (texts.length === 0) {
-          port.postMessage({ id: msg.id, ok: true, vectors: [] } satisfies EmbeddingWorkerResponse)
-          return
-        }
-        const pooling = model.toLowerCase().includes('bge') ? 'cls' : 'mean'
-        const output = await extractor(texts, { pooling, normalize: true })
-        const vectors = normalizeVectors(output, texts.length)
-        port.postMessage({ id: msg.id, ok: true, vectors } satisfies EmbeddingWorkerResponse)
-      } catch (error) {
-        port.postMessage({
-          id: msg.id,
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        } satisfies EmbeddingWorkerResponse)
-      }
-    })()
+      })
   })
 }

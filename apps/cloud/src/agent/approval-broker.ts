@@ -12,9 +12,6 @@ import { randomBytes } from 'node:crypto'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_APPROVAL_TIMEOUT_MS,
-  CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
-  CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
-  CLOUD_TASK_EVENT_CUSTOM_TYPE,
   buildApprovalDetails,
   isMcpToolName,
   sanitizeApprovalText,
@@ -30,11 +27,6 @@ import type { Hub } from '../ws/hub.js'
 const MAX_REASON_LENGTH = 500
 const MIN_TIMEOUT_MS = 1_000
 const MAX_TIMEOUT_MS = 15 * 60_000
-const NON_INTERACTIVE_CUSTOM_TYPES: ReadonlySet<string> = new Set([
-  CLOUD_TASK_EVENT_CUSTOM_TYPE,
-  CLOUD_SCHEDULE_EVENT_CUSTOM_TYPE,
-  CLOUD_SUBAGENT_EVENT_CUSTOM_TYPE,
-])
 
 export interface CloudApprovalDecision {
   action: CloudToolApprovalAction
@@ -226,7 +218,7 @@ export class CloudApprovalBroker {
             : { ...decision, action: effectiveAction }
         if (effectiveAction === 'allow-tool' && !onceOnly) {
           try {
-            this.deps.store.upsertToolApprovalPolicy(toolName, 'allow', this.now())
+            this.deps.store.upsertToolApprovalPolicy(toolName, 'allow', this.now(), info?.serverId)
           } catch (error) {
             this.deps.logger.warn('[cloud] failed to persist tool approval policy:', error)
           }
@@ -305,11 +297,8 @@ export class CloudApprovalBroker {
         if (msg.role === 'user') {
           turnInteractiveOverride = true
           this.deps.onInteractiveTurnChange?.(roleId, true)
-        } else if (
-          msg.role === 'custom' &&
-          typeof msg.customType === 'string' &&
-          NON_INTERACTIVE_CUSTOM_TYPES.has(msg.customType)
-        ) {
+        } else if (msg.role === 'custom') {
+          // 任何 custom 事件唤醒（task-event / schedule-event / subagent-event / companion-proactive 等）均默认按非交互 fail-closed 处理
           turnInteractiveOverride = false
           this.deps.onInteractiveTurnChange?.(roleId, false)
         }

@@ -758,7 +758,12 @@ export function createCloudFileWriteToolsExtension(
 
     const target = targetCheck.target
     const loaded = await readTargetDoc(deps, target)
-    if (pendingHash && pendingHash.targetKey === target.targetKey) {
+    if (options.approvalGuard) {
+      if (!pendingHash || pendingHash.targetKey !== target.targetKey) {
+        return toolError(
+          `Write approval verification failed for ${target.displayLabel} (missing or mismatched approval snapshot). Re-propose the edit so the user can approve the exact target.`
+        )
+      }
       const liveHash = sha256Text(loaded.content)
       if (liveHash !== pendingHash.expectedHash) {
         return toolError(

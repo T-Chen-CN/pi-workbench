@@ -120,6 +120,10 @@ export const DEFAULT_NOTIFICATION_PREFS: Omit<CloudNotificationPrefsRecord, 'upd
 
 const DEFAULT_VAPID_SUBJECT = 'https://cloud.example.com'
 const PUSH_REQUEST_TIMEOUT_MS = 10_000
+const DNS_LOOKUP_TIMEOUT_MS = 3_000
+const DNS_POSITIVE_CACHE_TTL_MS = 60_000
+const PUSH_MAX_CONCURRENCY = 6
+const URGENT_RETRY_DELAYS_MS = [300, 1_000] as const
 const MAX_BODY_CHARS = 120
 const MAX_TITLE_CHARS = 80
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
@@ -283,6 +287,8 @@ export class CloudPushService {
   private cachedVapid: VapidKeys | null = null
   private initVapidPromise: Promise<VapidKeys> | null = null
   private readonly authFailuresBySubId = new Map<string, number>()
+  private readonly dnsCache = new Map<string, { expiresAt: number }>()
+  private readonly activeNotifies = new Set<Promise<unknown>>()
 
   constructor(private readonly deps: CloudPushServiceDeps) {}
 
@@ -294,31 +300,63 @@ export class CloudPushService {
     return this.deps.fetchImpl ?? fetch
   }
 
+  /** 停机等待在途推送请求收尾（带超时防阻塞退出） */
+  async awaitIdle(timeoutMs = 2_000): Promise<void> {
+    if (this.activeNotifies.size === 0) return
+    await Promise.race([
+      Promise.allSettled([...this.activeNotifies]),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  }
+
   /**
    * 投递前解析端点主机名的全部 A/AAAA 记录并逐一核验公网属性，阻断 DNS 重绑定 / 内网域名 SSRF。
    * 仅在生产直连（未注入 fetchImpl）或显式注入 lookupImpl 时执行，避免离线单测依赖外网 DNS。
    */
-  private async verifyEndpointPublicIps(endpoint: string): Promise<boolean> {
-    if (!this.deps.lookupImpl && this.deps.fetchImpl) return true
+  private async verifyEndpointPublicIps(endpoint: string): Promise<'ok' | 'blocked' | 'dns-error'> {
+    if (!this.deps.lookupImpl && this.deps.fetchImpl) return 'ok'
     let parsed: URL
     try {
       parsed = new URL(endpoint)
     } catch {
-      return false
+      return 'blocked'
     }
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
-    if (!host) return false
+    if (!host) return 'blocked'
     if (host.startsWith('[') || host.includes(':') || /^\d+(?:\.\d+){3}$/.test(host)) {
-      return isPublicIpAddress(host)
+      return isPublicIpAddress(host) ? 'ok' : 'blocked'
+    }
+    // 仅在真实生产 DNS 路径启用 60s 正向缓存（注入 lookupImpl 的单测每次实测）
+    if (!this.deps.lookupImpl) {
+      const cached = this.dnsCache.get(host)
+      if (cached && cached.expiresAt > this.now()) {
+        return 'ok'
+      }
     }
     try {
-      const records = this.deps.lookupImpl
-        ? await this.deps.lookupImpl(host)
-        : await dnsLookup(host, { all: true })
-      if (!Array.isArray(records) || records.length === 0) return false
-      return records.every((entry) => isPublicIpAddress(entry.address))
+      const lookupPromise = this.deps.lookupImpl
+        ? this.deps.lookupImpl(host)
+        : dnsLookup(host, { all: true })
+      const records = await Promise.race([
+        lookupPromise,
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('DNS lookup timeout')), DNS_LOOKUP_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+      if (!Array.isArray(records) || records.length === 0) return 'dns-error'
+      const allPublic = records.every((entry) => isPublicIpAddress(entry.address))
+      if (!allPublic) return 'blocked'
+      if (!this.deps.lookupImpl) {
+        if (this.dnsCache.size > 128) this.dnsCache.clear()
+        this.dnsCache.set(host, { expiresAt: this.now() + DNS_POSITIVE_CACHE_TTL_MS })
+      }
+      return 'ok'
     } catch {
-      return false
+      return 'dns-error'
     }
   }
 
@@ -449,6 +487,7 @@ export class CloudPushService {
         createdAt: this.now(),
         lastOkAt: null,
       })
+      this.authFailuresBySubId.delete(saved.id)
       return toSubscriptionView(saved)
     }
 
@@ -469,19 +508,36 @@ export class CloudPushService {
       createdAt: this.now(),
       lastOkAt: null,
     })
+    this.authFailuresBySubId.delete(saved.id)
     return toSubscriptionView(saved)
   }
 
   deleteSubscription(id: string): boolean {
+    this.authFailuresBySubId.delete(id)
     return this.deps.store.deletePushSubscription(id)
   }
 
   deleteSubscriptionByEndpoint(endpoint: string): boolean {
+    const existing = this.deps.store.listPushSubscriptions().find((s) => s.endpoint === endpoint)
+    if (existing) this.authFailuresBySubId.delete(existing.id)
     return this.deps.store.deletePushSubscriptionByEndpoint(endpoint)
   }
 
   /** 向所有匹配的已订阅客户端分发推送通知（受开关与免打扰时段控制） */
   async notify(
+    payload: CloudNotificationPayload,
+    options: { ignorePrefs?: boolean; subscriptionId?: string } = {}
+  ): Promise<NotificationDeliveryResult> {
+    const task = this.notifyInternal(payload, options)
+    this.activeNotifies.add(task)
+    const cleanup = () => {
+      this.activeNotifies.delete(task)
+    }
+    void task.then(cleanup, cleanup)
+    return task
+  }
+
+  private async notifyInternal(
     payload: CloudNotificationPayload,
     options: { ignorePrefs?: boolean; subscriptionId?: string } = {}
   ): Promise<NotificationDeliveryResult> {
@@ -535,44 +591,60 @@ export class CloudPushService {
     let delivered = 0
     let removed = 0
     const errors: Array<{ id: string; status?: number; message: string }> = []
+    const retryDelays = payload.urgent ? URGENT_RETRY_DELAYS_MS : []
 
-    await Promise.all(
-      targets.map(async (sub) => {
-        if (
-          !isAllowedWebPushEndpoint(sub.endpoint) ||
-          !sub.p256dh ||
-          !sub.auth ||
-          !isValidWebPushKeys(sub.p256dh, sub.auth)
-        ) {
-          errors.push({ id: sub.id, message: 'Invalid subscription endpoint or keys' })
-          return
-        }
-        if (!(await this.verifyEndpointPublicIps(sub.endpoint))) {
-          errors.push({ id: sub.id, message: 'Push endpoint resolved to a non-public address' })
-          this.deps.logger.warn(`[cloud] blocked Web Push delivery to non-public DNS target for ${sub.id}`)
-          return
-        }
-        const target: WebPushTarget = {
-          endpoint: sub.endpoint,
-          expirationTime: null,
-          keys: {
-            p256dh: sub.p256dh,
-            auth: sub.auth,
-          },
-        }
-        try {
-          const built = await buildPushPayload(
-            {
-              data: wireData,
-              options: {
-                ttl,
-                urgency,
-                ...(payload.tag ? { topic: payload.tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) } : {}),
-              },
+    const deliverOne = async (sub: CloudPushSubscriptionRecord): Promise<void> => {
+      if (
+        !isAllowedWebPushEndpoint(sub.endpoint) ||
+        !sub.p256dh ||
+        !sub.auth ||
+        !isValidWebPushKeys(sub.p256dh, sub.auth)
+      ) {
+        errors.push({ id: sub.id, message: 'Invalid subscription endpoint or keys' })
+        return
+      }
+      const dnsState = await this.verifyEndpointPublicIps(sub.endpoint)
+      if (dnsState === 'blocked') {
+        errors.push({ id: sub.id, message: 'Push endpoint resolved to a non-public address' })
+        this.deps.logger.warn(`[cloud] blocked Web Push delivery to non-public DNS target for ${sub.id}`)
+        return
+      }
+      if (dnsState === 'dns-error') {
+        errors.push({ id: sub.id, message: 'Push endpoint DNS lookup failed' })
+        this.deps.logger.warn(`[cloud] Web Push DNS lookup failed for ${sub.id}`)
+        return
+      }
+      const target: WebPushTarget = {
+        endpoint: sub.endpoint,
+        expirationTime: null,
+        keys: {
+          p256dh: sub.p256dh,
+          auth: sub.auth,
+        },
+      }
+      let built: Awaited<ReturnType<typeof buildPushPayload>>
+      try {
+        built = await buildPushPayload(
+          {
+            data: wireData,
+            options: {
+              ttl,
+              urgency,
+              ...(payload.tag ? { topic: payload.tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) } : {}),
             },
-            target,
-            vapid
-          )
+          },
+          target,
+          vapid
+        )
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        errors.push({ id: sub.id, message: 'Push delivery failed' })
+        this.deps.logger.warn(`[cloud] Web Push payload build failed for ${sub.id}: ${message}`)
+        return
+      }
+
+      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+        try {
           const res = await this.fetchFn(sub.endpoint, {
             method: built.method,
             headers: built.headers,
@@ -616,15 +688,44 @@ export class CloudPushService {
             errors.push({ id: sub.id, status: res.status, message: `Push service returned HTTP ${res.status}` })
             return
           }
+          const isRetryable = res.status === 429 || (res.status >= 500 && res.status <= 599)
+          if (isRetryable && attempt < retryDelays.length) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, retryDelays[attempt]!)
+              t.unref?.()
+            })
+            continue
+          }
           if (isStandardWebPushErrorStatus(res.status)) {
             errors.push({ id: sub.id, status: res.status, message: `Push service returned HTTP ${res.status}` })
           } else {
             errors.push({ id: sub.id, message: 'Push delivery rejected by endpoint' })
           }
+          return
         } catch (error) {
+          if (attempt < retryDelays.length) {
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, retryDelays[attempt]!)
+              t.unref?.()
+            })
+            continue
+          }
           const message = error instanceof Error ? error.message : String(error)
           errors.push({ id: sub.id, message: 'Push delivery failed' })
           this.deps.logger.warn(`[cloud] Web Push delivery failed for ${sub.id}: ${message}`)
+          return
+        }
+      }
+    }
+
+    // 限流并发池（上限 6），防止多订阅突发推送压垮 VPS 出口连接池
+    const workerCount = Math.min(PUSH_MAX_CONCURRENCY, targets.length)
+    let cursor = 0
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < targets.length) {
+          const next = targets[cursor++]
+          if (next) await deliverOne(next)
         }
       })
     )

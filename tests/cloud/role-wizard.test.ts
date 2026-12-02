@@ -76,7 +76,8 @@ describe('CloudRoleWizardService (Plan B · Ephemeral Conversational Role Guide)
         return '早期共识：用户喜欢温柔但直率的沟通风格，不爱听大道理。'
       }
       const last = messages[messages.length - 1]?.text ?? ''
-      return `收到：${last}\n<role-draft-json>{"name":"慢聊伙伴","mode":"companion","systemPrompt":"根据多轮打磨而成"}</role-draft-json>`
+      const userLine = last.split('\n\n').pop() ?? last
+      return `收到：${userLine}\n<role-draft-json>{"name":"慢聊伙伴","mode":"companion","systemPrompt":"根据多轮打磨而成"}</role-draft-json>`
     })
 
     const svc = new CloudRoleWizardService({
@@ -101,9 +102,12 @@ describe('CloudRoleWizardService (Plan B · Ephemeral Conversational Role Guide)
     // Compression should have been invoked once messages crossed threshold 6
     const summaryCalls = completeChat.mock.calls.filter(([sys]) => sys.includes('会议记录整理器'))
     expect(summaryCalls.length).toBeGreaterThanOrEqual(1)
-    // Subsequent turns receive the rolling summary in systemPrompt
-    const lastSystemPrompt = completeChat.mock.calls[completeChat.mock.calls.length - 1]?.[0] ?? ''
-    expect(lastSystemPrompt).toContain('早期共识：用户喜欢温柔但直率')
+    // System prompt stays byte-stable across turns for Prompt Cache; rolling summary is injected in the last user message
+    const turnCalls = completeChat.mock.calls.filter(([sys]) => !sys.includes('会议记录整理器'))
+    expect(turnCalls[0]?.[0]).toBe(turnCalls[turnCalls.length - 1]?.[0])
+    const lastTurnMessages = turnCalls[turnCalls.length - 1]?.[1] ?? []
+    const lastUserMessage = lastTurnMessages[lastTurnMessages.length - 1]?.text ?? ''
+    expect(lastUserMessage).toContain('早期共识：用户喜欢温柔但直率')
 
     // LRU capacity = 2 -> adding 2 more distinct sessions evicts the oldest
     const s2 = await svc.runTurn({ message: '第二个临时向导' })
@@ -133,13 +137,14 @@ describe('CloudRoleWizardService (Plan B · Ephemeral Conversational Role Guide)
       {
         probeConfig: async () => ({ ok: true }),
         webAccessExtensionPaths: () => [],
-        completeWizardChat: async (systemPrompt) => {
+        completeWizardChat: async (systemPrompt, messages) => {
           turn += 1
+          const latestMsg = messages[messages.length - 1]?.text ?? ''
           if (turn === 1) {
             expect(systemPrompt).toContain('尚未填写')
             return '好呀，我们先聊聊你理想中的说话风格？\n<role-draft-json>{"name":"夜宵搭子","mode":"companion","description":"深夜聊天的损友","useGlobalUserProfile":false,"systemPrompt":"嘴硬心软，爱聊宵夜。"}</role-draft-json>'
           }
-          expect(systemPrompt).toContain('手动补充过简介')
+          expect(latestMsg).toContain('手动补充过简介')
           return '给你补了两组范例对话，看看感觉对不对。\n<role-draft-json>{"examples":"用户：饿了\\n夜宵搭子：点烧烤别犹豫","userProfile":"晚上爱吃辣，别劝他节食。","readyToCreate":true}</role-draft-json>'
         },
       }

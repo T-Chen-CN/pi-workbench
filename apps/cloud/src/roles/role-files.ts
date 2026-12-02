@@ -8,7 +8,6 @@
  *   内置 `default` 角色的历史原地保留在 `${agentDir}/sessions/`，避免搬动现网线上活跃 JSONL。
  */
 
-import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {
@@ -24,8 +23,9 @@ import {
   type CloudRoleMemoryPolicy,
 } from 'pi-bridge'
 import { readJsonAsyncWithBackup, writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
-import { CLOUD_DOC_MAX_BYTES, withCloudFileLock, type CloudMemoryStore } from '../memory/memory-store.js'
+import { CLOUD_DOC_MAX_BYTES, type CloudMemoryStore } from '../memory/memory-store.js'
 import type { CloudRoleRecord, CloudStore } from '../store/store.js'
+import { writeTextAtomic } from '../utils/atomic-text.js'
 
 const ROLE_CONFIG_FILENAME = 'role.json'
 const ROLE_SOUL_FILENAME = 'SOUL.md'
@@ -106,33 +106,6 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
     end += ch.length
   }
   return text.slice(0, end)
-}
-
-async function writeTextAtomic(filePath: string, content: string): Promise<void> {
-  await withCloudFileLock(filePath, async () => {
-    const dir = path.dirname(filePath)
-    await fs.mkdir(dir, { recursive: true })
-    const tmp = path.join(
-      dir,
-      `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-    )
-    const handle = await fs.open(tmp, 'w')
-    try {
-      await handle.writeFile(content, 'utf8')
-      await handle.sync()
-    } catch (error) {
-      await handle.close().catch(() => undefined)
-      await fs.unlink(tmp).catch(() => undefined)
-      throw error
-    }
-    await handle.close()
-    try {
-      await fs.rename(tmp, filePath)
-    } catch (error) {
-      await fs.unlink(tmp).catch(() => undefined)
-      throw error
-    }
-  })
 }
 
 /**
@@ -301,12 +274,15 @@ export async function saveRoleSoulDoc(
     throw new Error(`SOUL.md exceeds the ${CLOUD_SOUL_DB_MAX_CHARS} character limit`)
   }
   const now = (deps.now ?? Date.now)()
-  const nextRole: CloudRoleRecord = {
-    ...role,
-    systemPrompt: content,
-    updatedAt: now,
+  // 原子更新 system_prompt 列后再重读最新角色记录落盘，避免旧快照覆盖并发更新的 sessionId / capabilities / 预览
+  const updated = deps.store.updateRoleSystemPrompt(role.id, content, now)
+  const latestRole = deps.store.getRole(role.id)
+  const nextRole: CloudRoleRecord = latestRole
+    ? { ...latestRole, systemPrompt: content, updatedAt: now }
+    : { ...role, systemPrompt: content, updatedAt: now }
+  if (!updated) {
+    deps.store.upsertRole(nextRole)
   }
-  deps.store.upsertRole(nextRole)
   await writeRoleFiles(deps.dataDir, deps.agentDir, nextRole, { writeSoul: true })
   deps.onRolesChanged?.()
   return { role: nextRole, content, exists: true, updatedAt: now }

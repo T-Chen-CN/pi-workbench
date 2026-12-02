@@ -22,6 +22,7 @@ import type { Hub } from '../ws/hub.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 import {
   CLOUD_MEMORY_KINDS,
+  type CloudMemoryItem,
   type CloudMemoryKind,
   type CloudMemoryStore,
 } from '../memory/memory-store.js'
@@ -32,6 +33,7 @@ import {
 } from '../scheduler/scheduler.js'
 import type { CloudKnowledgeService } from '../knowledge/knowledge-service.js'
 import type { CloudSubagentRunner } from '../subagent/runner.js'
+import { normalizeMemoryDedupKey } from '../utils/text-normalize.js'
 
 export interface CloudToolsDeps {
   store: CloudStore
@@ -358,17 +360,12 @@ function repoOrEmpty(repos: string[]): string {
   return repos.length ? repos.join('\n') : '  (no git repository)'
 }
 
-function normalizeMemoryDedupKey(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[\s"'`.,，。!！?？:：;；\-—_/\\()（）[\]【】]+/g, '')
-    .trim()
-}
-
 export interface CloudMemoryToolsOptions {
   now?: () => number
   /** 可选语义检索打分器（接入 CloudEmbeddingService.scoreMemoriesForQuery） */
   scoreQuery?: (query: string) => Promise<ReadonlyMap<string, number> | undefined>
+  /** Agent 主动调用 remember 写入新记忆后的回调（触发后台增量向量索引） */
+  onMemorySaved?: (item: CloudMemoryItem) => void
   /** 当前会话角色上下文（用于分层记忆可见域与写入作用域判定） */
   getRoleContext?: () => {
     roleId: string
@@ -507,6 +504,7 @@ export function createCloudMemoryToolsExtension(
           ...(params?.salience !== undefined ? { salience: params.salience } : {}),
           now: options.now?.(),
         })
+        options.onMemorySaved?.(item)
         const scopeLabel = item.roleId ? `role:${item.roleId}` : 'global'
         return toolText(`Saved memory ${item.id} (${item.kind}, ${scopeLabel}): ${item.content}`)
       },

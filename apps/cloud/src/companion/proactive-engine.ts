@@ -25,6 +25,7 @@ import {
   sanitizeNotificationText,
   type CloudPushService,
 } from '../notifications/push-service.js'
+import { startOfLocalDayUtcMs } from '../scheduler/scheduler.js'
 import type {
   CloudProactiveLogStatus,
   CloudRoleRecord,
@@ -58,28 +59,9 @@ export interface CloudProactiveEngineDeps {
   }
 }
 
-/** 计算指定时区当日 00:00:00 的 UTC 毫秒时间戳（近似精确到分钟，足够用于单日配额边界） */
+/** 计算指定时区当日 00:00:00 的精确 UTC 毫秒时间戳（DST 切换日安全，复用于单日配额边界） */
 export function startOfLocalDayMs(nowMs: number, timezone = 'Asia/Shanghai'): number {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hourCycle: 'h23',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-    }).formatToParts(new Date(nowMs))
-    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0)
-    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0)
-    const s = Number(parts.find((p) => p.type === 'second')?.value ?? 0)
-    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) {
-      const elapsedTodayMs = ((h * 60 + m) * 60 + s) * 1000
-      return Math.max(0, nowMs - elapsedTodayMs)
-    }
-  } catch {
-    // fallback to UTC day start
-  }
-  const d = new Date(nowMs)
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+  return startOfLocalDayUtcMs(nowMs, timezone)
 }
 
 const PROACTIVE_DECIDER_PROMPT = [
@@ -122,7 +104,9 @@ export class CloudProactiveEngine {
   private timer: ReturnType<typeof setInterval> | null = null
   private running = false
   private stopped = false
-  private activePromise: Promise<void> | null = null
+  private readonly inFlightRoles = new Set<string>()
+  private readonly activePromises = new Set<Promise<unknown>>()
+  private readonly followedMilestones = new Map<string, string>()
 
   constructor(private readonly deps: CloudProactiveEngineDeps) {}
 
@@ -147,10 +131,19 @@ export class CloudProactiveEngine {
     }
   }
 
+  private trackPromise<T>(p: Promise<T>): Promise<T> {
+    this.activePromises.add(p)
+    const cleanup = () => {
+      this.activePromises.delete(p)
+    }
+    void p.then(cleanup, cleanup)
+    return p
+  }
+
   async awaitIdle(timeoutMs = 3_000): Promise<void> {
-    if (!this.activePromise) return
+    if (this.activePromises.size === 0) return
     await Promise.race([
-      this.activePromise.catch(() => undefined),
+      Promise.allSettled([...this.activePromises]),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, timeoutMs)
         t.unref?.()
@@ -163,34 +156,40 @@ export class CloudProactiveEngine {
     if (!this.deps.isAgentReady()) return []
     this.running = true
     const results: ProactiveEvaluationOutcome[] = []
-    const task = (async () => {
-      try {
-        const nowMs = overrideNowMs ?? this.now()
-        const roles = this.deps.store
-          .listRoles({ includeArchived: false })
-          .filter(
-            (role) =>
-              isCompanionModeConfig(role.companionConfig) &&
-              role.companionConfig?.proactive.level !== 'off'
-          )
-        for (const role of roles) {
-          if (this.stopped) break
-          const outcome = await this.evaluateRoleInternal(role, nowMs)
-          results.push(outcome)
+    const task = this.trackPromise(
+      (async () => {
+        try {
+          const roles = this.deps.store
+            .listRoles({ includeArchived: false })
+            .filter(
+              (role) =>
+                isCompanionModeConfig(role.companionConfig) &&
+                role.companionConfig?.proactive.level !== 'off'
+            )
+          for (const role of roles) {
+            if (this.stopped) break
+            const roleNowMs = overrideNowMs ?? this.now()
+            const outcome = await this.evaluateRoleWithLock(role, roleNowMs)
+            results.push(outcome)
+          }
+        } catch (error) {
+          this.deps.logger.warn('[cloud] proactive heartbeat tick failed:', error)
+        } finally {
+          this.running = false
         }
-      } catch (error) {
-        this.deps.logger.warn('[cloud] proactive heartbeat tick failed:', error)
-      } finally {
-        this.running = false
-        this.activePromise = null
-      }
-    })()
-    this.activePromise = task
+      })()
+    )
     await task
     return results
   }
 
   async evaluateRole(roleId: string, overrideNowMs?: number): Promise<ProactiveEvaluationOutcome> {
+    if (this.stopped) {
+      return { roleId, status: 'skipped', trigger: null, reason: 'Proactive engine is stopped' }
+    }
+    if (!this.deps.isAgentReady()) {
+      return { roleId, status: 'skipped', trigger: null, reason: 'Cloud agent is not ready' }
+    }
     const nowMs = overrideNowMs ?? this.now()
     const role = this.deps.store.getRole(roleId)
     if (!role || role.archived) {
@@ -199,7 +198,28 @@ export class CloudProactiveEngine {
     if (!isCompanionModeConfig(role.companionConfig) || role.companionConfig?.proactive.level === 'off') {
       return { roleId, status: 'skipped', trigger: null, reason: 'Proactive check-in is disabled for this role' }
     }
-    return this.evaluateRoleInternal(role, nowMs)
+    return this.trackPromise(this.evaluateRoleWithLock(role, nowMs))
+  }
+
+  /** 按 roleId 互斥加锁，防止定时心跳与手动触发并发评估同一角色导致双重触达 */
+  private async evaluateRoleWithLock(
+    role: CloudRoleRecord,
+    nowMs: number
+  ): Promise<ProactiveEvaluationOutcome> {
+    if (this.inFlightRoles.has(role.id)) {
+      return {
+        roleId: role.id,
+        status: 'suppressed_cooldown',
+        trigger: null,
+        reason: 'Proactive evaluation is already running for this role',
+      }
+    }
+    this.inFlightRoles.add(role.id)
+    try {
+      return await this.evaluateRoleInternal(role, nowMs)
+    } finally {
+      this.inFlightRoles.delete(role.id)
+    }
   }
 
   private recordLog(outcome: ProactiveEvaluationOutcome, nowMs: number): ProactiveEvaluationOutcome {
@@ -307,7 +327,7 @@ export class CloudProactiveEngine {
       )
     }
 
-    // 收集候选触发源（未跟进的 openThreads 与 ±24h 内的里程碑记忆）
+    // 收集候选触发源（未跟进的 openThreads 与 ±24h 内未于今日跟进过的里程碑记忆）
     const livingState = this.deps.store.getRoleLivingState(role.id)
     const openThreads = (livingState?.openThreads ?? []).filter((t) => !t.followedUpAt)
     const memScope =
@@ -321,6 +341,9 @@ export class CloudProactiveEngine {
       .listMemories({ scope: memScope, roleId: role.id })
       .filter((item) => {
         if (item.kind !== 'milestone' || typeof item.eventAt !== 'number' || item.eventAt <= 0) {
+          return false
+        }
+        if (this.followedMilestones.get(`${role.id}:${item.id}`) === todayKey) {
           return false
         }
         if (formatDateKeyInTimezone(item.eventAt, timezone) === todayKey) return true
@@ -354,7 +377,7 @@ export class CloudProactiveEngine {
         ? `Unfollowed open threads:\n${openThreads.map((t) => `- [id=${t.id}] ${escapeUntrustedXmlTags(t.topic)}${t.note ? ` (${escapeUntrustedXmlTags(t.note)})` : ''}`).join('\n')}`
         : 'Unfollowed open threads: (none)',
       milestones.length > 0
-        ? `Nearby milestones:\n${milestones.map((m) => `- ${escapeUntrustedXmlTags(m.content)} (${formatDateKeyInTimezone(m.eventAt!, timezone)})`).join('\n')}`
+        ? `Nearby milestones:\n${milestones.map((m) => `- [id=${m.id}] ${escapeUntrustedXmlTags(m.content)} (${formatDateKeyInTimezone(m.eventAt!, timezone)})`).join('\n')}`
         : 'Nearby milestones: (none)',
       `</context-${nonce}>`,
     ]
@@ -412,6 +435,40 @@ export class CloudProactiveEngine {
         ? parsed.reason.trim().slice(0, 200)
         : `Triggered by ${trigger}`
 
+    // LLM 判定耗时后二次复核护栏（防免打扰刚好跨点或用户在判定期间刚发消息）
+    if (this.stopped) {
+      return { roleId: role.id, status: 'skipped', trigger: null, reason: 'Proactive engine stopped before delivery' }
+    }
+    const postCheckNow = Math.max(nowMs, this.now())
+    const freshPrefs = normalizeNotificationPrefs(this.deps.store.getNotificationPrefs(), postCheckNow)
+    if (isWithinQuietHours(freshPrefs, postCheckNow)) {
+      return this.recordLog(
+        {
+          roleId: role.id,
+          status: 'suppressed_quiet',
+          trigger: null,
+          reason: 'Entered quiet hours before proactive delivery',
+        },
+        postCheckNow
+      )
+    }
+    const latestSession = this.deps.sessionPool.getIfLoaded(role.id)
+    const latestUserMsgAt = Math.max(
+      latestSession?.getLastUserMessageAt() ?? 0,
+      this.deps.store.getRoleLastUserMessageAt(role.id) ?? 0
+    )
+    if (latestSession?.isBusy() || latestSession?.hasPendingEvents() || latestUserMsgAt > lastUserMsgAt) {
+      return this.recordLog(
+        {
+          roleId: role.id,
+          status: 'suppressed_cooldown',
+          trigger: null,
+          reason: 'User interacted or session became busy during proactive evaluation',
+        },
+        postCheckNow
+      )
+    }
+
     const opened = await this.deps.sessionPool.ensureOpen(role.id)
     if (!opened.ok) {
       return this.recordLog(
@@ -438,22 +495,35 @@ export class CloudProactiveEngine {
       )
     }
 
-    // 若命中具体 openThread，标记 followedUpAt 避免重复追问同一件事
+    // 若命中具体 openThread，在最新 livingState 上标记 followedUpAt（保留原 updatedAt，避免误触发静默日记/梦境）
     const matchedThreadId =
       typeof parsed.threadId === 'string' && parsed.threadId.trim()
         ? parsed.threadId.trim()
         : trigger === 'open_thread'
           ? openThreads[0]?.id
           : undefined
-    if (livingState && matchedThreadId) {
-      const updatedThreads = livingState.openThreads.map((t) =>
-        t.id === matchedThreadId ? { ...t, followedUpAt: nowMs } : t
-      )
-      this.deps.store.upsertRoleLivingState({
-        ...livingState,
-        openThreads: updatedThreads,
-        updatedAt: nowMs,
-      })
+    if (matchedThreadId) {
+      const latestLiving = this.deps.store.getRoleLivingState(role.id) ?? livingState
+      if (latestLiving) {
+        const updatedThreads = latestLiving.openThreads.map((t) =>
+          t.id === matchedThreadId ? { ...t, followedUpAt: nowMs } : t
+        )
+        this.deps.store.upsertRoleLivingState({
+          ...latestLiving,
+          openThreads: updatedThreads,
+          updatedAt: latestLiving.updatedAt,
+        })
+      }
+    }
+    if (trigger === 'milestone' && milestones.length > 0) {
+      const matchedMilestone =
+        typeof parsed.threadId === 'string'
+          ? milestones.find((m) => m.id === parsed.threadId) ?? milestones[0]
+          : milestones[0]
+      if (matchedMilestone) {
+        if (this.followedMilestones.size > 200) this.followedMilestones.clear()
+        this.followedMilestones.set(`${role.id}:${matchedMilestone.id}`, todayKey)
+      }
     }
 
     const preview = sanitizeNotificationText(hint, 120)
@@ -468,12 +538,12 @@ export class CloudProactiveEngine {
       nowMs
     )
 
-    // 推送通知严格受 companionCheckin 开关与免打扰约束（绝不传 urgent）
+    // 锁屏隐私：推送正文仅使用泛化提示（不透出内部 judge hint），详细原因保存在应用内审计日志
     void this.deps.pushService
       .notify({
         category: 'companionCheckin',
         title: role.name,
-        body: preview || '发来了一条消息',
+        body: `${role.name} 发来了一条消息`,
         url: `/?role=${encodeURIComponent(role.id)}`,
         tag: `companion-${role.id}`,
       })

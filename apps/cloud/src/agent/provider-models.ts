@@ -182,8 +182,9 @@ export async function probeProviderKey(
     return { ok: false, reason: 'API Key 包含非法字符，请检查是否误粘贴了空格或换行' }
   }
 
-  const { models } = await effectiveProviderModels(input.providerId, input.modelsStore)
-  const model = models.find((item) => typeof item.baseUrl === 'string' && item.baseUrl)
+  // 仅信任内置白名单目录的 baseUrl（防止可变 models-store.json 篡改探测目标导致 API Key 外泄）
+  const builtin = builtinCatalogModels(input.providerId)
+  const model = builtin.find((item) => typeof item.baseUrl === 'string' && item.baseUrl)
   const baseUrl = model?.baseUrl?.replace(/\/+$/, '')
   if (!baseUrl) return { ok: true, warning: 'catalog 里没有 baseUrl，跳过探测' }
 
@@ -192,11 +193,16 @@ export async function probeProviderKey(
   try {
     response = await fetch(request.url, {
       headers: request.headers,
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { ok: true, warning: `探测未完成（${message.slice(0, 120)}），按可用处理` }
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined)
+    return { ok: true, warning: `探测收到重定向（HTTP ${response.status}），已拒绝跟随以保护凭据` }
   }
 
   if (response.ok) {

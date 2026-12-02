@@ -29,11 +29,7 @@ import {
   resolveCloudReadAccess,
   type CloudReadGuardDeps,
 } from '../../apps/cloud/src/agent/read-guard'
-import {
-  CloudBashRuntime,
-  buildScrubbedCloudBashEnv,
-  createCloudBashToolExtension,
-} from '../../apps/cloud/src/agent/bash-tool'
+import { sanitizeAgentShellEnv } from '../../pi-bridge/src/agent-runtime-types'
 import {
   compileRoleSubagentPolicy,
   compileRoleToolPolicy,
@@ -463,40 +459,33 @@ describe('Per-role disabledSkillIds, Companion Skill prompt injection, and Sub-A
   })
 })
 
-describe('Controlled Cloud Bash & Sub-Agent Bash/Skill Inheritance', () => {
-  it('scrubs PI_CLOUD_* and secrets from env, runs inside workspaceDir, redacts output, and respects companion default bash=false', async () => {
+describe('SDK Built-in Bash Role Availability & Sub-Agent Bash/Skill Inheritance', () => {
+  it('controls SDK bash tool availability purely by role capabilities.bash and scrubs sensitive env vars in pi-bridge', async () => {
     const dir = await makeTempDir('pi-cloud-bash-')
-    const workspaceDir = path.join(dir, 'workspace')
-    const userSkillsDir = path.join(dir, 'skills')
-    await fs.mkdir(workspaceDir, { recursive: true })
-    await fs.mkdir(userSkillsDir, { recursive: true })
 
-    // 1. Env scrubber unit test
-    const scrubbed = buildScrubbedCloudBashEnv({
-      workspaceDir,
-      userSkillsDir,
-      sourceEnv: {
-        PATH: process.env.PATH,
-        PI_CLOUD_ENC_KEY: 'super-secret-enc-key',
-        PI_CLOUD_COOKIE_SECRET: 'super-secret-cookie',
-        OPENAI_API_KEY: 'sk-live-secret-12345678901234567890',
-        DEEPSEEK_API_KEY: 'sk-ds-secret',
-        HTTPS_PROXY: 'http://user:pass@proxy.internal:8080',
-        HTTP_PROXY: 'http://proxy.safe:8080',
-        LANG: 'en_US.UTF-8',
-      },
+    // 1. pi-bridge 通用敏感环境变量清洗（SDK bash 的 spawnHook 复用）
+    const scrubbed = sanitizeAgentShellEnv({
+      PATH: process.env.PATH,
+      PI_CLOUD_ENC_KEY: 'super-secret-enc-key',
+      PI_CLOUD_COOKIE_SECRET: 'super-secret-cookie',
+      PI_WORKBENCH_WEB_SEARCH_KEY_TAVILY: 'tvly-secret',
+      OPENAI_API_KEY: 'sk-live-secret-12345678901234567890',
+      DEEPSEEK_API_KEY: 'sk-ds-secret',
+      LANG: 'en_US.UTF-8',
     })
     expect(scrubbed.PI_CLOUD_ENC_KEY).toBeUndefined()
     expect(scrubbed.PI_CLOUD_COOKIE_SECRET).toBeUndefined()
+    expect(scrubbed.PI_WORKBENCH_WEB_SEARCH_KEY_TAVILY).toBeUndefined()
     expect(scrubbed.OPENAI_API_KEY).toBeUndefined()
     expect(scrubbed.DEEPSEEK_API_KEY).toBeUndefined()
-    expect(scrubbed.HTTPS_PROXY).toBeUndefined() // credentialed proxy stripped
-    expect(scrubbed.HTTP_PROXY).toBe('http://proxy.safe:8080') // safe proxy preserved
-    expect(scrubbed.HOME).toBe(workspaceDir)
-    expect(scrubbed.PI_CLOUD_WORKSPACE_DIR).toBe(workspaceDir)
+    expect(scrubbed.LANG).toBe('en_US.UTF-8')
 
-    // 2. Real execution + redaction + role capability gate
+    // 2. 角色能力开关决定 toolAllowlist 是否包含 SDK 原生 bash（助理默认开，陪伴默认关，均可按角色切换）
     const store = await CloudStore.open(dir)
+    const defaultRole = store.getRole(CLOUD_DEFAULT_ROLE_ID)!
+    expect(defaultRole.capabilities.bash).toBe(true)
+    expect(compileRoleToolPolicy(defaultRole).toolAllowlist).toContain('bash')
+
     const companionRole = makeRole({
       id: 'role-comp',
       slug: 'comp',
@@ -507,59 +496,25 @@ describe('Controlled Cloud Bash & Sub-Agent Bash/Skill Inheritance', () => {
     expect(companionRole.capabilities.bash).toBe(false)
     expect(compileRoleToolPolicy(companionRole).toolAllowlist).not.toContain('bash')
 
-    const runtime = new CloudBashRuntime({ workspaceDir, userSkillsDir })
-
-    let registeredExec:
-      | ((
-          toolCallId: string,
-          params: { command: string; timeout?: number },
-          signal?: AbortSignal
-        ) => Promise<{
-          content: Array<{ type: string; text: string }>
-          isError?: boolean
-          details?: Record<string, unknown>
-        }>)
-      | null = null
-
-    // Companion role execution blocked dynamically
-    createCloudBashToolExtension({ store, runtime }, { roleId: companionRole.id })({
-      registerTool: (tool: { execute: typeof registeredExec }) => {
-        registeredExec = tool.execute
-      },
-    } as never)
-    expect(registeredExec).not.toBeNull()
-    const compBlocked = await registeredExec!('tc-1', { command: 'echo hi' })
-    expect(compBlocked.isError).toBe(true)
-    expect(compBlocked.content[0]?.text).toContain('disabled')
-
-    // Default assistant role executes inside workspaceDir with redacted output
-    registeredExec = null
-    createCloudBashToolExtension({ store, runtime }, { roleId: CLOUD_DEFAULT_ROLE_ID })({
-      registerTool: (tool: { execute: typeof registeredExec }) => {
-        registeredExec = tool.execute
-      },
-    } as never)
-    const okRes = await registeredExec!('tc-2', {
-      command: `node -e "console.log(process.cwd()); console.log('env=' + String(process.env.PI_CLOUD_ENC_KEY)); console.log('sk-1234567890abcdefghijklmnop')"`,
+    const companionWithBash = makeRole({
+      id: 'role-comp-bash',
+      slug: 'comp-bash',
+      name: '可跑脚本陪伴',
+      companionConfig: normalizeCloudRoleCompanionConfig({ mode: 'companion' }),
+      capabilities: { bash: true },
     })
-    const outText = okRes.content[0]?.text ?? ''
-    expect(okRes.isError).not.toBe(true)
-    expect(outText.toLowerCase()).toContain(path.basename(workspaceDir).toLowerCase())
-    expect(outText).toContain('env=undefined')
-    expect(outText).not.toContain('sk-1234567890abcdefghijklmnop')
+    expect(companionWithBash.capabilities.bash).toBe(true)
+    expect(compileRoleToolPolicy(companionWithBash).toolAllowlist).toContain('bash')
 
-    // AbortSignal terminates sleeping child cleanly
-    const abortCtrl = new AbortController()
-    const runPromise = registeredExec!(
-      'tc-3',
-      { command: 'node -e "setTimeout(() => {}, 10000)"', timeout: 10 },
-      abortCtrl.signal
-    )
-    setTimeout(() => abortCtrl.abort(), 150)
-    const aborted = await runPromise
-    expect(aborted.isError).toBe(true)
+    const assistantNoBash = makeRole({
+      id: 'role-asst-nobash',
+      slug: 'asst-nobash',
+      name: '禁命令助理',
+      capabilities: { bash: false },
+    })
+    expect(assistantNoBash.capabilities.bash).toBe(false)
+    expect(compileRoleToolPolicy(assistantNoBash).toolAllowlist).not.toContain('bash')
 
-    runtime.dispose()
     store.close()
   })
 

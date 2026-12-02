@@ -43,7 +43,9 @@ export function verifySessionCookie(
   expectedSessionVersion?: number
 ): SessionPayload | null {
   if (!value) return null
-  const [body, signature] = value.split('.')
+  const parts = value.split('.')
+  if (parts.length !== 2) return null
+  const [body, signature] = parts
   if (!body || !signature) return null
   const expected = sign(secret, body)
   const received = Buffer.from(signature)

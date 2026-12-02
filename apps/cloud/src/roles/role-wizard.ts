@@ -279,22 +279,12 @@ export function extractWizardDraftFromReply(rawReply: string): {
   return { reply: visible, draftPatch }
 }
 
+/** 保持静态系统提示跨轮字节稳定（利于 Prompt Cache 命中）；易变草稿快照与滚动摘要改由本轮末条消息动态注入 */
 function buildWizardSystemPrompt(options: {
   language: 'zh' | 'en'
   hasGlobalUserProfile: boolean
-  currentDraft: CloudRoleWizardDraft
-  rollingSummary: string
 }): string {
   const isEn = options.language === 'en'
-  const draftJson =
-    Object.keys(options.currentDraft).length > 0
-      ? JSON.stringify(options.currentDraft, null, 2)
-      : '{}'
-  const summaryBlock = options.rollingSummary.trim()
-    ? isEn
-      ? `\n\n## Earlier Decisions Summary\n${options.rollingSummary.trim()}`
-      : `\n\n## 较早轮次共识摘要\n${options.rollingSummary.trim()}`
-    : ''
 
   if (isEn) {
     return [
@@ -317,9 +307,6 @@ function buildWizardSystemPrompt(options: {
       '- Only include fields that are known or updated; omit unchanged fields if you prefer, or provide the full clean text for updated long fields (systemPrompt / userProfile / examples).',
       '- Valid avatars: sparkles, code, book-open, calendar, pen-tool, compass, briefcase, heart, cpu, shield, globe, layers.',
       '- If this turn is purely a quick chat/test exchange with no draft changes, omit the <role-draft-json> block.',
-      '',
-      `## Current Draft Snapshot\n${draftJson}`,
-      summaryBlock,
     ].join('\n')
   }
 
@@ -342,14 +329,35 @@ function buildWizardSystemPrompt(options: {
     '- 只填本轮新确定或更新的字段即可；更新 `systemPrompt` / `userProfile` / `examples` 时请给出完整的最新文本（不要写“同上”）。',
     '- 允许的 avatar：sparkles, code, book-open, calendar, pen-tool, compass, briefcase, heart, cpu, shield, globe, layers。',
     '- 若本轮纯属试聊或闲聊未改动任何设定，可以不输出 `<role-draft-json>` 块。',
-    '',
-    `## 当前草稿快照\n${draftJson}`,
-    summaryBlock,
   ].join('\n')
+}
+
+function buildWizardTurnStateBlock(options: {
+  language: 'zh' | 'en'
+  currentDraft: CloudRoleWizardDraft
+  rollingSummary: string
+}): string {
+  const isEn = options.language === 'en'
+  const draftJson =
+    Object.keys(options.currentDraft).length > 0
+      ? JSON.stringify(options.currentDraft, null, 2)
+      : '{}'
+  const parts: string[] = [
+    isEn ? `[Current Draft Snapshot]\n${draftJson}` : `[当前草稿快照]\n${draftJson}`,
+  ]
+  if (options.rollingSummary.trim()) {
+    parts.push(
+      isEn
+        ? `[Earlier Decisions Summary]\n${options.rollingSummary.trim()}`
+        : `[较早轮次共识摘要]\n${options.rollingSummary.trim()}`
+    )
+  }
+  return parts.join('\n\n')
 }
 
 export class CloudRoleWizardService {
   private readonly sessions = new Map<string, WizardSessionState>()
+  private readonly sessionLocks = new Map<string, Promise<void>>()
   private readonly now: () => number
   private readonly idleTtlMs: number
   private readonly maxConcurrent: number
@@ -363,6 +371,26 @@ export class CloudRoleWizardService {
     this.compressThresholdMessages =
       deps.compressThresholdMessages ?? WIZARD_COMPRESS_THRESHOLD_MESSAGES
     this.compressThresholdChars = deps.compressThresholdChars ?? WIZARD_COMPRESS_THRESHOLD_CHARS
+  }
+
+  /** 按 wizardId 串行化单会话轮次，避免双击或并发请求撕裂历史与草稿 */
+  private async withSessionLock<T>(wizardId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionLocks.get(wizardId) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.catch(() => undefined).then(() => current)
+    this.sessionLocks.set(wizardId, tail)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.sessionLocks.get(wizardId) === tail) {
+        this.sessionLocks.delete(wizardId)
+      }
+    }
   }
 
   /** 清理超过 TTL 的临时会话 */
@@ -475,69 +503,94 @@ export class CloudRoleWizardService {
     }
     const language = input.language === 'en' ? 'en' : 'zh'
     const session = this.getOrCreateSession(input.wizardId, input.currentDraft)
-    const hasGlobalUserProfile = await this.deps.hasGlobalUserProfile().catch(() => false)
 
-    session.messages.push({ role: 'user', text: userText })
-    if (session.messages.length > WIZARD_MAX_HISTORY_MESSAGES) {
-      session.messages = session.messages.slice(-WIZARD_MAX_HISTORY_MESSAGES)
-    }
+    return this.withSessionLock(session.id, async () => {
+      // 若等待锁期间该会话已被 reset/dispose，则拒绝写入孤儿轮次
+      if (!this.sessions.has(session.id)) {
+        throw new Error('Wizard session was reset.')
+      }
+      if (input.currentDraft) {
+        session.draft = normalizeWizardDraftPatch(input.currentDraft, session.draft)
+      }
+      const hasGlobalUserProfile = await this.deps.hasGlobalUserProfile().catch(() => false)
 
-    await this.compressHistoryIfNeeded(session, input.signal)
+      session.messages.push({ role: 'user', text: userText })
+      if (session.messages.length > WIZARD_MAX_HISTORY_MESSAGES) {
+        session.messages = session.messages.slice(-WIZARD_MAX_HISTORY_MESSAGES)
+      }
 
-    const systemPrompt = buildWizardSystemPrompt({
-      language,
-      hasGlobalUserProfile,
-      currentDraft: session.draft,
-      rollingSummary: session.rollingSummary,
-    })
+      await this.compressHistoryIfNeeded(session, input.signal)
 
-    const rawReply = await this.deps.completeChat(systemPrompt, session.messages, {
-      maxTokens: 4096,
-      temperature: 0.6,
-      timeoutMs: 60_000,
-      signal: input.signal,
-    })
-
-    if (!rawReply || !rawReply.trim()) {
-      // Remove unanswered user message so retry doesn't duplicate it
-      session.messages.pop()
-      throw new Error(
-        language === 'en'
-          ? 'Cloud model did not return a reply. Check your cloud model configuration and try again.'
-          : '云端模型未返回内容，请检查云端模型配置后重试。'
+      const systemPrompt = buildWizardSystemPrompt({
+        language,
+        hasGlobalUserProfile,
+      })
+      // 将易变草稿快照与滚动摘要前置到发送给模型的末条消息，不修改持久化历史并保持 systemPrompt 静态可缓存
+      const stateBlock = buildWizardTurnStateBlock({
+        language,
+        currentDraft: session.draft,
+        rollingSummary: session.rollingSummary,
+      })
+      const messagesForModel: AuxiliaryChatMessage[] = session.messages.map((msg, idx) =>
+        idx === session.messages.length - 1
+          ? { role: msg.role, text: `${stateBlock}\n\n${msg.text}` }
+          : msg
       )
-    }
 
-    const { reply, draftPatch } = extractWizardDraftFromReply(rawReply)
-    let draftUpdated = false
-    if (draftPatch) {
-      session.draft = normalizeWizardDraftPatch(draftPatch, session.draft)
-      draftUpdated = true
-    }
+      let rawReply: string | null
+      try {
+        rawReply = await this.deps.completeChat(systemPrompt, messagesForModel, {
+          maxTokens: 4096,
+          temperature: 0.6,
+          timeoutMs: 60_000,
+          signal: input.signal,
+        })
+      } catch (error) {
+        // 模型异常/中断时回滚未回复的用户消息，避免下次重试重复堆积
+        session.messages.pop()
+        throw error
+      }
 
-    const visibleReply =
-      reply ||
-      (draftUpdated
-        ? language === 'en'
-          ? 'Updated the role draft based on your notes. Take a look on the right and let me know what to refine next.'
-          : '已按你的想法更新了角色草稿，你可以看看草稿内容，随时告诉我还要微调哪里。'
-        : '')
+      if (!rawReply || !rawReply.trim()) {
+        session.messages.pop()
+        throw new Error(
+          language === 'en'
+            ? 'Cloud model did not return a reply. Check your cloud model configuration and try again.'
+            : '云端模型未返回内容，请检查云端模型配置后重试。'
+        )
+      }
 
-    session.messages.push({ role: 'assistant', text: visibleReply })
-    if (session.messages.length > WIZARD_MAX_HISTORY_MESSAGES) {
-      session.messages = session.messages.slice(-WIZARD_MAX_HISTORY_MESSAGES)
-    }
-    session.turnCount += 1
-    session.updatedAt = this.now()
+      const { reply, draftPatch } = extractWizardDraftFromReply(rawReply)
+      let draftUpdated = false
+      if (draftPatch) {
+        session.draft = normalizeWizardDraftPatch(draftPatch, session.draft)
+        draftUpdated = true
+      }
 
-    return {
-      wizardId: session.id,
-      reply: visibleReply,
-      draft: { ...session.draft },
-      draftUpdated,
-      turnCount: session.turnCount,
-      hasGlobalUserProfile,
-    }
+      const visibleReply =
+        reply ||
+        (draftUpdated
+          ? language === 'en'
+            ? 'Updated the role draft based on your notes. Take a look on the right and let me know what to refine next.'
+            : '已按你的想法更新了角色草稿，你可以看看草稿内容，随时告诉我还要微调哪里。'
+          : '')
+
+      session.messages.push({ role: 'assistant', text: visibleReply })
+      if (session.messages.length > WIZARD_MAX_HISTORY_MESSAGES) {
+        session.messages = session.messages.slice(-WIZARD_MAX_HISTORY_MESSAGES)
+      }
+      session.turnCount += 1
+      session.updatedAt = this.now()
+
+      return {
+        wizardId: session.id,
+        reply: visibleReply,
+        draft: { ...session.draft },
+        draftUpdated,
+        turnCount: session.turnCount,
+        hasGlobalUserProfile,
+      }
+    })
   }
 
   reset(wizardId: string): boolean {

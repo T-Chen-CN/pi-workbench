@@ -228,12 +228,13 @@ describe('Phase 2: Protocol, WS bootId & multi-role consistency', () => {
     const dir = await createTempDir('pi-cloud-p2-rewind-')
     const store = await CloudStore.open(path.join(dir, 'cloud.db'))
     const published: Array<Record<string, unknown>> = []
+    const broadcastSnapshot = vi.fn(async () => undefined)
     const fakeHub = {
       publish: (frame: Record<string, unknown>) => {
         published.push(frame)
         return published.length
       },
-      broadcastSnapshot: vi.fn(async () => undefined),
+      broadcastSnapshot,
     } as unknown as Hub
 
     const promptCalls: string[] = []
@@ -293,7 +294,7 @@ describe('Phase 2: Protocol, WS bootId & multi-role consistency', () => {
 
     const res = await session.retry('cm-retry-1')
     expect(res.success).toBe(true)
-    expect(fakeHub.broadcastSnapshot).not.toHaveBeenCalled()
+    expect(broadcastSnapshot).not.toHaveBeenCalled()
     expect(published.some((e) => e.type === 'role_rewound' && e.roleId === 'architect')).toBe(true)
     const userEcho = published.find((e) => e.type === 'message_end' && e.roleId === 'architect')
     expect(String(userEcho?.text ?? '')).toBe('Please review')

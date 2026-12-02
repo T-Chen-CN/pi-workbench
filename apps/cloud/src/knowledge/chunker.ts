@@ -118,25 +118,48 @@ function snapOverlapStart(text: string, rawStart: number, end: number): number {
   return pos
 }
 
+function isCjkOrFullWidthCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x3000 && cp <= 0x30ff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xff00 && cp <= 0xffef)
+  )
+}
+
+function codePointTokenWeight(cp: number): number {
+  if (cp <= 0x7f) return 0.25
+  if (cp > 0xffff) return 1.5
+  if (isCjkOrFullWidthCodePoint(cp)) return 1.0
+  return 0.5
+}
+
+/** 单遍线性正向累计 Token 权重，等价于二分 estimateCloudPromptTokens 但零切片分配 */
 function findSliceEnd(text: string, start: number, limits: ResolvedChunkLimits): number {
   const capEnd = safeEndIndex(text, Math.min(text.length, start + limits.hardMaxChars))
   if (!limits.useTokenMode) return capEnd
-  if (estimateCloudPromptTokens(text.slice(start, capEnd)) <= limits.maxTokens) {
-    return capEnd
-  }
-  let lo = start + 1
-  let hi = capEnd
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (estimateCloudPromptTokens(text.slice(start, mid)) <= limits.maxTokens) {
-      lo = mid
-    } else {
-      hi = mid - 1
+  let weight = 0
+  let i = start
+  let lastValid = start
+  while (i < capEnd) {
+    const cp = text.codePointAt(i)
+    if (cp === undefined) break
+    const nextIdx = i + (cp > 0xffff ? 2 : 1)
+    if (nextIdx > capEnd) break
+    const nextWeight = weight + codePointTokenWeight(cp)
+    if (Math.ceil(nextWeight) > limits.maxTokens) {
+      break
     }
+    weight = nextWeight
+    i = nextIdx
+    lastValid = i
   }
-  return safeEndIndex(text, Math.max(start + 1, lo))
+  return safeEndIndex(text, Math.max(start + 1, lastValid))
 }
 
+/** 单遍线性逆向累计 Token 权重，从 end 向前求 overlap 起点（零切片分配） */
 function findOverlapStart(
   text: string,
   minStart: number,
@@ -149,20 +172,33 @@ function findOverlapStart(
   }
   if (limits.overlapTokens <= 0) return end
   const lowerBound = Math.max(minStart, end - limits.hardMaxChars)
-  if (estimateCloudPromptTokens(text.slice(lowerBound, end)) <= limits.overlapTokens) {
-    return snapOverlapStart(text, lowerBound, end)
-  }
-  let lo = lowerBound
-  let hi = end
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    if (estimateCloudPromptTokens(text.slice(mid, end)) <= limits.overlapTokens) {
-      hi = mid
+  let weight = 0
+  let i = end
+  let bestStart = end
+  while (i > lowerBound) {
+    let prev = i - 1
+    const low = text.charCodeAt(prev)
+    let cp: number
+    if (low >= 0xdc00 && low <= 0xdfff && prev > lowerBound) {
+      const high = text.charCodeAt(prev - 1)
+      if (high >= 0xd800 && high <= 0xdbff) {
+        prev -= 1
+        cp = ((high - 0xd800) << 10) + (low - 0xdc00) + 0x10000
+      } else {
+        cp = low
+      }
     } else {
-      lo = mid + 1
+      cp = low
     }
+    const nextWeight = weight + codePointTokenWeight(cp)
+    if (Math.ceil(nextWeight) > limits.overlapTokens) {
+      break
+    }
+    weight = nextWeight
+    i = prev
+    bestStart = i
   }
-  return snapOverlapStart(text, Math.max(minStart, lo), end)
+  return snapOverlapStart(text, Math.max(minStart, bestStart), end)
 }
 
 function splitOversizedParagraph(text: string, limits: ResolvedChunkLimits): string[] {

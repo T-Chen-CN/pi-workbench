@@ -196,7 +196,7 @@ export function sourceOf(req: IncomingMessage): string {
   const remote = req.socket.remoteAddress
   if (isLoopbackAddress(remote)) {
     const forwarded = req.headers['x-forwarded-for']
-    const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded
+    const raw = Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded
     const hops = raw
       ?.split(',')
       .map((part) => part.trim())
@@ -269,11 +269,22 @@ export function isAllowedSameOriginFetch(
   return true
 }
 
+function assertContentLengthWithinLimit(req: IncomingMessage, limitBytes: number): void {
+  const raw = req.headers['content-length']
+  const header = Array.isArray(raw) ? raw[0] : raw
+  if (!header) return
+  const declared = Number(header)
+  if (Number.isFinite(declared) && declared > limitBytes) {
+    throw new HttpError(413, 'Body is too large')
+  }
+}
+
 export async function readRawBody(
   req: IncomingMessage,
   limitBytes = 20 * 1024 * 1024,
   timeoutMs = 30_000
 ): Promise<Buffer> {
+  assertContentLengthWithinLimit(req, limitBytes)
   const chunks: Buffer[] = []
   let size = 0
   let timedOut = false
@@ -299,6 +310,7 @@ export async function readRawBody(
 }
 
 export async function readJsonBody<T>(req: IncomingMessage, limitBytes = MAX_BODY_BYTES): Promise<T> {
+  assertContentLengthWithinLimit(req, limitBytes)
   const chunks: Buffer[] = []
   let size = 0
   let timedOut = false
@@ -341,12 +353,17 @@ export async function readJsonBody<T>(req: IncomingMessage, limitBytes = MAX_BOD
 
 export function sendJson(res: ServerResponse, status: number, value: unknown): void {
   const body = JSON.stringify(value ?? null)
-  res.writeHead(status, {
+  const headers: Record<string, string | number> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Content-Length': Buffer.byteLength(body),
-  })
+  }
+  // 413 提前中止读取请求体时显式关闭连接，防 HTTP/1.1 keep-alive 管道残余字节错位
+  if (status === 413) {
+    headers['Connection'] = 'close'
+  }
+  res.writeHead(status, headers)
   res.end(body)
 }

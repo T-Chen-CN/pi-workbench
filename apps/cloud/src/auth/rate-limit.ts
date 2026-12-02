@@ -94,6 +94,8 @@ export class AttemptLimiter {
     }
     const window = this.perSource.get(source) ?? { stamps: [] }
     window.stamps.push(now)
+    // 刷新 LRU 顺序，避免活跃攻击源被 FIFO 提前淘汰重置失败计数
+    this.perSource.delete(source)
     this.perSource.set(source, window)
 
     if (!Number.isFinite(this.options.globalLimit)) {

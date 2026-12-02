@@ -226,17 +226,47 @@ function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean 
   return true
 }
 
+const DANGEROUS_STDIO_ENV_KEYS = new Set([
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'NODE_OPTIONS',
+  'BASH_ENV',
+  'ENV',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PERL5OPT',
+  'RUBYOPT',
+  'PATH',
+])
+
+function hasDangerousStdioEnvChange(
+  incomingEnv: Record<string, string> | undefined,
+  existingEnv: Record<string, string> | undefined
+): boolean {
+  if (!incomingEnv) return false
+  for (const [key, val] of Object.entries(incomingEnv)) {
+    const upper = key.trim().toUpperCase()
+    if (!DANGEROUS_STDIO_ENV_KEYS.has(upper) && !upper.startsWith('DYLD_')) continue
+    if (existingEnv?.[key] !== val) return true
+  }
+  return false
+}
+
 /**
  * 判定是否允许将已存储的明文 env/headers 合并到掩码占位符中：
- * 仅当传输方式与目标安全边界完全未变（HTTP/SSE 同 origin；stdio 同 command/args/cwd）时才允许复用，
- * 否则阻断利用掩码占位将已存密钥重绑定到新地址/新命令的提权外泄。
+ * 仅当传输方式与目标安全边界完全未变（HTTP/SSE 同 origin；stdio 同 command/args/cwd 且未改动危险加载器 env）时才允许复用，
+ * 否则阻断利用掩码占位将已存密钥重绑定到新地址/新命令或注入劫持环境变量外泄。
  */
 export function canReuseExistingMcpSecrets(
-  incoming: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd'>,
-  existing: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd'> | null
+  incoming: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd' | 'env'>,
+  existing: Pick<McpServerConfig, 'transport' | 'url' | 'command' | 'args' | 'cwd' | 'env'> | null
 ): boolean {
   if (!existing || existing.transport !== incoming.transport) return false
   if (incoming.transport === 'stdio') {
+    if (hasDangerousStdioEnvChange(incoming.env, existing.env)) return false
     return (
       (existing.command?.trim() ?? '') === (incoming.command?.trim() ?? '') &&
       sameStringArray(existing.args, incoming.args) &&
@@ -363,18 +393,46 @@ export function resolveCloudMcpTestTarget(
   return { ok: true, config: { ...decrypted, enabled: true } }
 }
 
+const MAX_CONCURRENT_MCP_TESTS = 2
+let activeMcpTests = 0
+
 export async function testCloudMcpServer(
   config: McpServerConfig,
   options: { defaultCwd: string; logger?: AgentLogger }
 ): Promise<McpTestResult> {
+  if (activeMcpTests >= MAX_CONCURRENT_MCP_TESTS) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      tools: [],
+      error: 'Too many concurrent MCP connectivity tests; try again in a few seconds.',
+    }
+  }
+  activeMcpTests += 1
+  const trackedPids = new Map<number, () => void>()
   const host = new McpClientHost({
     logger: options.logger,
     defaultCwd: options.defaultCwd,
     outputRedactor: redactCloudMcpOutput,
+    onChildPid: (pid, kill) => {
+      trackedPids.set(pid, kill)
+      return () => {
+        trackedPids.delete(pid)
+      }
+    },
   })
   try {
     return await host.testServer(config)
   } finally {
     await host.dispose().catch(() => undefined)
+    for (const kill of trackedPids.values()) {
+      try {
+        kill()
+      } catch {
+        // ignore
+      }
+    }
+    trackedPids.clear()
+    activeMcpTests = Math.max(0, activeMcpTests - 1)
   }
 }

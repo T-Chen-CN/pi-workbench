@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import * as path from 'node:path'
-import { extractDocumentTextFromBuffer, type ExtractPdfResult } from 'pi-bridge/documents'
+import type { ExtractPdfResult } from 'pi-bridge/documents'
 import type {
   CloudKnowledgeChunkRecord,
   CloudKnowledgeDocRecord,
@@ -15,10 +15,13 @@ import type {
   CloudStore,
 } from '../store/store.js'
 import { chunkDocumentText } from './chunker.js'
-import { extractCloudPdfText } from './cloud-pdf.js'
+import { extractDocumentSafely } from './doc-extract-worker.js'
 
 export const MAX_KNOWLEDGE_FILE_BYTES = 15 * 1024 * 1024
 export const MAX_KNOWLEDGE_DOC_CHARS = 300_000
+/** 知识库容量硬上限（不做自动删除，仅做防写爆磁盘保护） */
+export const MAX_KNOWLEDGE_DOCS = 500
+export const MAX_KNOWLEDGE_TOTAL_CHARS = 50_000_000
 
 function normalizeTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
@@ -45,8 +48,10 @@ function defaultTitleFromFilename(filename: string): string {
 }
 
 export interface CloudKnowledgeServiceOptions {
-  extractPdf?: (bytes: Buffer, maxPages: number) => Promise<ExtractPdfResult>
+  extractPdf?: (bytes: Buffer, maxPages: number, maxChars?: number) => Promise<ExtractPdfResult>
   now?: () => number
+  maxDocs?: number
+  maxTotalChars?: number
 }
 
 export class CloudKnowledgeService {
@@ -58,9 +63,6 @@ export class CloudKnowledgeService {
   private now(): number {
     return this.options.now?.() ?? Date.now()
   }
-
-  private extractPdf = (bytes: Buffer, maxPages: number) =>
-    (this.options.extractPdf ?? extractCloudPdfText)(bytes, maxPages)
 
   list(): CloudKnowledgeDocRecord[] {
     return this.store.listKnowledgeDocs()
@@ -169,8 +171,8 @@ export class CloudKnowledgeService {
       )
     }
     const filename = path.basename(input.filename.trim() || 'document.txt').slice(0, 160)
-    const extracted = await extractDocumentTextFromBuffer(input.bytes, filename, {
-      extractPdf: this.extractPdf,
+    const extracted = await extractDocumentSafely(input.bytes, filename, {
+      extractPdf: this.options.extractPdf,
       maxChars: MAX_KNOWLEDGE_DOC_CHARS,
     })
     const text = extracted.text.trim()
@@ -232,9 +234,23 @@ export class CloudKnowledgeService {
       throw new Error('Document content produced no indexable chunks.')
     }
 
-    const matchedByHash = this.store.findKnowledgeDocByHash(contentHash)
-    // 仅在来源类型一致时去重覆盖，避免手工笔记覆盖已上传原件（或反向污染来源标识）
-    const existing = matchedByHash && matchedByHash.source === input.source ? matchedByHash : null
+    // 仅在来源类型一致时去重覆盖，避免手工笔记与已上传原件互相遮蔽
+    const existing = this.store.findKnowledgeDocByHash(contentHash, input.source)
+    if (!existing) {
+      const maxDocs = this.options.maxDocs ?? MAX_KNOWLEDGE_DOCS
+      const maxTotalChars = this.options.maxTotalChars ?? MAX_KNOWLEDGE_TOTAL_CHARS
+      const stats = this.store.getKnowledgeStats()
+      if (stats.docCount >= maxDocs) {
+        throw new Error(
+          `Knowledge base limit reached (${maxDocs} documents). Please delete old documents before adding new ones.`
+        )
+      }
+      if (stats.totalChars + input.text.length > maxTotalChars) {
+        throw new Error(
+          `Knowledge base total character capacity exceeded (${Math.round(maxTotalChars / 1_000_000)}M chars). Please delete unused documents first.`
+        )
+      }
+    }
     const doc: CloudKnowledgeDocRecord = existing
       ? {
           ...existing,
