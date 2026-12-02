@@ -64,6 +64,8 @@ export const CLOUD_TOOL_NAMES = [
   'list_subtasks',
   'get_subtask',
   'cancel_subtask',
+  'read_cloud_doc',
+  'update_cloud_doc',
 ] as const
 
 export interface CloudSessionDeps {

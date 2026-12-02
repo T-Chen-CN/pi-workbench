@@ -41,6 +41,21 @@ export interface CloudApprovalDecision {
   reason?: string
 }
 
+export type CloudPreparedApproval =
+  | {
+      ok: false
+      blockReason: string
+    }
+  | {
+      ok: true
+      rawToolName?: string
+      serverName?: string
+      summary: string
+      argsPreview?: string
+      destructive?: boolean
+      onceOnly?: boolean
+    }
+
 export interface CloudApprovalBrokerDeps {
   store: CloudStore
   hub: Hub
@@ -48,8 +63,17 @@ export interface CloudApprovalBrokerDeps {
     info: (...args: unknown[]) => void
     warn: (...args: unknown[]) => void
   }
-  /** 判断工具是否为已知云端内置受控工具 */
+  /** 判断工具是否为已知云端内置免审批受控工具 */
   isBuiltinAllowedTool: (toolName: string) => boolean
+  /** 判断工具是否为强制每次单次确认的内置敏感工具（恒定返回 ask，不可被策略表覆盖，禁用始终信任） */
+  isAlwaysAskBuiltinTool?: (toolName: string) => boolean
+  /** 可选前置校验与自定义审批卡预览（返回 ok:false 直接阻断不弹卡；返回 null/undefined 走默认 MCP 摘要） */
+  prepareApproval?: (input: {
+    toolName: string
+    toolCallId: string
+    args: unknown
+    roleId?: string
+  }) => Promise<CloudPreparedApproval | null | undefined>
   /** 查询已发现的 MCP 工具元信息（只读 / 破坏性注解 / 服务器名） */
   getMcpToolInfo: (qualifiedName: string) => McpToolInfo | null
   /** 当前会话轮次是否由在线用户交互发起（false 表示定时/后台唤醒，禁止阻塞等人工确认） */
@@ -114,6 +138,9 @@ export class CloudApprovalBroker {
 
   /** 解析指定工具当前应采取的审批策略：allow / ask / deny */
   resolvePolicy(toolName: string): CloudToolApprovalPolicy {
+    if (this.deps.isAlwaysAskBuiltinTool?.(toolName)) {
+      return 'ask'
+    }
     if (this.deps.isBuiltinAllowedTool(toolName)) {
       return 'allow'
     }
@@ -132,7 +159,8 @@ export class CloudApprovalBroker {
     toolCallId: string,
     args: unknown,
     signal?: AbortSignal,
-    roleId?: string
+    roleId?: string,
+    prepared?: Extract<CloudPreparedApproval, { ok: true }> | null
   ): Promise<CloudApprovalDecision> {
     if (signal?.aborted) {
       return Promise.resolve({ action: 'deny', reason: 'Tool call was aborted.' })
@@ -142,8 +170,24 @@ export class CloudApprovalBroker {
     const timeoutMs = this.effectiveTimeoutMs()
     const requestId = `cappr-${now.toString(36)}-${randomBytes(4).toString('hex')}`
     const info = isMcpToolName(toolName) ? this.deps.getMcpToolInfo(toolName) : null
-    const details = buildApprovalDetails(toolName, args)
-    const summary = sanitizeApprovalText(summarizeToolArgs(toolName, args)).slice(0, 600)
+    const details = prepared ? null : buildApprovalDetails(toolName, args)
+    const summary = prepared
+      ? sanitizeApprovalText(prepared.summary).slice(0, 600)
+      : sanitizeApprovalText(summarizeToolArgs(toolName, args)).slice(0, 600)
+    const argsPreview = prepared ? prepared.argsPreview : details?.preview
+    const destructive = prepared ? prepared.destructive === true : info?.destructive === true
+    const onceOnly =
+      prepared?.onceOnly === true || this.deps.isAlwaysAskBuiltinTool?.(toolName) === true
+    const rawToolName = prepared?.rawToolName
+      ? sanitizeApprovalText(prepared.rawToolName)
+      : info?.name
+        ? sanitizeApprovalText(info.name)
+        : undefined
+    const serverName = prepared?.serverName
+      ? sanitizeApprovalText(prepared.serverName)
+      : info?.serverName
+        ? sanitizeApprovalText(info.serverName)
+        : undefined
 
     const approval: CloudPendingApproval = {
       requestId,
@@ -151,11 +195,12 @@ export class CloudApprovalBroker {
       toolCallId,
       toolName,
       ...(info?.serverId ? { serverId: info.serverId } : {}),
-      ...(info?.serverName ? { serverName: sanitizeApprovalText(info.serverName) } : {}),
-      ...(info?.name ? { rawToolName: sanitizeApprovalText(info.name) } : {}),
-      ...(info?.destructive ? { destructive: true } : {}),
+      ...(serverName ? { serverName } : {}),
+      ...(rawToolName ? { rawToolName } : {}),
+      ...(destructive ? { destructive: true } : {}),
+      ...(onceOnly ? { onceOnly: true } : {}),
       summary,
-      ...(details.preview ? { argsPreview: details.preview } : {}),
+      ...(argsPreview ? { argsPreview } : {}),
       createdAt: now,
       expiresAt: now + timeoutMs,
     }
@@ -171,7 +216,14 @@ export class CloudApprovalBroker {
           clearTimeout(entry.timer)
         }
         signal?.removeEventListener('abort', onAbort)
-        if (decision.action === 'allow-tool') {
+        // onceOnly 工具禁止永久信任：即使客户端伪造 allow-tool 也强制降级为单次允许且绝不写策略表
+        const effectiveAction: CloudToolApprovalAction =
+          onceOnly && decision.action === 'allow-tool' ? 'allow-once' : decision.action
+        const effectiveDecision: CloudApprovalDecision =
+          effectiveAction === decision.action
+            ? decision
+            : { ...decision, action: effectiveAction }
+        if (effectiveAction === 'allow-tool' && !onceOnly) {
           try {
             this.deps.store.upsertToolApprovalPolicy(toolName, 'allow', this.now())
           } catch (error) {
@@ -183,12 +235,12 @@ export class CloudApprovalBroker {
             type: 'approval_resolved',
             requestId,
             toolName,
-            action: decision.action,
-            ...(decision.reason ? { reason: decision.reason } : {}),
+            action: effectiveAction,
+            ...(effectiveDecision.reason ? { reason: effectiveDecision.reason } : {}),
             at: this.now(),
           })
         }
-        resolve(decision)
+        resolve(effectiveDecision)
       }
 
       const onAbort = () => {
@@ -203,7 +255,7 @@ export class CloudApprovalBroker {
 
       this.pending.set(requestId, { approval, resolve: (d) => settle(d), timer })
       this.deps.logger.info(
-        `[cloud] approval requested: ${requestId} (${toolName}${info?.destructive ? ', destructive' : ''})`
+        `[cloud] approval requested: ${requestId} (${toolName}${destructive ? ', destructive' : ''}${onceOnly ? ', once-only' : ''})`
       )
       this.deps.hub.publish({ type: 'approval_request', approval })
     })
@@ -304,15 +356,34 @@ export class CloudApprovalBroker {
             }
           }
 
+          const toolCallId = String(ev.toolCallId ?? '')
+          const toolArgs = ev.input ?? ev.args ?? {}
+          let prepared: Extract<CloudPreparedApproval, { ok: true }> | null = null
+          if (this.deps.prepareApproval) {
+            const candidate = await this.deps.prepareApproval({
+              toolName,
+              toolCallId,
+              args: toolArgs,
+              roleId,
+            })
+            if (candidate && !candidate.ok) {
+              return { block: true, reason: candidate.blockReason }
+            }
+            if (candidate && candidate.ok) {
+              prepared = candidate
+            }
+          }
+
           this.deps.onApprovalWaitStart?.(roleId)
           let decision: CloudApprovalDecision
           try {
             decision = await this.request(
               toolName,
-              String(ev.toolCallId ?? ''),
-              ev.input ?? ev.args ?? {},
+              toolCallId,
+              toolArgs,
               signal,
-              roleId
+              roleId,
+              prepared
             )
           } finally {
             this.deps.onApprovalWaitEnd?.(roleId)

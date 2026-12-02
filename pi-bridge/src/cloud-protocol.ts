@@ -853,6 +853,7 @@ const cloudPendingApprovalSchema = z
     serverName: z.string().max(256).optional(),
     rawToolName: z.string().max(256).optional(),
     destructive: z.boolean().optional(),
+    onceOnly: z.boolean().optional(),
     summary: z.string().max(4_000),
     argsPreview: z.string().max(8_000).optional(),
     createdAt: finiteNum,
@@ -1858,6 +1859,8 @@ export interface CloudPendingApproval {
   serverName?: string
   rawToolName?: string
   destructive?: boolean
+  /** 若为 true，禁止「始终信任」永久放行，每次调用均需单次确认 */
+  onceOnly?: boolean
   summary: string
   argsPreview?: string
   createdAt: number

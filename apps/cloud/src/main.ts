@@ -61,6 +61,12 @@ import {
   normalizeCloudApprovalDecision,
 } from './agent/approval-broker.js'
 import {
+  CLOUD_DOC_UPDATE_TOOL_NAME,
+  CloudDocApprovalGuard,
+  createCloudDocToolsExtension,
+  prepareCloudDocUpdateApproval,
+} from './agent/doc-tools.js'
+import {
   createCloudKnowledgeToolsExtension,
   createCloudMemoryToolsExtension,
   createCloudScheduleToolsExtension,
@@ -637,12 +643,34 @@ export async function createCloudServer(
     })
   }
 
-  const builtinCloudToolSet = new Set<string>(CLOUD_TOOL_NAMES)
+  const docApprovalGuard = new CloudDocApprovalGuard()
+  const cloudDocToolsDeps = {
+    store,
+    memoryStore,
+    dataDir: config.dataDir,
+    agentDir: config.agentDir,
+    onRolesChanged: broadcastRolesUpdated,
+  }
+  const alwaysAskBuiltinCloudTools = new Set<string>([CLOUD_DOC_UPDATE_TOOL_NAME])
+  const builtinCloudToolSet = new Set<string>(
+    CLOUD_TOOL_NAMES.filter((name) => !alwaysAskBuiltinCloudTools.has(name))
+  )
   const approvalBroker = new CloudApprovalBroker({
     store,
     hub,
     logger,
     isBuiltinAllowedTool: (name) => builtinCloudToolSet.has(name),
+    isAlwaysAskBuiltinTool: (name) => alwaysAskBuiltinCloudTools.has(name),
+    prepareApproval: async ({ toolName, toolCallId, args, roleId }) => {
+      if (toolName === CLOUD_DOC_UPDATE_TOOL_NAME) {
+        return prepareCloudDocUpdateApproval(cloudDocToolsDeps, docApprovalGuard, {
+          toolCallId,
+          args,
+          roleId,
+        })
+      }
+      return null
+    },
     getMcpToolInfo: (name) =>
       typeof agent.getMcpToolInfo === 'function' ? agent.getMcpToolInfo(name) : null,
     isInteractiveTurn: (roleId) => sessionPool.isInteractiveTurn(roleId),
@@ -1851,6 +1879,10 @@ export async function createCloudServer(
           createCloudSubagentToolsExtension(subagents, {
             callerRoleId: roleId,
             listDelegatableRoles: () => store.listRoles({ includeArchived: false }),
+          }),
+          createCloudDocToolsExtension(cloudDocToolsDeps, {
+            roleId,
+            approvalGuard: docApprovalGuard,
           }),
           createCloudMemoryExtension(memoryStore, {
             complete: completeAuxiliary,

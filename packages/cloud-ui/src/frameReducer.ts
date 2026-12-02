@@ -659,6 +659,7 @@ function normalizePendingApproval(raw: unknown, now = Date.now()): CloudPendingA
       ? { rawToolName: obj.rawToolName }
       : {}),
     ...(obj.destructive === true ? { destructive: true } : {}),
+    ...(obj.onceOnly === true ? { onceOnly: true } : {}),
     summary: String(obj.summary ?? toolName),
     ...(typeof obj.argsPreview === 'string' && obj.argsPreview
       ? { argsPreview: obj.argsPreview }

@@ -63,17 +63,25 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
   }
 
   const displayName = approval.rawToolName || approval.toolName
+  const isDocEdit = approval.toolName === 'update_cloud_doc'
+  const isOnceOnly = approval.onceOnly === true
+  const cardTitle = isDocEdit ? t('cloudApprovalDocEditTitle') : t('cloudApprovalTitle')
   const borderClass = approval.destructive ? 'border-danger' : 'border-warning'
   const effectiveRoleId = approval.roleId || 'default'
   const showRoleBadge = roles.length > 1 || effectiveRoleId !== 'default'
   const roleDisplayName =
     roles.find((r) => r.id === effectiveRoleId)?.name ??
     (effectiveRoleId === 'default' ? t('cloudRolesDefaultBadge') : effectiveRoleId)
+  const previewIsDiff =
+    Boolean(approval.argsPreview) &&
+    (isDocEdit ||
+      approval.argsPreview!.startsWith('@@ ') ||
+      approval.argsPreview!.includes('\n@@ '))
 
   return (
     <div
       role="region"
-      aria-label={t('cloudApprovalTitle')}
+      aria-label={cardTitle}
       className={`rounded-sm border ${borderClass} bg-panel px-3.5 py-3 shadow-panel`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -83,7 +91,7 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
           ) : (
             <ShieldAlert size={15} className="flex-shrink-0 text-warning" aria-hidden="true" />
           )}
-          <span className="type-label text-ink">{t('cloudApprovalTitle')}</span>
+          <span className="type-label text-ink">{cardTitle}</span>
           {showRoleBadge && (
             <Caption className="rounded-sm border border-rule-hairline bg-sunken px-1.5 py-0.5 text-accent">
               {t('cloudRolesApprovalFrom', { name: roleDisplayName })}
@@ -110,11 +118,32 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
         {approval.summary && approval.summary !== approval.toolName && (
           <Caption className="block break-words text-ink-muted">{approval.summary}</Caption>
         )}
-        {approval.argsPreview && (
-          <pre className="m-0 mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-sm border border-rule-hairline bg-sunken px-2.5 py-1.5 type-data text-ink">
-            {approval.argsPreview}
-          </pre>
-        )}
+        {approval.argsPreview &&
+          (previewIsDiff ? (
+            <div className="mt-1 max-h-60 overflow-auto rounded-sm border border-rule-hairline bg-sunken py-1.5 type-data">
+              {approval.argsPreview.split('\n').map((line, index) => {
+                const lineClass = line.startsWith('+ ')
+                  ? 'bg-success/10 text-success'
+                  : line.startsWith('- ')
+                    ? 'bg-danger/10 text-danger'
+                    : line.startsWith('@@ ')
+                      ? 'text-ink-muted'
+                      : 'text-ink'
+                return (
+                  <div
+                    key={index}
+                    className={`whitespace-pre-wrap break-words px-2.5 py-0.5 ${lineClass}`}
+                  >
+                    {line || ' '}
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <pre className="m-0 mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-sm border border-rule-hairline bg-sunken px-2.5 py-1.5 type-data text-ink">
+              {approval.argsPreview}
+            </pre>
+          ))}
       </div>
 
       <div className="mt-2.5 flex flex-col gap-2">
@@ -124,34 +153,43 @@ export const CloudApprovalCard: React.FC<CloudApprovalCardProps> = ({
           placeholder={t('cloudApprovalDenyReasonPlaceholder')}
           onChange={(event) => setDenyReason(event.target.value)}
         />
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            size="sm"
-            variant="danger"
-            icon={X}
-            disabled={busy}
-            onClick={() => void submit('deny')}
-          >
-            {t('cloudApprovalDeny')}
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={ShieldCheck}
-            disabled={busy}
-            onClick={() => void submit('allow-tool')}
-          >
-            {t('cloudApprovalAllowTool')}
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            icon={Check}
-            disabled={busy}
-            onClick={() => void submit('allow-once')}
-          >
-            {t('cloudApprovalAllowOnce')}
-          </Button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {isOnceOnly ? (
+            <Caption className="text-ink-muted">{t('cloudApprovalOnceOnlyHint')}</Caption>
+          ) : (
+            <span />
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              size="sm"
+              variant="danger"
+              icon={X}
+              disabled={busy}
+              onClick={() => void submit('deny')}
+            >
+              {t('cloudApprovalDeny')}
+            </Button>
+            {!isOnceOnly && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={ShieldCheck}
+                disabled={busy}
+                onClick={() => void submit('allow-tool')}
+              >
+                {t('cloudApprovalAllowTool')}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Check}
+              disabled={busy}
+              onClick={() => void submit('allow-once')}
+            >
+              {t('cloudApprovalAllowOnce')}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

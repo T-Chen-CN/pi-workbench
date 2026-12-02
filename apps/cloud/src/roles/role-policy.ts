@@ -9,6 +9,7 @@
 import { randomBytes } from 'node:crypto'
 import {
   CLOUD_DEFAULT_ROLE_ID,
+  isCompanionModeConfig,
   isValidCloudRoleId,
   normalizeCloudRoleCapabilities,
   type CloudRoleAvatar,
@@ -46,6 +47,7 @@ const SUBAGENT_ORCHESTRATION_TOOLS = [
   'get_subtask',
   'cancel_subtask',
 ] as const
+const CLOUD_CONFIG_DOC_TOOLS = ['read_cloud_doc', 'update_cloud_doc'] as const
 
 /** 将角色结构化能力编译为 `pi-bridge` 按会话工具策略 */
 export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy {
@@ -58,6 +60,10 @@ export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy 
   if (caps.knowledgeRead) allowlist.push(...KNOWLEDGE_READ_TOOLS)
   if (caps.knowledgeWrite) allowlist.push(...KNOWLEDGE_WRITE_TOOLS)
   if (caps.subagents) allowlist.push(...SUBAGENT_ORCHESTRATION_TOOLS)
+  // 陪伴模式禁止配置类 MD 文档读写，保持沉浸体验；助理角色放行（写入由审批卡单次门禁保护）
+  if (!isCompanionModeConfig(role.companionConfig)) {
+    allowlist.push(...CLOUD_CONFIG_DOC_TOOLS)
+  }
 
   if (caps.mcpMode === 'none') {
     return { toolAllowlist: allowlist, allowMcpTools: false }

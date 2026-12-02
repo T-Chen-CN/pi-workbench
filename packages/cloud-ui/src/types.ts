@@ -279,6 +279,7 @@ export interface CloudPendingApprovalRow {
   serverName?: string
   rawToolName?: string
   destructive?: boolean
+  onceOnly?: boolean
   summary: string
   argsPreview?: string
   createdAt: number
