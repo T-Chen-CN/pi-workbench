@@ -147,19 +147,30 @@ function commitCloudRoleSlice(
     ...state.roleChats,
     [id]: slice,
   }
-  const hasRoleEntry = state.roles.some((r) => r.id === id)
-  const roles = hasRoleEntry
-    ? state.roles.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              status: slice.agentStatus,
-              canStopReply: slice.canStopReply,
-              ...(rolePatch ?? {}),
-            }
-          : r
+  const roleIdx = state.roles.findIndex((r) => r.id === id)
+  let roles = state.roles
+  if (roleIdx >= 0) {
+    const prevRole = state.roles[roleIdx]
+    const patchChanged =
+      rolePatch !== undefined &&
+      Object.entries(rolePatch).some(
+        ([key, val]) => prevRole[key as keyof CloudRoleSummaryRow] !== val
       )
-    : state.roles
+    // 高频 text_delta 帧通常不改变角色摘要字段，保持 state.roles 引用稳定以避免侧边栏全量重渲染
+    if (
+      prevRole.status !== slice.agentStatus ||
+      prevRole.canStopReply !== slice.canStopReply ||
+      patchChanged
+    ) {
+      roles = state.roles.slice()
+      roles[roleIdx] = {
+        ...prevRole,
+        status: slice.agentStatus,
+        canStopReply: slice.canStopReply,
+        ...(rolePatch ?? {}),
+      }
+    }
+  }
   const isActive = state.activeRoleId === id
   return {
     ...state,
@@ -196,7 +207,60 @@ export function switchCloudActiveRole(
   }
 }
 
-/** 按需拉回某个非默认角色的历史后写入该角色缓存（并合并已到达的实时尾巴，同时去重乐观气泡） */
+/** 将服务端返回的某角色轻量反应清单统一回填至 CloudSessionState.reactionsByRole */
+export function hydrateCloudRoleReactions(
+  state: CloudSessionState,
+  roleId: string,
+  items: ReadonlyArray<{ messageId: string; reactionKey: string }>
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const nextRoleMap: Record<string, string[]> = {}
+  for (const item of items) {
+    const mid = typeof item.messageId === 'string' ? item.messageId.trim() : ''
+    const key = typeof item.reactionKey === 'string' ? item.reactionKey.trim() : ''
+    if (!mid || !key) continue
+    const list = nextRoleMap[mid] ?? (nextRoleMap[mid] = [])
+    if (!list.includes(key)) list.push(key)
+  }
+  return {
+    ...state,
+    reactionsByRole: {
+      ...(state.reactionsByRole ?? {}),
+      [id]: nextRoleMap,
+    },
+  }
+}
+
+/** 更新某角色单条消息的反应键集合（不回落旧表，空数组直接删键） */
+export function setCloudMessageReactions(
+  state: CloudSessionState,
+  roleId: string,
+  messageId: string,
+  reactions: readonly string[]
+): CloudSessionState {
+  const id = roleId.trim() || CLOUD_DEFAULT_ROLE_ID
+  const mid = messageId.trim()
+  if (!mid) return state
+  const cleaned = Array.from(
+    new Set(reactions.filter((k) => typeof k === 'string' && k.trim().length > 0))
+  )
+  const prevRoleMap = state.reactionsByRole?.[id] ?? {}
+  const nextRoleMap = { ...prevRoleMap }
+  if (cleaned.length > 0) {
+    nextRoleMap[mid] = cleaned
+  } else {
+    delete nextRoleMap[mid]
+  }
+  return {
+    ...state,
+    reactionsByRole: {
+      ...(state.reactionsByRole ?? {}),
+      [id]: nextRoleMap,
+    },
+  }
+}
+
+/** 按需拉回某个非默认角色的历史后写入该角色缓存（并合并已到达的实时尾巴，按出现次数精确去重乐观气泡） */
 export function hydrateCloudRoleHistory(
   state: CloudSessionState,
   roleId: string,
@@ -207,22 +271,33 @@ export function hydrateCloudRoleHistory(
   const historyIds = new Set(historyRows.map((row) => row.id))
   const recentHistory = historyRows.slice(-20)
   const lastHistoryAt = historyRows.reduce((max, row) => Math.max(max, row.at || 0), 0)
-  const matchesHistoryContent = (row: CloudChatRow): boolean => {
+  // 使用按出现次数递减的可用池做去重，避免用户连续发两条相同短消息（如两次「好的」）时第二条被误吞
+  const availableHistoryBuckets = new Map<string, number[]>()
+  for (const h of recentHistory) {
+    const trimmed = h.text.trim()
+    if (!trimmed) continue
+    const key = `${h.role}\0${trimmed}`
+    const times = availableHistoryBuckets.get(key) ?? []
+    times.push(h.at || 0)
+    availableHistoryBuckets.set(key, times)
+  }
+  const consumeHistoryContentMatch = (row: CloudChatRow): boolean => {
     const trimmed = row.text.trim()
     if (!trimmed) return false
-    return recentHistory.some(
-      (h) =>
-        h.role === row.role &&
-        h.text.trim() === trimmed &&
-        Math.abs((h.at || 0) - (row.at || 0)) <= 120_000
-    )
+    const key = `${row.role}\0${trimmed}`
+    const times = availableHistoryBuckets.get(key)
+    if (!times || times.length === 0) return false
+    const matchIdx = times.findIndex((at) => Math.abs(at - (row.at || 0)) <= 120_000)
+    if (matchIdx < 0) return false
+    times.splice(matchIdx, 1)
+    return true
   }
   // 保留拉历史期间已到达的实时流式消息、用户回显（u-）、本地乐观气泡（c-）或刚完成的非流式尾巴
   const liveTail = current.messages.filter((row) => {
     if (historyIds.has(row.id)) return false
     if (row.streaming || row.pendingTrace) return true
     if (row.id.startsWith('h-')) return false
-    if (matchesHistoryContent(row)) return false
+    if (consumeHistoryContentMatch(row)) return false
     if (historyRows.length === 0) return true
     return (row.at || 0) >= lastHistoryAt - 15_000
   })
@@ -1163,7 +1238,23 @@ export function applyCloudFrame(
           }
         }
       }
-      if (idx >= 0) messages[idx] = finalize(messages[idx])
+      if (idx >= 0) {
+        messages[idx] = finalize(messages[idx])
+      } else if (!isUserEcho && String(event.text ?? '').trim().length > 0) {
+        // message_start 丢失或跳过时兜底补入完成态助手消息，避免最终回复静默丢失
+        const attachments = normalizeCloudAttachments(event.attachments)
+        const errText = typeof event.error === 'string' ? event.error : undefined
+        messages.push({
+          id: targetId || fallbackMessageId(now),
+          role: 'assistant',
+          text: String(event.text ?? ''),
+          at: Number(event.at ?? now),
+          streaming: false,
+          traces: [],
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(errText ? { error: errText } : {}),
+        })
+      }
       const textStr = String(event.text ?? '')
       const preview = stripCompanionSplitMarkers(textStr).replace(/\s+/g, ' ').trim().slice(0, 140)
       const unreadWorthy =
@@ -1353,8 +1444,31 @@ export function applyCloudFrame(
       const messages = Array.isArray(event.messages)
         ? event.messages.map((item: unknown) => hydrateCloudMessage(item, now))
         : []
+      const survivingIds = new Set(messages.map((m) => m.id))
+      const prevRoleReactions = base.reactionsByRole?.[eventRoleId]
+      let nextBase = base
+      if (prevRoleReactions && Object.keys(prevRoleReactions).length > 0) {
+        const prunedReactions: Record<string, string[]> = {}
+        let droppedAny = false
+        for (const [mid, keys] of Object.entries(prevRoleReactions)) {
+          if (survivingIds.has(mid)) {
+            prunedReactions[mid] = keys
+          } else {
+            droppedAny = true
+          }
+        }
+        if (droppedAny) {
+          nextBase = {
+            ...base,
+            reactionsByRole: {
+              ...(base.reactionsByRole ?? {}),
+              [eventRoleId]: prunedReactions,
+            },
+          }
+        }
+      }
       return {
-        state: commitCloudRoleSlice(base, eventRoleId, {
+        state: commitCloudRoleSlice(nextBase, eventRoleId, {
           ...slice,
           messages: messages.slice(-MAX_CLOUD_CHAT_ROWS),
           loadedHistory: true,

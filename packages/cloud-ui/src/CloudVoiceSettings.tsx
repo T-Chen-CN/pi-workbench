@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { translate, type Language } from '@pi-workbench/i18n'
 import { Button, Caption, Card, CardHeader, Field, Input, Spinner } from '@pi-workbench/ui'
+import { cloudAudioPlayer } from './cloudAudioPlayer'
 import type { CloudVoiceConfigView } from './types'
 
 export interface CloudVoiceSavePayload {
@@ -52,7 +53,7 @@ export const CloudVoiceSettings: React.FC<CloudVoiceSettingsProps> = ({
     setApiKey('')
   }, [config])
 
-  const handleSave = async () => {
+  const submitVoiceConfig = async (clearApiKey = false) => {
     if (saving) return
     setSaving(true)
     setFeedback(null)
@@ -64,11 +65,19 @@ export const CloudVoiceSettings: React.FC<CloudVoiceSettingsProps> = ({
         ttsModel: ttsModel.trim() || 'tts-1',
         defaultVoice: defaultVoice.trim() || 'alloy',
         reuseCloudKey,
-        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        ...(clearApiKey
+          ? { clearApiKey: true }
+          : apiKey.trim()
+            ? { apiKey: apiKey.trim() }
+            : {}),
       })
       if (res.ok) {
         setApiKey('')
-        setFeedback({ text: translate(language, 'cloudSaved'), tone: 'info' })
+        cloudAudioPlayer.clearCache('tts:')
+        setFeedback({
+          text: translate(language, clearApiKey ? 'cloudVoiceClearApiKeyDone' : 'cloudSaved'),
+          tone: 'info',
+        })
       } else if (res.error) {
         setFeedback({ text: res.error, tone: 'error' })
       }
@@ -130,26 +139,39 @@ export const CloudVoiceSettings: React.FC<CloudVoiceSettingsProps> = ({
           </Field>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2 type-body text-ink">
+        <label className="flex cursor-pointer items-center gap-2 type-caption text-ink-muted">
           <input
             type="checkbox"
             checked={reuseCloudKey}
             onChange={(event) => setReuseCloudKey(event.target.checked)}
           />
-          <span>OpenAI Key</span>
+          <span>{translate(language, 'cloudVoiceReuseCloudKeyHint')}</span>
         </label>
 
         <Field
-          label={language === 'zh' ? '语音服务密钥' : 'Voice Key'}
+          label={`${translate(language, 'cloudVoiceSettingsTitle')} · ${translate(language, 'cloudApiKey')}`}
           htmlFor="cloud-voice-api-key"
         >
-          <Input
-            id="cloud-voice-api-key"
-            type="password"
-            value={apiKey}
-            placeholder={config?.apiKeyMask || 'sk-...'}
-            onChange={(event) => setApiKey(event.target.value)}
-          />
+          <div className="flex items-center gap-2">
+            <Input
+              id="cloud-voice-api-key"
+              type="password"
+              value={apiKey}
+              placeholder={config?.apiKeyMask || 'sk-...'}
+              onChange={(event) => setApiKey(event.target.value)}
+            />
+            {config?.hasApiKey && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                onClick={() => void submitVoiceConfig(true)}
+              >
+                {translate(language, 'cloudVoiceClearApiKey')}
+              </Button>
+            )}
+          </div>
         </Field>
 
         {feedback && (
@@ -159,9 +181,14 @@ export const CloudVoiceSettings: React.FC<CloudVoiceSettingsProps> = ({
         )}
 
         <div className="flex items-center gap-2">
-          <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={saving}
+            onClick={() => void submitVoiceConfig(false)}
+          >
             {saving ? <Spinner size={12} /> : null}
-            {language === 'zh' ? '保存语音设置' : 'Save voice settings'}
+            {`${translate(language, 'cloudSave')} · ${translate(language, 'cloudVoiceSettingsTitle')}`}
           </Button>
         </div>
       </div>

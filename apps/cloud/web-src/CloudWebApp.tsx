@@ -1,62 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Cloud,
-  FileText,
-  PanelRightClose,
-  PanelRightOpen,
-  Pencil,
-  RotateCcw,
-  X,
-} from 'lucide-react'
+import { PanelRightClose, PanelRightOpen, X } from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
-import {
-  BrandSeal,
-  IconButton,
-  Spinner,
-  StreamdownView,
-  StreamingTranscript,
-  Textarea,
-  type StreamingTranscriptHandle,
-} from '@pi-workbench/ui'
+import { BrandSeal, type StreamingTranscriptHandle } from '@pi-workbench/ui'
 import {
   Button,
   CLOUD_DEFAULT_ROLE_ID,
   Caption,
-  CloudApprovalCard,
-  CloudAudioBubble,
-  CloudChatComposer,
+  CloudChatPane,
   CloudEmbeddingSettings,
   CloudKnowledgeManager,
   CloudMcpManager,
-  CloudMessageActionBar,
   CloudNotificationSettings,
   CloudRoleEditorModal,
-  CloudRoleMobileBar,
   CloudRoleSidebar,
   CloudScheduleManager,
-  CloudSessionControls,
   CloudSkillsManager,
   CloudSubtaskManager,
-  CloudSubtaskStrip,
   CloudVoiceSettings,
   CloudWebSearchForm,
-  CloudTraceSection,
   DataText,
-  EmptyState,
   Field,
   Input,
   StatusText,
   Tab,
+  appendCloudRoleOptimisticMessage,
+  cloudAudioPlayer,
   cloudMcpStatusToInput,
+  computeCloudClearableUnread,
+  downloadCloudMarkdown,
   extractEarliestHistoryIndex,
   hydrateCloudMessage,
   hydrateCloudRoleHistory,
+  hydrateCloudRoleReactions,
   isCompanionRoleRow,
   mergeCloudSubagentRuns,
   prependCloudRoleHistory,
-  splitCompanionBubbles,
+  setCloudMessageReactions,
   stripCompanionSplitMarkers,
   switchCloudActiveRole,
+  useCloudOrderedTasks,
+  useCloudRoleAutoPlay,
   type CloudAttachmentRow,
   type CloudEmbeddingStatusView,
   type CloudKnowledgeDocItem,
@@ -94,7 +77,6 @@ import {
   applyTheme,
   applyWebFrame,
   buildWebClientCursorQuery,
-  formatTime,
   getAgentStatusLabel,
   resolveInitialLanguage,
   resolveInitialTheme,
@@ -182,19 +164,6 @@ function inferBrowserPushLabel(): string {
   return `${os} · ${browser}`
 }
 
-function triggerWebMarkdownDownload(filename: string, content: string): void {
-  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = safeName
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
 const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'chat', labelKey: 'cloudWebTabChat' },
   { id: 'tasks', labelKey: 'cloudWebTabTasks' },
@@ -205,248 +174,6 @@ const TAB_KEYS: ReadonlyArray<{ id: WebTab; labelKey: TranslationKey }> = [
   { id: 'memory', labelKey: 'cloudWebTabMemory' },
   { id: 'settings', labelKey: 'cloudWebTabSettings' },
 ]
-
-const WebChatMessageRow = React.memo(function WebChatMessageRow({
-  message,
-  language,
-  assistantLabel = 'CLOUD',
-  companionMode = false,
-  splitReplies = false,
-  hideTraces = false,
-  canRetry,
-  canEdit,
-  onRetry,
-  onEditResend,
-  reactions,
-  voiceEnabled = false,
-  onPlayTts,
-  onReplyTo,
-  onToggleReaction,
-}: {
-  message: CloudChatRow
-  language: Language
-  assistantLabel?: string
-  companionMode?: boolean
-  splitReplies?: boolean
-  hideTraces?: boolean
-  canRetry?: boolean
-  canEdit?: boolean
-  onRetry?: () => void
-  onEditResend?: (nextText: string) => void
-  reactions?: readonly string[]
-  voiceEnabled?: boolean
-  onPlayTts?: (text: string) => Promise<string | null>
-  onReplyTo?: () => void
-  onToggleReaction?: (reactionKey: string) => void | Promise<void>
-}) {
-  const isUser = message.role === 'user'
-  const [editing, setEditing] = useState(false)
-  const [editDraft, setEditDraft] = useState('')
-
-  const startEdit = () => {
-    setEditDraft(message.text)
-    setEditing(true)
-  }
-
-  const submitEdit = () => {
-    const clean = editDraft.trim()
-    if (!clean) return
-    setEditing(false)
-    onEditResend?.(clean)
-  }
-
-  const bubbles =
-    companionMode && splitReplies && !isUser && message.text
-      ? splitCompanionBubbles(message.text, Boolean(message.streaming))
-      : null
-
-  return (
-    <article
-      className={
-        companionMode
-          ? isUser
-            ? 'group flex flex-col items-end gap-1'
-            : 'group flex flex-col items-start gap-1'
-          : isUser
-            ? 'group flex flex-col gap-1 border-l-2 border-accent pl-3'
-            : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
-      }
-    >
-      <div
-        className={`flex w-full items-center gap-2 type-caption text-ink-muted ${
-          companionMode && isUser ? 'justify-end' : ''
-        }`}
-      >
-        <span className="type-eyebrow">{isUser ? 'YOU' : assistantLabel}</span>
-        <span className="type-data">{formatTime(message.at)}</span>
-        {message.streaming && (
-          <span
-            aria-label={translate(language, 'cloudWebStreamingAria')}
-            className="msg-streaming h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
-          />
-        )}
-        {!editing && (canEdit || canRetry) && (
-          <div
-            className={`${companionMode && isUser ? '' : 'ml-auto'} flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100`}
-          >
-            {canEdit && (
-              <IconButton
-                size="sm"
-                icon={Pencil}
-                label={translate(language, 'cloudEditResend')}
-                onClick={startEdit}
-              />
-            )}
-            {canRetry && (
-              <IconButton
-                size="sm"
-                icon={RotateCcw}
-                label={translate(language, 'cloudRetryLast')}
-                onClick={() => onRetry?.()}
-              />
-            )}
-          </div>
-        )}
-      </div>
-      {!isUser && !hideTraces && (
-        <CloudTraceSection
-          messageId={message.id}
-          thinking={message.thinking}
-          thinkingRedacted={message.thinkingRedacted}
-          thinkingDurationMs={message.thinkingDurationMs}
-          traces={message.traces}
-          isStreaming={Boolean(message.streaming)}
-          hasBodyText={Boolean(message.text.trim())}
-          language={language}
-        />
-      )}
-      {editing ? (
-        <div className="mt-1 flex w-full flex-col gap-2">
-          <Textarea
-            rows={3}
-            value={editDraft}
-            aria-label={translate(language, 'cloudEditResend')}
-            onChange={(event) => setEditDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                setEditing(false)
-              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault()
-                submitEdit()
-              }
-            }}
-          />
-          <div className="flex items-center gap-2">
-            <Button variant="primary" size="sm" onClick={submitEdit} disabled={!editDraft.trim()}>
-              {translate(language, 'cloudEditResendSubmit')}
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
-              {translate(language, 'cancel')}
-            </Button>
-          </div>
-        </div>
-      ) : (
-        message.text &&
-        (isUser ? (
-          <p
-            className={
-              companionMode
-                ? 'm-0 max-w-[85%] whitespace-pre-wrap break-words rounded border border-accent bg-panel px-3 py-2 type-body text-ink'
-                : 'm-0 whitespace-pre-wrap break-words type-body text-ink'
-            }
-          >
-            {message.text}
-          </p>
-        ) : bubbles && bubbles.length > 0 ? (
-          <div className="flex max-w-[88%] flex-col gap-1.5">
-            {bubbles.map((segment, segIdx) => {
-              const isTailStreaming = Boolean(message.streaming) && segIdx === bubbles.length - 1
-              return (
-                <div
-                  key={`${message.id}:b:${segIdx}`}
-                  className="chat-markdown rounded border border-rule-hairline bg-panel px-3 py-2 text-ink"
-                >
-                  <StreamdownView
-                    content={segment}
-                    isStreaming={isTailStreaming}
-                    showCursor={isTailStreaming}
-                    highlight={segment.length <= 20_000}
-                    language={language}
-                  />
-                </div>
-              )
-            })}
-          </div>
-        ) : (
-          <div
-            className={
-              companionMode
-                ? 'chat-markdown max-w-[88%] rounded border border-rule-hairline bg-panel px-3 py-2 text-ink'
-                : 'chat-markdown text-ink'
-            }
-          >
-            <StreamdownView
-              content={stripCompanionSplitMarkers(message.text, Boolean(message.streaming), '\n\n')}
-              isStreaming={Boolean(message.streaming)}
-              showCursor={Boolean(message.streaming)}
-              highlight={message.text.length <= 20_000}
-              language={language}
-            />
-          </div>
-        ))
-      )}
-      {message.attachments && message.attachments.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-          {message.attachments.map((att) =>
-            att.kind === 'audio' ? (
-              <CloudAudioBubble
-                key={att.id}
-                attachment={att}
-                language={language}
-                resolveAudioSrc={(item) => `/v1/attachments/${encodeURIComponent(item.id)}`}
-              />
-            ) : (
-              <a
-                key={att.id}
-                href={`/v1/attachments/${encodeURIComponent(att.id)}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex max-w-[240px] items-center gap-1.5 rounded border border-rule-divide bg-panel px-2 py-0.5 type-caption text-ink-muted hover:text-ink"
-              >
-                {att.kind === 'image' ? (
-                  <img
-                    src={`/v1/attachments/${encodeURIComponent(att.id)}`}
-                    alt={att.filename}
-                    loading="lazy"
-                    className="h-5 w-5 flex-shrink-0 rounded-sm object-cover"
-                  />
-                ) : (
-                  <FileText size={11} className="flex-shrink-0 text-ink-muted" aria-hidden="true" />
-                )}
-                <span className="truncate" title={att.filename}>
-                  {att.filename}
-                </span>
-              </a>
-            )
-          )}
-        </div>
-      )}
-      {!message.streaming && !editing && (!isUser || companionMode) && (
-        <CloudMessageActionBar
-          messageId={message.id}
-          text={message.text}
-          language={language}
-          reactions={reactions}
-          voiceEnabled={voiceEnabled && !isUser}
-          onPlayTts={!isUser ? onPlayTts : undefined}
-          onReplyTo={onReplyTo}
-          onToggleReaction={onToggleReaction}
-        />
-      )}
-      {message.error && <DataText className="text-danger">{message.error}</DataText>}
-    </article>
-  )
-})
 
 const SetupView: React.FC<{
   language: Language
@@ -743,10 +470,13 @@ export const CloudWebApp: React.FC = () => {
   const [voiceBusy, setVoiceBusy] = useState(false)
   const [voiceLoaded, setVoiceLoaded] = useState(false)
   const [replyToByRole, setReplyToByRole] = useState<Record<string, CloudReplyQuote>>({})
-  const [fetchedReactionsByRole, setFetchedReactionsByRole] = useState<
-    Record<string, Record<string, string[]>>
-  >({})
-  const ttsUrlCacheRef = useRef<Map<string, string>>(new Map())
+  const [isOffline, setIsOffline] = useState(() =>
+    typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? !navigator.onLine
+      : false
+  )
+  const [webToast, setWebToast] = useState<string | null>(null)
+  const webToastTimerRef = useRef<number | null>(null)
 
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([])
   const [mcpBusy, setMcpBusy] = useState(false)
@@ -762,6 +492,8 @@ export const CloudWebApp: React.FC = () => {
   const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
   const [sessionStatusBusy, setSessionStatusBusy] = useState(false)
   const [loadingHistoryRole, setLoadingHistoryRole] = useState<string | null>(null)
+  const [historyErrorByRole, setHistoryErrorByRole] = useState<Record<string, string>>({})
+  const [historyRetryNonce, setHistoryRetryNonce] = useState(0)
   const [loadingEarlierByRole, setLoadingEarlierByRole] = useState<Record<string, boolean>>({})
 
   const [roleDetails, setRoleDetails] = useState<CloudRoleDetailRow[]>([])
@@ -791,11 +523,12 @@ export const CloudWebApp: React.FC = () => {
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const heartbeatTimerRef = useRef<number | null>(null)
+  const pongWatchdogTimerRef = useRef<number | null>(null)
   const reconnectDelayRef = useRef(1000)
   const fatalStoppedRef = useRef(false)
   const mountedRef = useRef(true)
   const sessionStatusSeqRef = useRef(0)
-  const rehydratingRoleRef = useRef<string | null>(null)
+  const rehydratingRolesRef = useRef<Set<string>>(new Set())
   const memoryDocsRoleRef = useRef<string | null>(null)
   const currentPushSubIdRef = useRef<string | null>(
     (() => {
@@ -845,6 +578,10 @@ export const CloudWebApp: React.FC = () => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (webToastTimerRef.current !== null) {
+        window.clearTimeout(webToastTimerRef.current)
+        webToastTimerRef.current = null
+      }
     }
   }, [])
 
@@ -853,10 +590,28 @@ export const CloudWebApp: React.FC = () => {
     [language]
   )
 
+  const showWebToast = useCallback((message: string) => {
+    setWebToast(message)
+    if (webToastTimerRef.current !== null) {
+      window.clearTimeout(webToastTimerRef.current)
+    }
+    webToastTimerRef.current = window.setTimeout(() => {
+      webToastTimerRef.current = null
+      setWebToast(null)
+    }, 2600)
+  }, [])
+
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current)
       reconnectTimerRef.current = null
+    }
+  }, [])
+
+  const clearPongWatchdog = useCallback(() => {
+    if (pongWatchdogTimerRef.current !== null) {
+      window.clearTimeout(pongWatchdogTimerRef.current)
+      pongWatchdogTimerRef.current = null
     }
   }, [])
 
@@ -865,7 +620,8 @@ export const CloudWebApp: React.FC = () => {
       window.clearInterval(heartbeatTimerRef.current)
       heartbeatTimerRef.current = null
     }
-  }, [])
+    clearPongWatchdog()
+  }, [clearPongWatchdog])
 
   const closeSocket = useCallback(() => {
     clearReconnectTimer()
@@ -885,18 +641,21 @@ export const CloudWebApp: React.FC = () => {
   const showExpired = useCallback(
     (nextMe?: WebMe) => {
       closeSocket()
+      cloudAudioPlayer.stop()
+      cloudAudioPlayer.clearCache()
       fatalStoppedRef.current = false
       lastSeqRef.current = 0
       lastBootIdRef.current = null
       lastMarkReadRef.current = null
       sessionStatusSeqRef.current += 1
-      rehydratingRoleRef.current = null
+      rehydratingRolesRef.current.clear()
       memoryDocsRoleRef.current = null
       setSession(INITIAL_WEB_SESSION_STATE)
       setBannerError(null)
       setDraftsByRole({})
       setAttachmentsByRole({})
       setUploadingByRole({})
+      setReplyToByRole({})
       setAnswerDrafts({})
       setInstructionDrafts({})
       setPairCode(null)
@@ -917,13 +676,21 @@ export const CloudWebApp: React.FC = () => {
       setPendingKnowledgeDocId(null)
       setWebSearchConfig(null)
       setWebSearchLoaded(false)
+      setEmbeddingConfig(null)
+      setEmbeddingLoaded(false)
+      setVoiceConfig(null)
+      setVoiceLoaded(false)
       setMcpServers([])
       setApprovalPolicies([])
       setMcpLoaded(false)
+      setSkills([])
+      setSkillsRuntime(null)
+      setSkillsLoaded(false)
       setNotifyConfig(null)
       setNotifyLoaded(false)
       setSessionStatus(null)
       setLoadingHistoryRole(null)
+      setHistoryErrorByRole({})
       setLoadingEarlierByRole({})
       setRoleDetails([])
       setRoleTemplates([])
@@ -980,20 +747,11 @@ export const CloudWebApp: React.FC = () => {
     at: number
   } | null>(null)
 
-  const computeClearableUnread = useCallback((state: WebSessionState, targetRoleId?: string) => {
-    const roleId = targetRoleId?.trim() || state.activeRoleId || CLOUD_DEFAULT_ROLE_ID
-    const otherUnread = state.roles.reduce(
-      (sum, role) => (role.id === roleId ? sum : sum + role.unreadCount),
-      0
-    )
-    const activeUnread = state.roles.find((role) => role.id === roleId)?.unreadCount ?? 0
-    return {
-      roleId,
-      otherUnread,
-      activeUnread,
-      clearable: Math.max(activeUnread, state.unreadCount - otherUnread),
-    }
-  }, [])
+  const computeClearableUnread = useCallback(
+    (state: WebSessionState, targetRoleId?: string) =>
+      computeCloudClearableUnread(state.roles, state.activeRoleId, state.unreadCount, targetRoleId),
+    []
+  )
 
   const markRead = useCallback(
     (targetRoleId?: string) => {
@@ -1371,21 +1129,40 @@ export const CloudWebApp: React.FC = () => {
     [request, session.activeRoleId]
   )
 
-  const refreshBrowserPushState = useCallback(async () => {
-    if (!browserPushSupported) return
-    try {
-      setBrowserPushPermission(Notification.permission)
-      const reg = await navigator.serviceWorker.getRegistration('/')
-      if (!reg) {
+  const refreshBrowserPushState = useCallback(
+    async (serverSubs?: CloudNotificationConfigView['subscriptions']) => {
+      if (!browserPushSupported) return
+      try {
+        setBrowserPushPermission(Notification.permission)
+        const reg = await navigator.serviceWorker.getRegistration('/')
+        if (!reg) {
+          setBrowserPushSubscribed(false)
+          return
+        }
+        const sub = await reg.pushManager.getSubscription()
+        if (!sub) {
+          setBrowserPushSubscribed(false)
+          return
+        }
+        // 核对服务端订阅列表：若当前订阅已在服务端被移除则同步显示为未订阅
+        if (Array.isArray(serverSubs)) {
+          const localHost = new URL(sub.endpoint).host
+          const subId = currentPushSubIdRef.current
+          const existsOnServer = serverSubs.some(
+            (item) =>
+              item.kind === 'web_push' &&
+              (subId ? item.id === subId : item.endpointHost === localHost)
+          )
+          setBrowserPushSubscribed(existsOnServer)
+          return
+        }
+        setBrowserPushSubscribed(true)
+      } catch {
         setBrowserPushSubscribed(false)
-        return
       }
-      const sub = await reg.pushManager.getSubscription()
-      setBrowserPushSubscribed(Boolean(sub))
-    } catch {
-      setBrowserPushSubscribed(false)
-    }
-  }, [browserPushSupported])
+    },
+    [browserPushSupported]
+  )
 
   const loadNotifyConfig = useCallback(async () => {
     setNotifyBusy(true)
@@ -1393,8 +1170,10 @@ export const CloudWebApp: React.FC = () => {
       const res = await request<CloudNotificationConfigView>('GET', '/v1/notifications/config')
       if (res.ok && res.payload) {
         setNotifyConfig(res.payload)
+        await refreshBrowserPushState(res.payload.subscriptions)
+      } else {
+        await refreshBrowserPushState()
       }
-      await refreshBrowserPushState()
       setNotifyLoaded(true)
     } finally {
       setNotifyBusy(false)
@@ -1569,12 +1348,24 @@ export const CloudWebApp: React.FC = () => {
       opened = true
       reconnectDelayRef.current = 1000
       setWsStatus('open')
+      setBannerError(null)
       clearHeartbeatTimer()
-      // 25s 应用层心跳保活，防止反代/NAT 静默断开后前端迟迟无感知
+      // 25s 应用层心跳保活 + 10s 僵尸连接看门狗：发 ping 后 10s 内无任何入站帧则主动断开触发重连
       heartbeatTimerRef.current = window.setInterval(() => {
         if (wsRef.current === socket && socket.readyState === WebSocket.OPEN) {
           try {
             socket.send(JSON.stringify({ v: 1, type: 'ping', at: Date.now() }))
+            clearPongWatchdog()
+            pongWatchdogTimerRef.current = window.setTimeout(() => {
+              pongWatchdogTimerRef.current = null
+              if (wsRef.current === socket) {
+                try {
+                  socket.close()
+                } catch {
+                  // ignore
+                }
+              }
+            }, 10_000)
           } catch {
             // 忽略发送异常，交由 close 事件重连
           }
@@ -1584,6 +1375,7 @@ export const CloudWebApp: React.FC = () => {
 
     socket.addEventListener('message', (event) => {
       if (wsRef.current !== socket) return
+      clearPongWatchdog()
       let frame: unknown
       try {
         frame = JSON.parse(String(event.data)) as unknown
@@ -1592,6 +1384,9 @@ export const CloudWebApp: React.FC = () => {
       }
       if (frame && typeof frame === 'object') {
         const obj = frame as Record<string, unknown>
+        if (obj.type === 'snapshot') {
+          setBannerError(null)
+        }
         if (obj.type === 'error') {
           if (obj.message) setBannerError(String(obj.message))
           if (obj.fatal === true) {
@@ -1626,13 +1421,33 @@ export const CloudWebApp: React.FC = () => {
       clearHeartbeatTimer()
       setWsStatus('closed')
     })
-  }, [clearReconnectTimer, clearHeartbeatTimer, showExpired])
+  }, [clearReconnectTimer, clearHeartbeatTimer, clearPongWatchdog, showExpired])
+
+  // 监听浏览器网络断线/恢复，断网显示离线横幅、恢复联网后立即重置退避重连
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true)
+    const onOnline = () => {
+      setIsOffline(false)
+      if (authenticatedRef.current && !fatalStoppedRef.current) {
+        const ws = wsRef.current
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          reconnectDelayRef.current = 1000
+          connectSocket()
+        }
+      }
+    }
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('online', onOnline)
+    return () => {
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [connectSocket])
 
   // 同步文档主题、语言与云端 Web 标记（保证 Portal 弹窗也受移动端 16px 防缩放规则覆盖）
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
+    applyTheme(theme)
     document.documentElement.setAttribute('data-cloud-web', 'true')
-    document.documentElement.classList.toggle('dark', theme === 'dark')
   }, [theme])
 
   useEffect(() => {
@@ -1674,7 +1489,7 @@ export const CloudWebApp: React.FC = () => {
     return () => closeSocket()
   }, [view, connectSocket, loadAuxiliary, loadRoles, closeSocket])
 
-  // 响应首屏与后续推送点击哈希/角色查询参数定位（同时带 #subtasks 与 ?role= 时保留 subtasks 标签页，且不重复加载角色）
+  // 响应首屏与后续推送点击哈希/角色查询参数及 Service Worker postMessage 导航定位
   useEffect(() => {
     if (view !== 'app') return
     const syncLocationTarget = () => {
@@ -1691,11 +1506,30 @@ export const CloudWebApp: React.FC = () => {
     }
     syncLocationTarget()
     const onLocationChange = () => syncLocationTarget()
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | { type?: string; url?: string; roleId?: string; tab?: string }
+        | undefined
+      if (!data || data.type !== 'cloud:navigate') return
+      if (data.url && data.url.includes('#subtasks')) {
+        setTab('subtasks')
+        void loadSubtasks()
+      } else if (data.tab && TAB_KEYS.some((item) => item.id === data.tab)) {
+        setTab(data.tab as WebTab)
+      } else if (data.roleId) {
+        setTab('chat')
+      }
+      if (data.roleId && data.roleId !== sessionRef.current.activeRoleId) {
+        selectRole(data.roleId, { syncUrl: true })
+      }
+    }
     window.addEventListener('hashchange', onLocationChange)
     window.addEventListener('popstate', onLocationChange)
+    navigator.serviceWorker?.addEventListener('message', onSwMessage)
     return () => {
       window.removeEventListener('hashchange', onLocationChange)
       window.removeEventListener('popstate', onLocationChange)
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage)
     }
   }, [view, loadSubtasks, selectRole])
 
@@ -1719,36 +1553,43 @@ export const CloudWebApp: React.FC = () => {
       ? true
       : Boolean(session.roleChats[session.activeRoleId]?.loadedHistory)
 
-  // 单一非默认角色历史补拉入口（首切角色与 WS 重连 snapshot 重置 loadedHistory=false 共用，统一 limit=100）
+  // 单一非默认角色历史补拉入口：按角色维度防并发（支持 B→A→B 快速切换），失败保留重试入口
   useEffect(() => {
     if (view !== 'app') return
     const roleId = session.activeRoleId
     if (roleId === CLOUD_DEFAULT_ROLE_ID || activeRoleHistoryLoaded) return
-    if (rehydratingRoleRef.current === roleId) return
-    rehydratingRoleRef.current = roleId
+    if (rehydratingRolesRef.current.has(roleId)) return
+    rehydratingRolesRef.current.add(roleId)
     setLoadingHistoryRole(roleId)
-    let cancelled = false
-    void request<{ messages?: unknown[] }>(
+    setHistoryErrorByRole((prev) => {
+      if (!prev[roleId]) return prev
+      const next = { ...prev }
+      delete next[roleId]
+      return next
+    })
+    void request<{ messages?: unknown[]; error?: string }>(
       'GET',
       `/v1/session/history?roleId=${encodeURIComponent(roleId)}&limit=100`
     )
       .then((res) => {
-        if (cancelled) return
         if (res.ok && Array.isArray(res.payload?.messages)) {
           const hydrated = res.payload.messages.map((item) => hydrateCloudMessage(item))
           setSession((prev) => hydrateCloudRoleHistory(prev, roleId, hydrated))
+        } else {
+          const errText = res.payload?.error || translate(languageRef.current, 'cloudHistoryLoadFailed')
+          setHistoryErrorByRole((prev) => ({ ...prev, [roleId]: errText }))
         }
+      })
+      .catch((err: unknown) => {
+        const errText =
+          err instanceof Error ? err.message : translate(languageRef.current, 'cloudHistoryLoadFailed')
+        setHistoryErrorByRole((prev) => ({ ...prev, [roleId]: errText }))
       })
       .finally(() => {
-        if (rehydratingRoleRef.current === roleId) {
-          rehydratingRoleRef.current = null
-        }
+        rehydratingRolesRef.current.delete(roleId)
         setLoadingHistoryRole((current) => (current === roleId ? null : current))
       })
-    return () => {
-      cancelled = true
-    }
-  }, [view, session.activeRoleId, activeRoleHistoryLoaded, request])
+  }, [view, session.activeRoleId, activeRoleHistoryLoaded, historyRetryNonce, request])
 
   // 助手回复结束时刷新上下文占用与思考档位状态
   const prevCanStopReplyRef = useRef(false)
@@ -1810,13 +1651,8 @@ export const CloudWebApp: React.FC = () => {
       `/v1/roles/${encodeURIComponent(target)}/reactions`
     ).then((res) => {
       if (!res.ok || !Array.isArray(res.payload?.reactions)) return
-      const grouped: Record<string, string[]> = {}
-      for (const row of res.payload.reactions) {
-        const list = grouped[row.messageId] ?? []
-        if (!list.includes(row.reactionKey)) list.push(row.reactionKey)
-        grouped[row.messageId] = list
-      }
-      setFetchedReactionsByRole((prev) => ({ ...prev, [target]: grouped }))
+      const rows = res.payload.reactions
+      setSession((prev) => hydrateCloudRoleReactions(prev, target, rows))
     })
   }, [view, session.activeRoleId, request])
 
@@ -1848,21 +1684,6 @@ export const CloudWebApp: React.FC = () => {
     if (tab === 'chat' && !document.hidden && computeClearableUnread(sessionRef.current).clearable > 0) {
       markRead(sessionRef.current.activeRoleId)
     }
-    const onVisible = () => {
-      if (
-        !document.hidden &&
-        tabRef.current === 'chat' &&
-        computeClearableUnread(sessionRef.current).clearable > 0
-      ) {
-        markRead(sessionRef.current.activeRoleId)
-      }
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    window.addEventListener('focus', onVisible)
-    return () => {
-      document.removeEventListener('visibilitychange', onVisible)
-      window.removeEventListener('focus', onVisible)
-    }
   }, [
     view,
     tab,
@@ -1874,6 +1695,32 @@ export const CloudWebApp: React.FC = () => {
     computeClearableUnread,
     markRead,
   ])
+
+  useEffect(() => {
+    if (view !== 'app') return
+    const onVisible = () => {
+      if (
+        !document.hidden &&
+        tabRef.current === 'chat' &&
+        computeClearableUnread(sessionRef.current).clearable > 0
+      ) {
+        markRead(sessionRef.current.activeRoleId)
+      }
+      if (!document.hidden && authenticatedRef.current && !fatalStoppedRef.current) {
+        const ws = wsRef.current
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          reconnectDelayRef.current = 1000
+          connectSocket()
+        }
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+    }
+  }, [view, computeClearableUnread, markRead, connectSocket])
 
   const toggleTheme = () => {
     const next: WebTheme = theme === 'dark' ? 'light' : 'dark'
@@ -1897,7 +1744,7 @@ export const CloudWebApp: React.FC = () => {
         const res = await apiUploadBinary<{ attachment?: CloudAttachmentRow; error?: string }>(
           '/v1/attachments',
           file,
-          {},
+          { 'x-role-id': targetRoleId },
           () => void handleUnauthorized()
         )
         if (!res.ok || !res.payload?.attachment) {
@@ -1926,10 +1773,11 @@ export const CloudWebApp: React.FC = () => {
     const currentAtts = attachmentsByRole[roleId] ?? []
     const attachmentIds = currentAtts.map((item) => item.id)
     if (!body && attachmentIds.length === 0) return
+    const clientMessageId = makeClientMessageId()
     const ok = sendFrame({
       type: 'say',
       text: body,
-      clientMessageId: makeClientMessageId(),
+      clientMessageId,
       roleId,
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     })
@@ -1942,7 +1790,17 @@ export const CloudWebApp: React.FC = () => {
       delete next[roleId]
       return next
     })
-    setSession((prev) => ({ ...prev, awaySummary: null }))
+    setSession((prev) => ({
+      ...appendCloudRoleOptimisticMessage(prev, roleId, {
+        id: clientMessageId,
+        role: 'user',
+        text: body,
+        at: Date.now(),
+        traces: [],
+        ...(currentAtts.length > 0 ? { attachments: currentAtts } : {}),
+      }),
+      awaySummary: null,
+    }))
     transcriptRef.current?.scrollToBottom()
   }
 
@@ -2034,6 +1892,7 @@ export const CloudWebApp: React.FC = () => {
       ),
     [session.tasks]
   )
+  const orderedTasks = useCloudOrderedTasks(session.tasks)
   const runningSubtasksCount = useMemo(
     () => session.subagentRuns.filter((r) => r.status === 'running').length,
     [session.subagentRuns]
@@ -2049,31 +1908,64 @@ export const CloudWebApp: React.FC = () => {
     setShowCompanionTech(Boolean(activeRoleSummary?.companionConfig?.showTechnicalDetails))
   }, [session.activeRoleId, activeRoleSummary?.companionConfig?.showTechnicalDetails])
 
+  const handleTranscribeAudio = useCallback(
+    async (attachmentId: string, force?: boolean): Promise<string | null> => {
+      const res = await request<{ ok?: boolean; transcript?: string; error?: string }>(
+        'POST',
+        '/v1/voice/transcribe',
+        { attachmentId, ...(force ? { force: true } : {}) }
+      )
+      if (!res.ok) {
+        if (res.payload?.error) pushLocalNotice('error', res.payload.error)
+        return null
+      }
+      return res.payload?.transcript ?? null
+    },
+    [request, pushLocalNotice]
+  )
+
   const handlePlayTts = useCallback(
     async (text: string): Promise<string | null> => {
       const roleId = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
-      const cacheKey = `${roleId}:${text}`
-      const cached = ttsUrlCacheRef.current.get(cacheKey)
-      if (cached) return cached
+      const voiceCfg = activeRoleSummary?.companionConfig?.voice
       const res = await request<{
         ok?: boolean
         audioBase64?: string
         mimeType?: string
         error?: string
-      }>('POST', '/v1/voice/tts', { text, roleId })
+      }>('POST', '/v1/voice/tts', {
+        text,
+        roleId,
+        ...(voiceCfg?.enabled && voiceCfg.voiceId?.trim()
+          ? { voiceId: voiceCfg.voiceId.trim() }
+          : {}),
+        ...(voiceCfg?.enabled && typeof voiceCfg.speed === 'number'
+          ? { speed: voiceCfg.speed }
+          : {}),
+      })
       if (!res.ok || !res.payload?.audioBase64) {
         if (res.payload?.error) pushLocalNotice('error', res.payload.error)
         return null
       }
-      const dataUrl = `data:${res.payload.mimeType || 'audio/mpeg'};base64,${res.payload.audioBase64}`
-      ttsUrlCacheRef.current.set(cacheKey, dataUrl)
-      return dataUrl
+      return cloudAudioPlayer.base64ToBlobUrl(
+        res.payload.audioBase64,
+        res.payload.mimeType || 'audio/mpeg'
+      )
     },
-    [session.activeRoleId, request, pushLocalNotice]
+    [session.activeRoleId, activeRoleSummary?.companionConfig?.voice, request, pushLocalNotice]
   )
 
+  useCloudRoleAutoPlay({
+    roleId: session.activeRoleId,
+    messages: session.messages,
+    globalVoiceEnabled: Boolean(voiceConfig?.enabled),
+    roleVoiceEnabled: Boolean(activeRoleSummary?.companionConfig?.voice?.enabled),
+    roleAutoPlay: Boolean(activeRoleSummary?.companionConfig?.voice?.autoPlay),
+    onSynthesizeTts: handlePlayTts,
+  })
+
   const handleToggleReaction = useCallback(
-    async (messageId: string, reactionKey: string) => {
+    async (reactionKey: string, messageId: string) => {
       const target = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
       const res = await request<{ ok?: boolean; reactions?: string[] }>(
         'POST',
@@ -2081,90 +1973,41 @@ export const CloudWebApp: React.FC = () => {
         { messageId, reactionKey, action: 'toggle' }
       )
       if (res.ok && Array.isArray(res.payload?.reactions)) {
-        setFetchedReactionsByRole((prev) => ({
-          ...prev,
-          [target]: {
-            ...(prev[target] ?? {}),
-            [messageId]: res.payload!.reactions!,
-          },
-        }))
+        const nextList = res.payload.reactions
+        setSession((prev) => setCloudMessageReactions(prev, target, messageId, nextList))
       }
     },
     [session.activeRoleId, request]
   )
 
-  const activeReactionsMap = useMemo(
-    () => ({
-      ...(fetchedReactionsByRole[session.activeRoleId] ?? {}),
-      ...(session.reactionsByRole?.[session.activeRoleId] ?? {}),
-    }),
-    [fetchedReactionsByRole, session.reactionsByRole, session.activeRoleId]
+  const handleReplyToMessage = useCallback(
+    (message: CloudChatRow) => {
+      const targetRoleId = session.activeRoleId || CLOUD_DEFAULT_ROLE_ID
+      const roleLabel = activeRoleSummary?.name || 'CLOUD'
+      setReplyToByRole((prev) => ({
+        ...prev,
+        [targetRoleId]: {
+          id: message.id,
+          senderLabel: message.role === 'user' ? 'YOU' : roleLabel,
+          preview: stripCompanionSplitMarkers(message.text)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 100),
+        },
+      }))
+    },
+    [session.activeRoleId, activeRoleSummary?.name]
   )
 
-  const renderedMessages = useMemo(() => {
-    if (session.messages.length === 0) return null
-    let lastUserIndex = -1
-    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
-      if (session.messages[i].role === 'user') {
-        lastUserIndex = i
-        break
-      }
-    }
-    const canRewindNow = !session.canStopReply && wsStatus === 'open' && lastUserIndex >= 0
-    const roleLabel = activeRoleSummary?.name || 'CLOUD'
-    return session.messages.map((message, index) => {
-      const isLastUser = index === lastUserIndex
-      const isLastMessage = index === session.messages.length - 1
-      return (
-        <WebChatMessageRow
-          key={`${session.activeRoleId}:${message.id}`}
-          message={message}
-          language={language}
-          assistantLabel={roleLabel}
-          companionMode={isCompanionMode}
-          splitReplies={companionSplitReplies}
-          hideTraces={isCompanionMode && !showCompanionTech}
-          canEdit={canRewindNow && isLastUser}
-          canRetry={canRewindNow && isLastMessage}
-          onRetry={canRewindNow && isLastMessage ? handleRetryLast : undefined}
-          onEditResend={canRewindNow && isLastUser ? handleEditResendLast : undefined}
-          reactions={activeReactionsMap[message.id]}
-          voiceEnabled={Boolean(voiceConfig?.enabled)}
-          onPlayTts={handlePlayTts}
-          onReplyTo={() =>
-            setReplyToByRole((prev) => ({
-              ...prev,
-              [session.activeRoleId]: {
-                id: message.id,
-                senderLabel: message.role === 'user' ? 'YOU' : roleLabel,
-                preview: stripCompanionSplitMarkers(message.text)
-                  .replace(/\s+/g, ' ')
-                  .trim()
-                  .slice(0, 100),
-              },
-            }))
-          }
-          onToggleReaction={(key) => handleToggleReaction(message.id, key)}
-        />
-      )
-    })
-  }, [
-    session.messages,
-    session.activeRoleId,
-    session.canStopReply,
-    wsStatus,
-    activeRoleSummary?.name,
-    isCompanionMode,
-    companionSplitReplies,
-    showCompanionTech,
-    language,
-    handleRetryLast,
-    handleEditResendLast,
-    activeReactionsMap,
-    voiceConfig?.enabled,
-    handlePlayTts,
-    handleToggleReaction,
-  ])
+  const activeReactionsMap = useMemo(
+    () => session.reactionsByRole?.[session.activeRoleId] ?? {},
+    [session.reactionsByRole, session.activeRoleId]
+  )
+
+  const resolveWebAttachmentHref = useCallback(
+    (att: CloudAttachmentRow) => `/v1/attachments/${encodeURIComponent(att.id)}`,
+    []
+  )
 
   if (view === 'loading') {
     return (
@@ -2307,6 +2150,15 @@ export const CloudWebApp: React.FC = () => {
         </div>
       </header>
 
+      {isOffline && (
+        <div
+          role="status"
+          className="safe-x flex-shrink-0 border-b border-warning/30 bg-warning/10 px-4 py-1.5 type-caption text-warning"
+        >
+          {t('cloudWebOfflineBanner')}
+        </div>
+      )}
+
       {bannerError && (
         <div
           role="alert"
@@ -2365,251 +2217,194 @@ export const CloudWebApp: React.FC = () => {
               onCreateRole={() => void openRoleEditor(null)}
               onEditRole={(roleId) => void openRoleEditor(roleId)}
             />
-            <section className="chat flex min-h-0 min-w-0 flex-1 flex-col">
-              <CloudRoleMobileBar
-                roles={activeRolesList}
-                archivedRoles={archivedRolesList}
-                activeRoleId={session.activeRoleId}
-                language={language}
-                onSelectRole={(roleId) => selectRole(roleId)}
-                onCreateRole={() => void openRoleEditor(null)}
-                onEditRole={(roleId) => void openRoleEditor(roleId)}
-              />
-              {isCompanionMode && !showCompanionTech ? (
-                <div className="flex items-center justify-between gap-2 border-b border-rule-hairline bg-panel px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="type-label truncate text-ink">
-                        {activeRoleSummary?.name || 'CLOUD'}
-                      </span>
-                      <span className="type-caption rounded-sm border border-accent bg-sunken px-1 text-accent">
-                        {t('cloudRolesCompanionBadge')}
-                      </span>
-                      {session.canStopReply && (
-                        <span className="type-caption text-ink-muted">
-                          {t('cloudRolesCompanionTyping')}
-                        </span>
-                      )}
-                    </div>
-                    {activeRoleSummary?.companionConfig?.relationship && (
-                      <p className="m-0 truncate type-caption text-ink-subtle">
-                        {activeRoleSummary.companionConfig.relationship}
-                      </p>
-                    )}
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setShowCompanionTech(true)}
-                  >
-                    {t('cloudRolesShowTechDetails')}
-                  </Button>
-                </div>
-              ) : (
-                <>
-                  {isCompanionMode && (
-                    <div className="flex items-center justify-end border-b border-rule-hairline bg-panel px-3 py-1">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setShowCompanionTech(false)}
-                      >
-                        {t('cloudRolesHideTechDetails')}
-                      </Button>
-                    </div>
-                  )}
-                  <CloudSessionControls
-                    key={`controls:${session.activeRoleId}`}
-                    status={sessionStatus}
-                    loading={sessionStatusBusy}
-                    busy={session.canStopReply}
-                    language={language}
-                    assistantLabel={activeRoleSummary?.name || 'CLOUD'}
-                    onRefresh={() => loadSessionStatus(session.activeRoleId)}
-                    onCompact={async () => {
-                      const reqRoleId = session.activeRoleId
-                      const res = await request<{ ok?: boolean; error?: string }>(
-                        'POST',
-                        '/v1/session/compact',
-                        { roleId: reqRoleId }
-                      )
-                      if (!res.ok) {
-                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
-                      }
-                      pushLocalNotice('info', t('cloudSessionCompacted'))
-                      if (sessionRef.current.activeRoleId === reqRoleId) {
-                        await loadSessionStatus(reqRoleId)
-                      }
-                      return { ok: true }
-                    }}
-                    onChangeThinking={async (level) => {
-                      const reqRoleId = session.activeRoleId
-                      const res = await request<{
-                        ok?: boolean
-                        thinkingLevel?: string
-                        error?: string
-                      }>('PUT', '/v1/session/thinking', { level, roleId: reqRoleId })
-                      if (!res.ok) {
-                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
-                      }
-                      if (sessionRef.current.activeRoleId === reqRoleId) {
-                        setSessionStatus((prev) =>
-                          prev ? { ...prev, thinkingLevel: res.payload?.thinkingLevel ?? level } : prev
-                        )
-                      }
-                      pushLocalNotice('info', t('cloudSessionThinkingUpdated'))
-                      return { ok: true }
-                    }}
-                    onExportMarkdown={async () => {
-                      const res = await request<{
-                        ok?: boolean
-                        filename?: string
-                        content?: string
-                        error?: string
-                      }>(
-                        'GET',
-                        `/v1/session/export?lang=${language}&roleId=${encodeURIComponent(session.activeRoleId)}`
-                      )
-                      if (!res.ok || typeof res.payload?.content !== 'string') {
-                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
-                      }
-                      triggerWebMarkdownDownload(
-                        res.payload.filename || 'pi-cloud-session.md',
-                        res.payload.content
-                      )
-                      pushLocalNotice('info', t('cloudSessionExported'))
-                      return { ok: true }
-                    }}
-                    onSearchHistory={searchHistory}
-                  />
-                </>
-              )}
-              <StreamingTranscript
-                key={`transcript:${session.activeRoleId}`}
-                ref={transcriptRef}
-                messageCount={session.messages.length}
-                tailKey={session.messages[session.messages.length - 1]?.id ?? null}
-                scrollToBottomLabel={t('scrollToBottom')}
-                newMessagesLabel={(count) => t('newMessages', { count })}
-              >
-                {earliestHistoryIndex !== null && earliestHistoryIndex > 0 && (
-                  <div className="flex justify-center py-1">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={loadingEarlierHistory}
-                      onClick={() => void loadEarlierHistory()}
-                    >
-                      {loadingEarlierHistory
-                        ? t('cloudHistoryLoading')
-                        : t('cloudHistoryLoadEarlier', { count: earliestHistoryIndex })}
-                    </Button>
-                  </div>
-                )}
-                {session.awaySummary?.text && session.activeRoleId === CLOUD_DEFAULT_ROLE_ID && (
-                  <div role="status" className="border border-rule-divide bg-panel px-3 py-2">
-                    <p className="m-0 type-label text-ink">{t('cloudAwaySummaryTitle')}</p>
-                    <p className="m-0 mt-0.5 whitespace-pre-wrap type-caption text-ink-muted">
-                      {session.awaySummary.text}
-                    </p>
-                  </div>
-                )}
-                {loadingHistoryRole === session.activeRoleId ? (
-                  <div className="flex flex-1 items-center justify-center gap-2 py-12 type-caption text-ink-muted">
-                    <Spinner size={15} />
-                    <span>{t('cloudRolesLoadingHistory')}</span>
-                  </div>
-                ) : session.messages.length === 0 ? (
-                  <EmptyState
-                    icon={Cloud}
-                    title={activeRoleSummary?.name || t('cloudWebTitle')}
-                    description={activeRoleSummary?.description || t('cloudSessionEmpty')}
-                  />
-                ) : (
-                  renderedMessages
-                )}
-              </StreamingTranscript>
-
-              {(session.pendingApprovals.length > 0 || runningSubtasksCount > 0) && (
-                <div className="safe-x flex flex-shrink-0 flex-col gap-2 border-t border-rule-divide bg-surface px-3 py-2">
-                  {session.pendingApprovals.map((approval) => (
-                    <CloudApprovalCard
-                      key={approval.requestId}
-                      approval={approval}
-                      roles={activeRolesList}
-                      language={language}
-                      onRespond={(requestId, action, reason) => {
-                        sendFrame({
-                          type: 'approval_response',
-                          requestId,
-                          action,
-                          ...(reason ? { reason } : {}),
-                        })
-                      }}
-                    />
-                  ))}
-                  <CloudSubtaskStrip
-                    runs={session.subagentRuns}
-                    language={language}
-                    onCancel={(runId) => {
-                      sendFrame({ type: 'cancel_subtask', runId })
-                    }}
-                    onOpenPanel={() => {
-                      setTab('subtasks')
-                      void loadSubtasks()
-                    }}
-                  />
-                </div>
-              )}
-
-              <CloudChatComposer
-                className="composer safe-x flex-shrink-0 border-t border-rule-divide bg-panel"
-                value={draft}
-                onChange={setDraftForCurrentRole}
-                onSend={sendChat}
-                canStopReply={session.canStopReply}
-                onStopReply={() =>
-                  sendFrame({ type: 'stop_reply', roleId: session.activeRoleId })
+            <CloudChatPane
+              sectionClassName="chat flex min-h-0 min-w-0 flex-1 flex-col"
+              approvalsBarClassName="safe-x flex flex-shrink-0 flex-col gap-2 border-t border-rule-divide bg-surface px-3 py-2"
+              composerClassName="composer safe-x flex-shrink-0 border-t border-rule-divide bg-panel"
+              composerStopButtonVariant="secondary"
+              composerShortcutClassName="hidden text-ink-muted sm:inline"
+              composerStatusClassName="ml-auto text-accent"
+              language={language}
+              activeRoleId={session.activeRoleId}
+              activeRoles={activeRolesList}
+              archivedRoles={archivedRolesList}
+              activeRoleSummary={activeRoleSummary}
+              onSelectRole={(roleId) => selectRole(roleId)}
+              onCreateRole={() => void openRoleEditor(null)}
+              onEditRole={(roleId) => void openRoleEditor(roleId)}
+              isCompanionMode={isCompanionMode}
+              companionSplitReplies={companionSplitReplies}
+              showCompanionTech={showCompanionTech}
+              onToggleCompanionTech={setShowCompanionTech}
+              sessionStatus={sessionStatus}
+              sessionStatusLoading={sessionStatusBusy}
+              canStopReply={session.canStopReply}
+              agentStatus={session.agentStatus}
+              agentStatusText={
+                session.agentStatus === 'thinking' || session.agentStatus === 'replying'
+                  ? agentLabel
+                  : ''
+              }
+              onRefreshSessionStatus={() => loadSessionStatus(session.activeRoleId)}
+              onCompactSession={async () => {
+                const reqRoleId = session.activeRoleId
+                const res = await request<{ ok?: boolean; error?: string }>(
+                  'POST',
+                  '/v1/session/compact',
+                  { roleId: reqRoleId }
+                )
+                if (!res.ok) {
+                  return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
                 }
-                agentStatus={session.agentStatus}
-                agentStatusText={
-                  session.agentStatus === 'thinking' || session.agentStatus === 'replying'
-                    ? agentLabel
-                    : ''
+                pushLocalNotice('info', t('cloudSessionCompacted'))
+                if (sessionRef.current.activeRoleId === reqRoleId) {
+                  await loadSessionStatus(reqRoleId)
                 }
-                attachments={pendingAttachments}
-                resolveAttachmentThumbUrl={resolveAttachmentThumbUrl}
-                uploadingAttachments={uploadingAttachments}
-                onSelectFiles={(files) => handleAttachFiles(files)}
-                onRemoveAttachment={handleRemoveAttachment}
-                replyTo={replyToByRole[currentRoleId] ?? null}
-                onClearReplyTo={() =>
-                  setReplyToByRole((prev) => {
-                    const next = { ...prev }
-                    delete next[currentRoleId]
-                    return next
+                return { ok: true }
+              }}
+              onChangeThinking={async (level) => {
+                const reqRoleId = session.activeRoleId
+                const res = await request<{
+                  ok?: boolean
+                  thinkingLevel?: string
+                  error?: string
+                }>('PUT', '/v1/session/thinking', { level, roleId: reqRoleId })
+                if (!res.ok) {
+                  return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                }
+                if (sessionRef.current.activeRoleId === reqRoleId) {
+                  setSessionStatus((prev) =>
+                    prev ? { ...prev, thinkingLevel: res.payload?.thinkingLevel ?? level } : prev
+                  )
+                }
+                pushLocalNotice('info', t('cloudSessionThinkingUpdated'))
+                return { ok: true }
+              }}
+              onExportMarkdown={async () => {
+                const res = await request<{
+                  ok?: boolean
+                  filename?: string
+                  content?: string
+                  error?: string
+                }>(
+                  'GET',
+                  `/v1/session/export?lang=${language}&roleId=${encodeURIComponent(session.activeRoleId)}`
+                )
+                if (!res.ok || typeof res.payload?.content !== 'string') {
+                  return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                }
+                downloadCloudMarkdown(
+                  res.payload.filename || 'pi-cloud-session.md',
+                  res.payload.content
+                )
+                pushLocalNotice('info', t('cloudSessionExported'))
+                return { ok: true }
+              }}
+              onSearchHistory={searchHistory}
+              transcriptRef={transcriptRef}
+              messages={session.messages}
+              loadingHistory={loadingHistoryRole === session.activeRoleId}
+              historyError={historyErrorByRole[session.activeRoleId] ?? null}
+              onRetryHistory={() => setHistoryRetryNonce((n) => n + 1)}
+              earliestHistoryIndex={earliestHistoryIndex}
+              loadingEarlierHistory={loadingEarlierHistory}
+              onLoadEarlierHistory={loadEarlierHistory}
+              awaySummary={session.awaySummary}
+              emptyTitleFallback={t('cloudWebTitle')}
+              canRewind={!session.canStopReply && wsStatus === 'open'}
+              withSeconds
+              reactionsByMessage={activeReactionsMap}
+              voiceEnabled={
+                Boolean(voiceConfig?.enabled) &&
+                activeRoleSummary?.companionConfig?.voice?.enabled !== false
+              }
+              onRetryLast={handleRetryLast}
+              onEditResendLast={handleEditResendLast}
+              resolveAttachmentHref={resolveWebAttachmentHref}
+              resolveAttachmentThumbUrl={resolveAttachmentThumbUrl}
+              resolveAudioSrc={resolveWebAttachmentHref}
+              onTranscribeAudio={handleTranscribeAudio}
+              onPlayTts={handlePlayTts}
+              onReplyToMessage={handleReplyToMessage}
+              onToggleReaction={handleToggleReaction}
+              pendingApprovals={session.pendingApprovals}
+              onRespondApproval={async (requestId, action, reason) => {
+                const ws = wsRef.current
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  sendFrame({
+                    type: 'approval_response',
+                    requestId,
+                    action,
+                    ...(reason ? { reason } : {}),
                   })
+                  return
                 }
-                onRecordVoice={(file) => handleAttachFiles([file])}
-                language={language}
-                stopButtonVariant="secondary"
-                shortcutClassName="hidden text-ink-muted sm:inline"
-                statusClassName="ml-auto text-accent"
-                extraActions={
-                  activeRoleSummary?.capabilities.desktopDispatch !== false ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setConfirmPlanOpen(true)}
-                    >
-                      {t('cloudWebConfirmPlanAction')}
-                    </Button>
-                  ) : undefined
+                const res = await request<{ ok?: boolean; error?: string }>(
+                  'POST',
+                  `/v1/approvals/${encodeURIComponent(requestId)}/respond`,
+                  { action, ...(reason ? { reason } : {}) }
+                )
+                if (res.ok) {
+                  setSession((prev) => ({
+                    ...prev,
+                    pendingApprovals: prev.pendingApprovals.filter(
+                      (item) => item.requestId !== requestId
+                    ),
+                  }))
+                  showWebToast(t('cloudWebActionDone'))
+                } else {
+                  pushLocalNotice('error', res.payload?.error || `HTTP ${res.status}`)
                 }
-              />
-            </section>
+              }}
+              subagentRuns={session.subagentRuns}
+              runningSubagentCount={runningSubtasksCount}
+              onCancelSubtask={async (runId) => {
+                const ws = wsRef.current
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  sendFrame({ type: 'cancel_subtask', runId })
+                  return
+                }
+                const res = await request<{ ok?: boolean; error?: string }>(
+                  'POST',
+                  `/v1/subtasks/${encodeURIComponent(runId)}/cancel`,
+                  {}
+                )
+                if (res.ok) {
+                  showWebToast(t('cloudWebActionDone'))
+                  void loadSubtasks()
+                } else {
+                  pushLocalNotice('error', res.payload?.error || `HTTP ${res.status}`)
+                }
+              }}
+              onOpenSubtasksPanel={() => {
+                setTab('subtasks')
+                void loadSubtasks()
+              }}
+              draft={draft}
+              onDraftChange={setDraftForCurrentRole}
+              onSend={sendChat}
+              onStopReply={() => sendFrame({ type: 'stop_reply', roleId: session.activeRoleId })}
+              pendingAttachments={pendingAttachments}
+              uploadingAttachments={uploadingAttachments}
+              onSelectFiles={(files) => handleAttachFiles(files)}
+              onRemoveAttachment={handleRemoveAttachment}
+              replyTo={replyToByRole[currentRoleId] ?? null}
+              onClearReplyTo={() =>
+                setReplyToByRole((prev) => {
+                  const next = { ...prev }
+                  delete next[currentRoleId]
+                  return next
+                })
+              }
+              onRecordVoice={(file) => handleAttachFiles([file])}
+              composerExtraActions={
+                activeRoleSummary?.capabilities.desktopDispatch !== false ? (
+                  <Button variant="secondary" size="sm" onClick={() => setConfirmPlanOpen(true)}>
+                    {t('cloudWebConfirmPlanAction')}
+                  </Button>
+                ) : undefined
+              }
+            />
 
             {/* 宽屏右侧运行态栏（可折叠成 28px 窄条，绝不卸载左侧聊天区） */}
             {asideCollapsed ? (
@@ -2650,7 +2445,7 @@ export const CloudWebApp: React.FC = () => {
                   <TaskCard
                     compact
                     language={language}
-                    tasks={session.tasks}
+                    tasks={orderedTasks}
                     devices={session.devices}
                     stoppingTaskIds={session.stoppingTaskIds}
                     answerDrafts={answerDrafts}
@@ -2715,7 +2510,7 @@ export const CloudWebApp: React.FC = () => {
                 <>
                   <TaskCard
                     language={language}
-                    tasks={session.tasks}
+                    tasks={orderedTasks}
                     devices={session.devices}
                     stoppingTaskIds={session.stoppingTaskIds}
                     answerDrafts={answerDrafts}
@@ -2765,8 +2560,23 @@ export const CloudWebApp: React.FC = () => {
                   loading={subtasksBusy}
                   language={language}
                   onRefresh={loadSubtasks}
-                  onCancel={(runId) => {
-                    sendFrame({ type: 'cancel_subtask', runId })
+                  onCancel={async (runId) => {
+                    const ws = wsRef.current
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                      sendFrame({ type: 'cancel_subtask', runId })
+                      return
+                    }
+                    const res = await request<{ ok?: boolean; error?: string }>(
+                      'POST',
+                      `/v1/subtasks/${encodeURIComponent(runId)}/cancel`,
+                      {}
+                    )
+                    if (res.ok) {
+                      showWebToast(t('cloudWebActionDone'))
+                      void loadSubtasks()
+                    } else {
+                      pushLocalNotice('error', res.payload?.error || `HTTP ${res.status}`)
+                    }
                   }}
                   onLoadFullReport={async (runId) => {
                     const res = await request<{ run?: CloudSubagentRunRow }>(
@@ -3415,6 +3225,16 @@ export const CloudWebApp: React.FC = () => {
         )}
       </main>
 
+      {webToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-10 left-1/2 z-50 -translate-x-1/2 rounded border border-accent bg-raised px-3 py-1.5 type-caption text-ink shadow-print"
+        >
+          {webToast}
+        </div>
+      )}
+
       {/* 底栏 28px：真实版本号 + WS/Agent 状态 + 在线设备数；外层承接 Home Indicator 安全区 */}
       <footer className="bottom safe-bottom safe-x flex-shrink-0 border-t border-rule-divide bg-panel type-caption text-ink-muted">
         <div className="flex h-7 items-center gap-2.5 px-3">
@@ -3472,6 +3292,7 @@ export const CloudWebApp: React.FC = () => {
             return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
           }
           pushLocalNotice('info', t('cloudRolesSaved'))
+          showWebToast(t('cloudRolesSaved'))
           await loadRoles()
           // 角色提示词保存后重置文档缓存游标，下次进入记忆页即时同步最新 SOUL.md
           memoryDocsRoleRef.current = null

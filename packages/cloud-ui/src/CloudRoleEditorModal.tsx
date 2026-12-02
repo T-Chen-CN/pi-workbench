@@ -17,6 +17,7 @@ import {
   Tab,
   Textarea,
 } from '@pi-workbench/ui'
+import { cloudAudioPlayer } from './cloudAudioPlayer'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import { CloudDocBudgetHint } from './CloudDocBudgetHint'
 import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
@@ -128,7 +129,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [deleteMemories, setDeleteMemories] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const hasWizard = Boolean(onWizardTurn)
-  const [createTab, setCreateTab] = useState<'wizard' | 'form'>(hasWizard ? 'wizard' : 'form')
+  const [createTab, setCreateTab] = useState<'wizard' | 'form'>(!role && hasWizard ? 'wizard' : 'form')
   const [wizardId, setWizardId] = useState<string | undefined>(undefined)
   const [wizardMessages, setWizardMessages] = useState<CloudRoleWizardMessage[]>([])
   const [wizardDraft, setWizardDraft] = useState<CloudRoleWizardDraft>({})
@@ -137,11 +138,25 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [wizardError, setWizardError] = useState('')
   const initializedKeyRef = useRef<string | null>(null)
   const dirtyRef = useRef(false)
+  const wizardIdRef = useRef<string | undefined>(undefined)
+  const onWizardResetRef = useRef(onWizardReset)
+  wizardIdRef.current = wizardId
+  onWizardResetRef.current = onWizardReset
 
   useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null
       dirtyRef.current = false
+      const prevWizardId = wizardIdRef.current
+      if (prevWizardId) {
+        wizardIdRef.current = undefined
+        void Promise.resolve(onWizardResetRef.current?.(prevWizardId)).catch(() => undefined)
+      }
+      setWizardId(undefined)
+      setWizardMessages([])
+      setWizardDraft({})
+      setWizardTurnCount(0)
+      setWizardError('')
       return
     }
     if (role) {
@@ -151,8 +166,12 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     } else if (initializedKeyRef.current === null) {
       setCreateTab('wizard')
     }
+    const v = role?.companionConfig?.voice
+    const voiceKey = v
+      ? `${v.enabled ? 1 : 0}:${v.voiceId ?? ''}:${v.speed ?? ''}:${v.autoPlay ? 1 : 0}`
+      : 'none'
     const nextKey = role
-      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}:${role.capabilities.bash !== false}:${(role.capabilities.disabledSkillIds ?? []).join(',')}`
+      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}:${voiceKey}:${role.capabilities.bash !== false}:${(role.capabilities.disabledSkillIds ?? []).join(',')}`
       : '__new__'
     const prevRoleId = initializedKeyRef.current?.split(':')[0] ?? null
     const nextRoleId = role ? role.id : '__new__'
@@ -185,6 +204,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                 ...DEFAULT_ASSISTANT_COMPANION_CONFIG.proactive,
                 ...role.companionConfig.proactive,
               },
+              ...(role.companionConfig.voice ? { voice: { ...role.companionConfig.voice } } : {}),
             }
           : DEFAULT_ASSISTANT_COMPANION_CONFIG
       )
@@ -367,6 +387,9 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       if (!res.ok) {
         setError(res.error || 'Failed to save role')
         return
+      }
+      if (role?.id) {
+        cloudAudioPlayer.clearCache(`tts:${role.id}:`)
       }
       if (!role && wizardId) {
         void Promise.resolve(onWizardReset?.(wizardId)).catch(() => undefined)
@@ -904,6 +927,100 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
             )}
           </div>
 
+          <div className="space-y-2 rounded-sm border border-rule-hairline bg-sunken p-3">
+            <span className="type-label text-ink">{t('cloudRoleVoiceSection')}</span>
+            <label className="flex cursor-pointer items-center gap-2 type-caption text-ink">
+              <input
+                type="checkbox"
+                checked={Boolean(companionConfig.voice?.enabled)}
+                onChange={(e) => {
+                  dirtyRef.current = true
+                  const checked = e.target.checked
+                  setCompanionConfig((prev) => ({
+                    ...prev,
+                    voice: {
+                      ...(prev.voice ?? { enabled: false }),
+                      enabled: checked,
+                    },
+                  }))
+                }}
+                className="h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
+              />
+              <span>{t('cloudRoleVoiceEnabled')}</span>
+            </label>
+            {companionConfig.voice?.enabled && (
+              <div className="space-y-2.5 border-t border-rule-hairline pt-2.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label={t('cloudRoleVoiceIdLabel')} htmlFor="cloud-role-voice-id">
+                    <Input
+                      id="cloud-role-voice-id"
+                      value={companionConfig.voice.voiceId ?? ''}
+                      onChange={(e) => {
+                        dirtyRef.current = true
+                        const val = e.target.value
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          voice: {
+                            ...(prev.voice ?? { enabled: true }),
+                            enabled: true,
+                            voiceId: val,
+                          },
+                        }))
+                      }}
+                      placeholder="alloy / nova / shimmer"
+                      maxLength={80}
+                    />
+                  </Field>
+                  <Field label={t('cloudRoleVoiceSpeedLabel')} htmlFor="cloud-role-voice-speed">
+                    <Select
+                      id="cloud-role-voice-speed"
+                      value={String(companionConfig.voice.speed ?? 1)}
+                      onChange={(e) => {
+                        dirtyRef.current = true
+                        const parsed = Number.parseFloat(e.target.value)
+                        setCompanionConfig((prev) => ({
+                          ...prev,
+                          voice: {
+                            ...(prev.voice ?? { enabled: true }),
+                            enabled: true,
+                            speed: Number.isFinite(parsed) ? parsed : 1,
+                          },
+                        }))
+                      }}
+                    >
+                      <option value="0.75">0.75x</option>
+                      <option value="0.9">0.9x</option>
+                      <option value="1">1.0x</option>
+                      <option value="1.15">1.15x</option>
+                      <option value="1.25">1.25x</option>
+                      <option value="1.5">1.5x</option>
+                    </Select>
+                  </Field>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 type-caption text-ink">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(companionConfig.voice.autoPlay)}
+                    onChange={(e) => {
+                      dirtyRef.current = true
+                      const checked = e.target.checked
+                      setCompanionConfig((prev) => ({
+                        ...prev,
+                        voice: {
+                          ...(prev.voice ?? { enabled: true }),
+                          enabled: true,
+                          autoPlay: checked,
+                        },
+                      }))
+                    }}
+                    className="h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
+                  />
+                  <span>{t('cloudRoleVoiceAutoPlay')}</span>
+                </label>
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label={t('cloudRolesFieldName')} htmlFor="cloud-role-name">
               <Input
@@ -947,7 +1064,10 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                     type="button"
                     aria-label={key}
                     aria-pressed={selected}
-                    onClick={() => setAvatar(key)}
+                    onClick={() => {
+                      dirtyRef.current = true
+                      setAvatar(key)
+                    }}
                     className={`flex h-8 w-8 items-center justify-center rounded-sm border transition-colors ${
                       selected
                         ? 'border-accent bg-accent text-accent-fg'

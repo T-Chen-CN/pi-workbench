@@ -136,6 +136,27 @@ export const CloudTaskCard: React.FC<CloudTaskCardProps> = ({
     return map
   }, [devices])
 
+  const hasTickingTask = useMemo(
+    () =>
+      showElapsed &&
+      tasks.some(
+        (task) =>
+          Boolean(task.startedAt) &&
+          !task.finishedAt &&
+          (task.status === 'running' ||
+            task.status === 'assigned' ||
+            task.status === 'waiting_human')
+      ),
+    [showElapsed, tasks]
+  )
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!hasTickingTask) return
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasTickingTask])
+
   return (
     <Card density={compact ? 'compact' : 'default'}>
       <CardHeader
@@ -152,7 +173,7 @@ export const CloudTaskCard: React.FC<CloudTaskCardProps> = ({
             const stopping = Boolean(stoppingTaskIds[task.id])
             const elapsed =
               showElapsed && task.startedAt
-                ? formatCloudDuration(task.startedAt, task.finishedAt ?? Date.now())
+                ? formatCloudDuration(task.startedAt, task.finishedAt ?? nowMs)
                 : ''
             const summaryPreview = summarizeCloudTaskPreview(
               task.lastMilestone || task.result?.summary

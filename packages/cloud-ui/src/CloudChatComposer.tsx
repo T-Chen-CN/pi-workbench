@@ -56,8 +56,8 @@ export interface CloudChatComposerProps {
   /** 可选引用回复预览条（Phase 4） */
   replyTo?: CloudReplyQuote | null
   onClearReplyTo?: () => void
-  /** 可选微信式录音回调（传入合成好的音频 File，默认走附件上传链路） */
-  onRecordVoice?: (file: File) => void | Promise<void>
+  /** 可选微信式录音回调（传入合成好的音频 File 与录得秒数，默认走附件上传链路） */
+  onRecordVoice?: (file: File, durationSec?: number) => void | Promise<void>
   extraActions?: React.ReactNode
   showIcons?: boolean
   stopButtonVariant?: 'ghost' | 'secondary'
@@ -72,7 +72,7 @@ export interface CloudChatComposerProps {
 
 /**
  * 桌面端 CloudView 与云端 Web 共用的多行消息输入区：
- * 内置 Enter 发送 / Shift+Enter 换行 / IME 组合态保护 + 图片/文档/语音附件选择、剪贴板粘贴、录音与引用回复。
+ * 内置 Enter 发送 / Shift+Enter 换行 / IME 组合态保护 + 图片/文档/语音附件选择、拖拽上传、剪贴板粘贴、录音与引用回复。
  */
 export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   value,
@@ -110,10 +110,12 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   const streamRef = useRef<MediaStream | null>(null)
   const chunksRef = useRef<Blob[]>([])
   const cancelRecordRef = useRef(false)
+  const recordStartedAtRef = useRef(0)
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const [recording, setRecording] = useState(false)
   const [recordSeconds, setRecordSeconds] = useState(0)
   const [recordError, setRecordError] = useState<string | null>(null)
+  const [draggingFiles, setDraggingFiles] = useState(false)
 
   const cleanupRecording = () => {
     if (recordTimerRef.current) {
@@ -132,6 +134,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
     }
     recorderRef.current = null
     chunksRef.current = []
+    recordStartedAtRef.current = 0
     setRecording(false)
     setRecordSeconds(0)
   }
@@ -174,6 +177,8 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
       recorderRef.current = recorder
       chunksRef.current = []
       cancelRecordRef.current = false
+      const startedAt = Date.now()
+      recordStartedAtRef.current = startedAt
 
       recorder.ondataavailable = (ev: BlobEvent) => {
         if (ev.data && ev.data.size > 0) {
@@ -182,6 +187,10 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
       }
       recorder.onstop = () => {
         const wasCanceled = cancelRecordRef.current
+        const durationSec = Math.max(
+          1,
+          Math.min(MAX_RECORDING_SECONDS, Math.round((Date.now() - recordStartedAtRef.current) / 1000))
+        )
         const mime = (recorder.mimeType || picked.mimeType).split(';')[0] || 'audio/webm'
         const blob = new Blob(chunksRef.current, { type: mime })
         cleanupRecording()
@@ -194,13 +203,12 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
                 ? 'mp3'
                 : 'webm'
           const file = new File([blob], `voice-${Date.now()}.${ext}`, { type: mime })
-          void Promise.resolve(onRecordVoice(file))
+          void Promise.resolve(onRecordVoice(file, durationSec))
         }
       }
       recorder.start(250)
       setRecording(true)
       setRecordSeconds(0)
-      const startedAt = Date.now()
       recordTimerRef.current = setInterval(() => {
         const elapsed = Math.floor((Date.now() - startedAt) / 1000)
         setRecordSeconds(elapsed)
@@ -210,9 +218,17 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
           }
         }
       }, 500)
-    } catch {
+    } catch (err) {
       cleanupRecording()
-      setRecordError(translate(language, 'cloudVoiceUnsupported'))
+      const errName =
+        err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : ''
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+        setRecordError(translate(language, 'cloudVoiceMicDenied'))
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setRecordError(translate(language, 'cloudVoiceMicNotFound'))
+      } else {
+        setRecordError(translate(language, 'cloudVoiceUnsupported'))
+      }
     }
   }
 
@@ -250,7 +266,29 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
   const canSend = (value.trim().length > 0 || attachments.length > 0) && !uploadingAttachments && !recording
 
   return (
-    <div className={className}>
+    <div
+      className={`${className}${draggingFiles ? ' ring-1 ring-inset ring-accent' : ''}`}
+      onDragOver={(event) => {
+        if (!onSelectFiles) return
+        if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files')) {
+          event.preventDefault()
+          setDraggingFiles(true)
+        }
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+        setDraggingFiles(false)
+      }}
+      onDrop={(event) => {
+        setDraggingFiles(false)
+        if (!onSelectFiles) return
+        const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
+        if (files.length > 0) {
+          event.preventDefault()
+          handleSelectFilesLocked(files)
+        }
+      }}
+    >
       <div className={innerClassName}>
         {replyTo && (
           <div className="flex items-center gap-2 rounded border border-rule-divide bg-surface px-2.5 py-1">
@@ -366,7 +404,7 @@ export const CloudChatComposer: React.FC<CloudChatComposerProps> = ({
             (recording ? (
               <div className="inline-flex items-center gap-1.5 rounded border border-accent bg-sunken px-2 py-0.5">
                 <Caption className="text-accent">
-                  {translate(language, 'cloudVoiceRecording')} {recordSeconds}s
+                  {translate(language, 'cloudVoiceRecording', { seconds: recordSeconds })}
                 </Caption>
                 <Button
                   type="button"

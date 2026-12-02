@@ -77,13 +77,27 @@ self.addEventListener('notificationclick', (event) => {
           sameOrigin = false
         }
         if (sameOrigin && 'focus' in client) {
-          if ('navigate' in client && client.url !== targetUrl) {
-            return client
-              .navigate(targetUrl)
-              .then((navigated) => (navigated ? navigated.focus() : client.focus()))
-              .catch(() => client.focus())
+          // 优先通过 postMessage 告知已打开页面切角色/切页签，避免整页刷新丢 WS 状态与输入草稿
+          try {
+            const parsed = new URL(targetUrl)
+            const roleId = parsed.searchParams.get('role') || undefined
+            const tab = parsed.searchParams.get('tab') || undefined
+            client.postMessage({
+              type: 'cloud:navigate',
+              url: relativeUrl,
+              roleId,
+              tab,
+            })
+            return client.focus()
+          } catch {
+            if ('navigate' in client && client.url !== targetUrl) {
+              return client
+                .navigate(targetUrl)
+                .then((navigated) => (navigated ? navigated.focus() : client.focus()))
+                .catch(() => client.focus())
+            }
+            return client.focus()
           }
-          return client.focus()
         }
       }
       if (self.clients.openWindow) {

@@ -15,13 +15,15 @@ import {
 } from '@pi-workbench/ui'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import { CloudDocBudgetHint } from './CloudDocBudgetHint'
-import { formatCloudTime, parseCloudTagsInput } from './format'
+import { CloudProactivePanel } from './CloudProactivePanel'
+import { formatCloudLocalDateKey, formatCloudTime, parseCloudTagsInput } from './format'
 import type {
   CloudDocItem,
   CloudDreamItem,
   CloudEditableDocName,
   CloudMemoryItem,
   CloudMemoryKind,
+  CloudProactiveLogRow,
   CloudRoleDiaryRow,
   CloudRoleLivingStateRow,
   CloudRoleOpenThreadRow,
@@ -120,6 +122,8 @@ export interface CloudMemoryManagerProps {
     mood?: string | null
   }) => Promise<CloudMemoryMutationResult>
   onDeleteDiary?: (input: { roleId: string; entryId: string }) => Promise<CloudMemoryMutationResult>
+  onLoadProactiveLogs?: (roleId: string, limit?: number) => Promise<CloudProactiveLogRow[]>
+  onProactiveCheckNow?: (roleId: string) => Promise<{ ok?: boolean; error?: string } | void>
 }
 
 /**
@@ -150,8 +154,12 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   diaries = [],
   onSaveDiary,
   onDeleteDiary,
+  onLoadProactiveLogs,
+  onProactiveCheckNow,
 }) => {
-  const [tab, setTab] = useState<'memories' | 'docs' | 'dreams' | 'living' | 'diary'>('memories')
+  const [tab, setTab] = useState<'memories' | 'docs' | 'dreams' | 'living' | 'diary' | 'proactive'>(
+    'memories'
+  )
   const [livingSummary, setLivingSummary] = useState('')
   const [livingMood, setLivingMood] = useState('')
   const [livingThreads, setLivingThreads] = useState<CloudRoleOpenThreadRow[]>([])
@@ -159,7 +167,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   const [livingSaving, setLivingSaving] = useState(false)
   const [livingFeedback, setLivingFeedback] = useState<FeedbackState>(null)
 
-  const [diaryDateKey, setDiaryDateKey] = useState(() => new Date().toISOString().slice(0, 10))
+  const [diaryDateKey, setDiaryDateKey] = useState(() => formatCloudLocalDateKey())
   const [diaryMood, setDiaryMood] = useState('')
   const [diaryContent, setDiaryContent] = useState('')
   const [diarySaving, setDiarySaving] = useState(false)
@@ -176,6 +184,9 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   const [targetRoleId, setTargetRoleId] = useState<string>(
     activeRoleId && activeRoleId !== 'default' ? activeRoleId : ''
   )
+  useEffect(() => {
+    setTargetRoleId(activeRoleId && activeRoleId !== 'default' ? activeRoleId : '')
+  }, [activeRoleId])
   const [content, setContent] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [memoryFeedback, setMemoryFeedback] = useState<FeedbackState>(null)
@@ -897,6 +908,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
 
   const showLivingStateTab = Boolean(onSaveLivingState)
   const showDiaryTab = Boolean(onSaveDiary || onDeleteDiary || diaries.length > 0)
+  const showProactiveTab = Boolean(onLoadProactiveLogs)
 
   const handleSaveLivingState = async () => {
     if (!onSaveLivingState || livingSaving) return
@@ -921,7 +933,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
 
   const handleAddOpenThread = () => {
     const topic = newThreadTopic.trim()
-    if (!topic) return
+    if (!topic || livingThreads.length >= 8) return
     setLivingThreads((prev) => [
       ...prev.slice(0, 7),
       {
@@ -942,7 +954,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
     try {
       const res = await onSaveDiary({
         roleId: activeRoleId,
-        dateKey: diaryDateKey.trim() || new Date().toISOString().slice(0, 10),
+        dateKey: diaryDateKey.trim() || formatCloudLocalDateKey(),
         content: trimmed,
         mood: diaryMood.trim() || null,
       })
@@ -992,6 +1004,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
           <Input
             aria-label={translate(language, 'cloudLivingStateThreadsLabel')}
             value={newThreadTopic}
+            disabled={livingThreads.length >= 8}
             onChange={(event) => setNewThreadTopic(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.nativeEvent.isComposing && newThreadTopic.trim()) {
@@ -1003,13 +1016,18 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
           <Button
             variant="secondary"
             size="sm"
-            disabled={!newThreadTopic.trim()}
+            disabled={!newThreadTopic.trim() || livingThreads.length >= 8}
             onClick={handleAddOpenThread}
           >
             <Plus size={12} aria-hidden="true" />
             {language === 'zh' ? '添加事项' : 'Add thread'}
           </Button>
         </div>
+        {livingThreads.length >= 8 && (
+          <Caption className="text-warning">
+            {translate(language, 'cloudMemoryOpenThreadsLimitHint')}
+          </Caption>
+        )}
         {livingThreads.length > 0 && (
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
             {livingThreads.map((thread) => (
@@ -1192,7 +1210,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
           <div
             role="tablist"
             aria-label={translate(language, 'cloudMemorySection')}
-            className="flex items-center gap-1"
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
           >
             <Tab
               size="sm"
@@ -1228,8 +1246,16 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
                 onSelect={() => setTab('diary')}
               />
             )}
+            {showProactiveTab && (
+              <Tab
+                size="sm"
+                active={tab === 'proactive'}
+                label={translate(language, 'cloudProactivePanelTitle')}
+                onSelect={() => setTab('proactive')}
+              />
+            )}
           </div>
-          <div className="ml-auto pb-1">
+          <div className="ml-auto flex-shrink-0 pb-1">
             <Button variant="ghost" size="sm" onClick={() => void onRefresh()} disabled={loading}>
               {loading ? <Spinner size={13} /> : <RefreshCw size={13} aria-hidden="true" />}
               {translate(language, 'cloudRefresh')}
@@ -1242,6 +1268,14 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
         {tab === 'dreams' && dreamsBody}
         {tab === 'living' && showLivingStateTab && livingStateBody}
         {tab === 'diary' && showDiaryTab && diaryBody}
+        {tab === 'proactive' && showProactiveTab && onLoadProactiveLogs && (
+          <CloudProactivePanel
+            roleId={activeRoleId}
+            language={language}
+            onLoadLogs={onLoadProactiveLogs}
+            onCheckNow={onProactiveCheckNow}
+          />
+        )}
         {deleteConfirmModal}
       </div>
     )
@@ -1279,6 +1313,17 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
         <Card>
           <CardHeader title={translate(language, 'cloudMemoryTabDiary')} />
           <div className="mt-3">{diaryBody}</div>
+        </Card>
+      )}
+
+      {showProactiveTab && onLoadProactiveLogs && (
+        <Card>
+          <CloudProactivePanel
+            roleId={activeRoleId}
+            language={language}
+            onLoadLogs={onLoadProactiveLogs}
+            onCheckNow={onProactiveCheckNow}
+          />
         </Card>
       )}
 

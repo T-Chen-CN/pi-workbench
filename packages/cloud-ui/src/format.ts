@@ -42,12 +42,26 @@ export function formatCloudTokens(value?: number): string {
   return `${Math.round(value / 1024)}K`
 }
 
+export function formatCloudLocalDateKey(ts: number = Date.now()): string {
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
 export function parseCloudTagsInput(raw: string): string[] {
-  return String(raw || '')
-    .split(/[,，\s]+/)
-    .map((item) => item.trim().slice(0, 32))
-    .filter(Boolean)
-    .slice(0, 12)
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const part of String(raw || '').split(/[,，\s]+/)) {
+    const trimmed = part.trim().slice(0, 32)
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(trimmed)
+    if (result.length >= 12) break
+  }
+  return result
 }
 
 /** 将可能包含 Markdown 标题、表格与加粗符号的长文本收成干净的单行纯文本预览 */

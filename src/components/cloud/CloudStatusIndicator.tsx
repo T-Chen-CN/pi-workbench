@@ -16,7 +16,7 @@ const TASK_STATUS_LABEL_KEY: Record<CloudTaskStatusName, string> = {
   cancelled: 'cloudTaskCancelled',
   interrupted: 'cloudTaskInterrupted',
   expired: 'cloudTaskExpired',
-  rejected: 'cloudTaskFailed',
+  rejected: 'cloudTaskRejected',
 }
 
 function formatElapsed(startedAt: number | undefined, now: number): string {
@@ -46,6 +46,7 @@ export const CloudStatusIndicator: React.FC<{ onOpen: () => void }> = ({ onOpen 
   const subagentRuns = useCloudStore((store) => store.subagentRuns)
   const stoppingTaskIds = useCloudStore((store) => store.stoppingTaskIds)
   const stopTask = useCloudStore((store) => store.stopTask)
+  const requestOpenModal = useCloudStore((store) => store.requestOpenModal)
   const init = useCloudStore((store) => store.init)
 
   const runningSubagentCount = useMemo(
@@ -226,7 +227,10 @@ export const CloudStatusIndicator: React.FC<{ onOpen: () => void }> = ({ onOpen 
       {linked && runningSubagentCount > 0 && (
         <button
           type="button"
-          onClick={onOpen}
+          onClick={() => {
+            requestOpenModal('subtasks')
+            onOpen()
+          }}
           className="tabular-nums text-accent transition-colors hover:underline"
         >
           {t('cloudStatusSubtasks', { count: runningSubagentCount })}

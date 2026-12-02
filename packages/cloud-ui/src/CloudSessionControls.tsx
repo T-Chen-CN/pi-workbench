@@ -13,7 +13,11 @@ import {
   StreamdownView,
 } from '@pi-workbench/ui'
 import { formatCloudTime } from './format'
-import type { CloudSessionHistoryPage, CloudSessionStatusView } from './types'
+import {
+  stripCompanionSplitMarkers,
+  type CloudSessionHistoryPage,
+  type CloudSessionStatusView,
+} from './types'
 
 const THINKING_LEVELS: ReadonlyArray<{ value: string; labelKey: TranslationKey }> = [
   { value: 'off', labelKey: 'cloudSessionThinkingOff' },
@@ -343,7 +347,7 @@ export const CloudSessionControls: React.FC<CloudSessionControlsProps> = ({
                         ) : (
                           <div className="chat-markdown text-ink">
                             <StreamdownView
-                              content={msg.text}
+                              content={stripCompanionSplitMarkers(msg.text, false, '\n\n')}
                               highlight={msg.text.length <= 20_000}
                               language={language}
                             />

@@ -78,7 +78,7 @@ export const CloudEmbeddingSettings: React.FC<CloudEmbeddingSettingsProps> = ({
           ? translate(language, 'cloudEmbeddingStatusError')
           : translate(language, 'cloudEmbeddingStatusNotReady')
 
-  const handleSave = async () => {
+  const submitSave = async (clearRemoteApiKey = false) => {
     if (saving) return
     setSaving(true)
     setFeedback(null)
@@ -89,11 +89,21 @@ export const CloudEmbeddingSettings: React.FC<CloudEmbeddingSettingsProps> = ({
         hfEndpoint: hfEndpoint.trim() || null,
         remoteBaseUrl: remoteBaseUrl.trim() || null,
         remoteModel: remoteModel.trim() || null,
-        ...(remoteApiKey.trim() ? { remoteApiKey: remoteApiKey.trim() } : {}),
+        ...(clearRemoteApiKey
+          ? { clearRemoteApiKey: true }
+          : remoteApiKey.trim()
+            ? { remoteApiKey: remoteApiKey.trim() }
+            : {}),
       })
       if (res.ok) {
         setRemoteApiKey('')
-        setFeedback({ text: translate(language, 'cloudSaved'), tone: 'info' })
+        setFeedback({
+          text: translate(
+            language,
+            clearRemoteApiKey ? 'cloudEmbeddingClearApiKeyDone' : 'cloudSaved'
+          ),
+          tone: 'info',
+        })
       } else if (res.error) {
         setFeedback({ text: res.error, tone: 'error' })
       }
@@ -225,16 +235,29 @@ export const CloudEmbeddingSettings: React.FC<CloudEmbeddingSettingsProps> = ({
               />
             </Field>
             <Field
-              label={language === 'zh' ? '远端向量服务密钥' : 'Remote Embedding Key'}
+              label={`${translate(language, 'cloudEmbeddingTitle')} · ${translate(language, 'cloudApiKey')}`}
               htmlFor="cloud-emb-remote-key"
             >
-              <Input
-                id="cloud-emb-remote-key"
-                type="password"
-                value={remoteApiKey}
-                placeholder={config?.remoteKeyMask || 'sk-...'}
-                onChange={(event) => setRemoteApiKey(event.target.value)}
-              />
+              <div className="flex items-center gap-2">
+                <Input
+                  id="cloud-emb-remote-key"
+                  type="password"
+                  value={remoteApiKey}
+                  placeholder={config?.remoteKeyMask || 'sk-...'}
+                  onChange={(event) => setRemoteApiKey(event.target.value)}
+                />
+                {config?.hasRemoteKey && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void submitSave(true)}
+                  >
+                    {translate(language, 'cloudEmbeddingClearApiKey')}
+                  </Button>
+                )}
+              </div>
             </Field>
           </>
         )}
@@ -246,9 +269,9 @@ export const CloudEmbeddingSettings: React.FC<CloudEmbeddingSettingsProps> = ({
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+          <Button variant="primary" size="sm" disabled={saving} onClick={() => void submitSave(false)}>
             {saving ? <Spinner size={12} /> : null}
-            {language === 'zh' ? '保存向量设置' : 'Save embedding settings'}
+            {`${translate(language, 'cloudSave')} · ${translate(language, 'cloudEmbeddingTitle')}`}
           </Button>
           {provider !== 'off' && (
             <Button

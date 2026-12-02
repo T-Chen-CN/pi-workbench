@@ -133,6 +133,15 @@ export function applyTheme(theme: WebTheme): void {
   root.setAttribute('data-theme', theme)
   root.classList.toggle('dark', theme === 'dark')
   try {
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const accent = window.getComputedStyle(root).getPropertyValue('--surface-panel').trim()
+      if (accent) meta.setAttribute('content', accent)
+    }
+  } catch {
+    // 忽略 jsdom 或受限环境
+  }
+  try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme)
   } catch {
     // 忽略存储限制
@@ -227,7 +236,7 @@ export async function apiUploadBinary<T = unknown>(
 /** 服务端 WS 帧纯状态归并：直接委派 `@pi-workbench/cloud-ui` 共享 reducer */
 export function applyWebFrame(prev: WebSessionState, frame: unknown): FrameApplyResult {
   return applyCloudFrame(prev, frame, {
-    matchOptimisticUserEcho: false,
+    matchOptimisticUserEcho: true,
     incrementUnreadOnEvents: true,
   })
 }

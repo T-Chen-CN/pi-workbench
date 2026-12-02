@@ -18,6 +18,7 @@ import {
   Input,
   TaskResultSection,
   getCloudTaskStatusLabel,
+  type CloudProactiveLogRow,
   type CloudRoleDiaryRow,
   type CloudRoleLivingStateRow,
   type CloudRoleSummaryRow,
@@ -64,6 +65,7 @@ export const TaskCard: React.FC<{
     {...rest}
     compact={compact}
     showCount
+    showElapsed
     language={language}
     labels={{ statusLabel: (status) => getCloudTaskStatusLabel(status, language) }}
     renderResult={(task) => (
@@ -186,6 +188,7 @@ export const ConfigCard: React.FC<{
 }) => {
   const [saving, setSaving] = useState(false)
   const [fetching, setFetching] = useState(false)
+  const [catalogProviderId, setCatalogProviderId] = useState<string | null>(null)
   const [localFeedbackTone, setLocalFeedbackTone] = useState<FeedbackTone>('info')
   const catalogReqRef = useRef(0)
   const initializedFromConfigRef = useRef(false)
@@ -213,6 +216,7 @@ export const ConfigCard: React.FC<{
       if (reqId !== catalogReqRef.current) return
       const nextModels =
         result.ok && Array.isArray(result.payload?.models) ? result.payload.models : []
+      setCatalogProviderId(providerId)
       onModelsChange(nextModels)
       if (nextModels.length > 0) {
         // 函数式更新：只补默认模型，绝不覆盖拉取期间用户已输入的 API Key
@@ -318,6 +322,7 @@ export const ConfigCard: React.FC<{
         apiKey={effectiveDraft.apiKey}
         apiKeyMasked={config?.apiKeyMasked}
         models={models}
+        catalogProviderId={catalogProviderId}
         fetching={fetching || config === null}
         feedback={feedback}
         feedbackTone={effectiveFeedbackTone}
@@ -722,6 +727,24 @@ export const MemoryTab: React.FC<{
           res.payload?.error ||
           translate(language, 'cloudWebMemoryDeleteFailedHttp', { status: res.status }),
       }
+    }}
+    onLoadProactiveLogs={async (roleId, limit = 30) => {
+      const res = await request<{ logs?: CloudProactiveLogRow[] }>(
+        'GET',
+        `/v1/roles/${encodeURIComponent(roleId)}/proactive-logs?limit=${limit}`
+      )
+      return res.ok && Array.isArray(res.payload?.logs) ? res.payload.logs : []
+    }}
+    onProactiveCheckNow={async (roleId) => {
+      const res = await request<{ ok?: boolean; error?: string }>(
+        'POST',
+        `/v1/roles/${encodeURIComponent(roleId)}/proactive-check`,
+        {}
+      )
+      if (!res.ok) {
+        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+      }
+      return { ok: true }
     }}
   />
 )

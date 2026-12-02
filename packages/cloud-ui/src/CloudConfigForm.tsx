@@ -12,6 +12,8 @@ export interface CloudConfigFormProps {
   apiKey: string
   apiKeyMasked?: string
   models: CloudCatalogModel[]
+  /** 模型目录归属的供应商 ID；与当前 providerId 不一致时视为过期列表，防止切供应商瞬间展示旧模型 */
+  catalogProviderId?: string | null
   fetching?: boolean
   feedback?: string
   feedbackTone?: 'info' | 'error'
@@ -41,6 +43,7 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
   apiKey,
   apiKeyMasked,
   models,
+  catalogProviderId,
   fetching = false,
   feedback,
   feedbackTone = 'info',
@@ -55,9 +58,14 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
   actions,
   className = '',
 }) => {
+  const effectiveModels = useMemo(
+    () => (catalogProviderId && catalogProviderId !== providerId ? [] : models),
+    [catalogProviderId, providerId, models]
+  )
+
   const selectedEntry = useMemo(
-    () => models.find((entry) => entry.id === model) ?? models[0] ?? null,
-    [models, model]
+    () => effectiveModels.find((entry) => entry.id === model) ?? effectiveModels[0] ?? null,
+    [effectiveModels, model]
   )
 
   const capabilitySummary = useMemo(() => {
@@ -98,12 +106,12 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
     : undefined
 
   const modelLabel = showModelCountInLabel
-    ? translate(language, 'cloudWebConfigModelLabelWithCount', { count: models.length })
+    ? translate(language, 'cloudWebConfigModelLabelWithCount', { count: effectiveModels.length })
     : translate(language, 'cloudModel')
 
   const modelHint =
-    !showModelCountInLabel && models.length > 0
-      ? translate(language, 'cloudModelsHint', { count: models.length })
+    !showModelCountInLabel && effectiveModels.length > 0
+      ? translate(language, 'cloudModelsHint', { count: effectiveModels.length })
       : undefined
 
   return (
@@ -142,13 +150,13 @@ export const CloudConfigForm: React.FC<CloudConfigFormProps> = ({
       </Field>
 
       <Field label={modelLabel} htmlFor={`${idPrefix}-model`} hint={modelHint}>
-        {models.length > 0 ? (
+        {effectiveModels.length > 0 ? (
           <Select
             id={`${idPrefix}-model`}
             value={model || selectedEntry?.id || ''}
             onChange={(event) => onModelChange(event.target.value)}
           >
-            {models.map((entry) => (
+            {effectiveModels.map((entry) => (
               <option key={entry.id} value={entry.id}>
                 {showModelIdInOption
                   ? entry.name

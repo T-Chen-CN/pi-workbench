@@ -12,7 +12,9 @@ import {
   appendCloudRoleOptimisticMessage,
   applyCloudFrame,
   hydrateCloudRoleHistory,
+  hydrateCloudRoleReactions,
   prependCloudRoleHistory,
+  setCloudMessageReactions,
   switchCloudActiveRole,
   type CloudSessionState,
 } from '@pi-workbench/cloud-ui'
@@ -75,6 +77,13 @@ interface CloudState extends CloudSessionState {
   selectRole: (roleId: string) => void
   /** 将按需拉回的角色历史写入对应角色切片 */
   hydrateRoleHistory: (roleId: string, messages: CloudChatRow[]) => void
+  /** 将服务端拉取的反应列表统一写入 CloudSessionState.reactionsByRole */
+  hydrateRoleReactions: (
+    roleId: string,
+    items: ReadonlyArray<{ messageId: string; reactionKey: string }>
+  ) => void
+  /** 更新单条消息的反应键集合 */
+  setMessageReactions: (roleId: string, messageId: string, reactions: readonly string[]) => void
   confirmPlan: (input: {
     planText: string
     items: Array<{ deviceId: string; workspacePath: string }>
@@ -90,6 +99,7 @@ interface CloudState extends CloudSessionState {
 }
 
 let listenersAttached = false
+let initInFlight: Promise<void> | null = null
 const listenerUnsubs: Array<() => void> = []
 let lastMarkReadAttempt: {
   roleId: string
@@ -107,6 +117,7 @@ export function disposeCloudStoreListeners(): void {
     }
   }
   listenersAttached = false
+  initInFlight = null
   lastMarkReadAttempt = null
 }
 
@@ -116,6 +127,7 @@ function messageId(): string {
 
 function pickSessionSlice(state: CloudState): CloudSessionState {
   return {
+    bootId: state.bootId,
     roles: state.roles,
     activeRoleId: state.activeRoleId,
     roleChats: state.roleChats,
@@ -149,18 +161,24 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   pendingModal: null,
 
   init: async () => {
-    if (!listenersAttached && typeof window !== 'undefined' && window.electronAPI) {
-      listenersAttached = true
-      listenerUnsubs.push(
-        api.onCloudState((state) => get().applyDeviceState(state)),
-        api.onCloudClientState((state) => get().applyClientState(state)),
-        api.onCloudClientFrame((frame) => get().applyFrame(frame))
-      )
-    }
-    await get().refreshStatus()
-    // 通道已打开时不再重复 requestSnapshot()，避免切回云端页时冲掉进行中的工具轨迹与未落盘流式前缀
-    if (get().link.linked && get().clientState.status !== 'open') await get().openClient()
-    set({ initialized: true })
+    if (initInFlight) return initInFlight
+    initInFlight = (async () => {
+      if (!listenersAttached && typeof window !== 'undefined' && window.electronAPI) {
+        listenersAttached = true
+        listenerUnsubs.push(
+          api.onCloudState((state) => get().applyDeviceState(state)),
+          api.onCloudClientState((state) => get().applyClientState(state)),
+          api.onCloudClientFrame((frame) => get().applyFrame(frame))
+        )
+      }
+      await get().refreshStatus()
+      // 通道已打开时不再重复 requestSnapshot()，避免切回云端页时冲掉进行中的工具轨迹与未落盘流式前缀
+      if (get().link.linked && get().clientState.status !== 'open') await get().openClient()
+      set({ initialized: true })
+    })().finally(() => {
+      initInFlight = null
+    })
+    return initInFlight
   },
 
   refreshStatus: async () => {
@@ -447,6 +465,14 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     set((state) => hydrateCloudRoleHistory(pickSessionSlice(state), roleId, messages))
   },
 
+  hydrateRoleReactions: (roleId, items) => {
+    set((state) => hydrateCloudRoleReactions(pickSessionSlice(state), roleId, items))
+  },
+
+  setMessageReactions: (roleId, messageId, reactions) => {
+    set((state) => setCloudMessageReactions(pickSessionSlice(state), roleId, messageId, reactions))
+  },
+
   confirmPlan: async (input) => {
     const roleId = get().activeRoleId || CLOUD_DEFAULT_ROLE_ID
     const result = await api.cloudClientSend({
@@ -480,7 +506,9 @@ export const useCloudStore = create<CloudState>((set, get) => ({
     const frame = raw as Record<string, unknown>
     if (frame.v !== CLOUD_PROTOCOL_VERSION) return
     if (frame.type === 'ack') {
-      set((state) => ({ lastSeq: Math.max(state.lastSeq, Number(frame.seq ?? 0)) }))
+      const incomingSeq = Number(frame.seq ?? 0)
+      if (!Number.isFinite(incomingSeq) || incomingSeq <= get().lastSeq) return
+      set({ lastSeq: incomingSeq })
       return
     }
     set((state) => {

@@ -59,18 +59,25 @@ const StickToBottomTranscript = React.forwardRef<
 
   useImperativeHandle(ref, () => ({ scrollToBottom: pinToBottom }), [pinToBottom])
 
+  const syncScrollIndicators = useCallback(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const distance = distanceFromBottom(element)
+    setShowButton(shouldShowScrollButton(distance))
+    if (shouldFollow(distance)) setNewCount(0)
+  }, [scrollRef])
+
   useEffect(() => {
     const element = scrollRef.current
     if (!element) return
-    const sync = () => {
-      const distance = distanceFromBottom(element)
-      setShowButton(shouldShowScrollButton(distance))
-      if (shouldFollow(distance)) setNewCount(0)
-    }
-    sync()
-    element.addEventListener('scroll', sync, { passive: true })
-    return () => element.removeEventListener('scroll', sync)
-  }, [scrollRef, messageCount])
+    syncScrollIndicators()
+    element.addEventListener('scroll', syncScrollIndicators, { passive: true })
+    return () => element.removeEventListener('scroll', syncScrollIndicators)
+  }, [scrollRef, syncScrollIndicators])
+
+  useEffect(() => {
+    syncScrollIndicators()
+  }, [messageCount, syncScrollIndicators])
 
   useEffect(() => {
     if (isAtBottom) {

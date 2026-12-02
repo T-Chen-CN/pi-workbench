@@ -29,6 +29,7 @@ import {
   Textarea,
 } from '@pi-workbench/ui'
 import { formatCloudTime, parseCloudTagsInput } from './format'
+import { downloadCloudMarkdown } from './hooks'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import type { CloudKnowledgeDocItem, CloudKnowledgeSearchHitItem } from './types'
 
@@ -67,21 +68,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function triggerMarkdownDownload(filename: string, content: string): void {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return
-  const safeName = filename.endsWith('.md')
-    ? filename
-    : `${filename.replace(/\.[^.]+$/, '') || 'document'}.md`
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = safeName
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
+const triggerMarkdownDownload = downloadCloudMarkdown
 
 /**
  * 桌面端与云端 Web 共用的 SQLite FTS5 个人知识库管理面板（Personal Agent M3 + Phase 2 全文阅读/编辑/导出）。
@@ -109,6 +96,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
 
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState('')
+  const [statusMessage, setStatusMessage] = useState('')
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteTitle, setNoteTitle] = useState('')
   const [noteTags, setNoteTags] = useState('')
@@ -271,7 +259,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
       return
     }
     if (editingDoc.source === 'note' && !editContent.trim()) {
-      setEditError(language === 'zh' ? '请填写正文内容' : 'Content is required.')
+      setEditError(t('cloudKnowledgeEmptyContent'))
       return
     }
     setEditSaving(true)
@@ -290,6 +278,7 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
         if (res.doc) setReaderDoc(res.doc)
         if (editingDoc.source === 'note') setReaderContent(editContent.trim())
       }
+      setStatusMessage(t('cloudKnowledgeDocUpdated'))
       closeEditor()
     } finally {
       setEditSaving(false)
@@ -384,6 +373,10 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           <Caption role="alert" className="mb-2 block text-danger">
             {uploadError}
           </Caption>
+        )}
+
+        {statusMessage && (
+          <Caption className="mb-2 block text-accent">{statusMessage}</Caption>
         )}
 
         <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -767,7 +760,12 @@ export const CloudKnowledgeManager: React.FC<CloudKnowledgeManagerProps> = ({
           setPendingDelete(null)
           setDeletingId(target.id)
           try {
-            await onDelete(target.id)
+            const res = await onDelete(target.id)
+            if (res.ok) {
+              setStatusMessage(t('cloudKnowledgeDocDeleted'))
+            } else if (res.error) {
+              setUploadError(res.error)
+            }
           } finally {
             setDeletingId(null)
           }

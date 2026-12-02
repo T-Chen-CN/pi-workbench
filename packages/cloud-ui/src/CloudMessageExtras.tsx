@@ -1,7 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { Heart, Play, Reply, Smile, Sparkles, Square, ThumbsUp, Volume2 } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import {
+  Bookmark,
+  FileText,
+  Heart,
+  Play,
+  RefreshCw,
+  Reply,
+  Smile,
+  Sparkles,
+  Square,
+  ThumbsUp,
+  Volume2,
+} from 'lucide-react'
 import { translate, type Language } from '@pi-workbench/i18n'
 import { Button, Caption, Spinner } from '@pi-workbench/ui'
+import { cloudAudioPlayer } from './cloudAudioPlayer'
 import { stripCompanionSplitMarkers, type CloudAttachmentRow } from './types'
 
 export const CLOUD_REACTION_OPTIONS = [
@@ -9,81 +22,103 @@ export const CLOUD_REACTION_OPTIONS = [
   { key: 'thumbs-up', icon: ThumbsUp, labelZh: '赞同', labelEn: 'Agree' },
   { key: 'sparkles', icon: Sparkles, labelZh: '有共鸣', labelEn: 'Resonate' },
   { key: 'smile', icon: Smile, labelZh: '微笑', labelEn: 'Smile' },
+  { key: 'bookmark', icon: Bookmark, labelZh: '收藏', labelEn: 'Bookmark' },
 ] as const
 
 export interface CloudAudioBubbleProps {
   attachment: CloudAttachmentRow
   language?: Language
   resolveAudioSrc: (attachment: CloudAttachmentRow) => Promise<string | null> | string | undefined
+  /** 手动转写或重新转写音频附件（决策 #10） */
+  onTranscribe?: (attachmentId: string, force?: boolean) => Promise<string | null>
 }
 
-/** 微信式语音条气泡：点击播放/停止，支持展开查看 STT 转写文字 */
+/** 微信式语音条气泡：经由全局单实例协调器播放/停止，支持手动转写/重转与展开文字 */
 export const CloudAudioBubble: React.FC<CloudAudioBubbleProps> = ({
   attachment,
   language = 'zh',
   resolveAudioSrc,
+  onTranscribe,
 }) => {
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [playing, setPlaying] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const playerId = `audio:${attachment.id}`
+  const [playerSnap, setPlayerSnap] = useState(() => cloudAudioPlayer.getSnapshot())
+  const [localTranscript, setLocalTranscript] = useState<string>(attachment.transcript ?? '')
   const [showTranscript, setShowTranscript] = useState(Boolean(attachment.transcript))
-  const [error, setError] = useState<string | null>(null)
+  const [transcribing, setTranscribing] = useState(false)
+  const [localError, setLocalError] = useState<string | null>(null)
 
   useEffect(() => {
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause()
-        audioRef.current = null
-      }
+    if (attachment.transcript) {
+      setLocalTranscript(attachment.transcript)
     }
-  }, [])
+  }, [attachment.transcript])
+
+  useEffect(() => {
+    const unsub = cloudAudioPlayer.subscribe(setPlayerSnap)
+    return () => {
+      unsub()
+      cloudAudioPlayer.stop(playerId)
+    }
+  }, [playerId])
+
+  const playing = playerSnap.playingId === playerId
+  const loading = playerSnap.loadingId === playerId
+  const error =
+    localError ||
+    (playerSnap.errorId === playerId
+      ? translate(language, 'cloudVoicePlayFailed')
+      : null)
 
   const togglePlay = async () => {
-    if (playing && audioRef.current) {
-      audioRef.current.pause()
-      audioRef.current.currentTime = 0
-      setPlaying(false)
-      return
-    }
-    setLoading(true)
-    setError(null)
-    try {
-      const src = await Promise.resolve(resolveAudioSrc(attachment))
-      if (!src) {
-        setError(translate(language, 'cloudVoiceUnsupported'))
-        return
-      }
-      if (!audioRef.current) {
-        const audio = new Audio(src)
-        audio.onended = () => setPlaying(false)
-        audio.onerror = () => {
-          setPlaying(false)
-          setError(translate(language, 'cloudVoiceUnsupported'))
-        }
-        audioRef.current = audio
-      } else if (audioRef.current.src !== src) {
-        audioRef.current.src = src
-      }
-      await audioRef.current.play()
-      setPlaying(true)
-    } catch {
-      setPlaying(false)
-      setError(translate(language, 'cloudVoiceUnsupported'))
-    } finally {
-      setLoading(false)
+    setLocalError(null)
+    const outcome = await cloudAudioPlayer.togglePlay(
+      playerId,
+      async () => {
+        const src = await Promise.resolve(resolveAudioSrc(attachment))
+        if (!src) throw new Error(translate(language, 'cloudVoicePlayFailed'))
+        return src
+      },
+      { cacheKey: playerId }
+    )
+    if (!outcome.ok && outcome.error) {
+      setLocalError(translate(language, 'cloudVoicePlayFailed'))
     }
   }
 
+  const handleTranscribe = async () => {
+    if (!onTranscribe || transcribing) return
+    setTranscribing(true)
+    setLocalError(null)
+    try {
+      const hasExisting = localTranscript.trim().length > 0
+      const text = await onTranscribe(attachment.id, hasExisting)
+      if (typeof text === 'string' && text.trim()) {
+        setLocalTranscript(text.trim())
+        setShowTranscript(true)
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : translate(language, 'cloudVoiceUnsupported'))
+    } finally {
+      setTranscribing(false)
+    }
+  }
+
+  const hasTranscript = localTranscript.trim().length > 0
+
   return (
     <div className="flex flex-col gap-1">
-      <div className="inline-flex items-center gap-2 rounded border border-rule-divide bg-surface px-2.5 py-1.5">
+      <div className="inline-flex flex-wrap items-center gap-2 rounded border border-rule-divide bg-surface px-2.5 py-1.5">
         <Button
           type="button"
           variant="ghost"
           size="sm"
           disabled={loading}
           onClick={() => void togglePlay()}
-          aria-label={playing ? translate(language, 'cloudVoiceStopRecord') : translate(language, 'cloudVoicePlayReply')}
+          aria-label={
+            playing
+              ? translate(language, 'cloudVoiceStopRecord')
+              : translate(language, 'cloudVoicePlayReply')
+          }
         >
           {loading ? (
             <Spinner size={12} />
@@ -97,7 +132,35 @@ export const CloudAudioBubble: React.FC<CloudAudioBubbleProps> = ({
             {attachment.durationSec ? `${Math.round(attachment.durationSec)}″` : attachment.filename}
           </span>
         </Button>
-        {attachment.transcript && (
+        {onTranscribe && (
+          <button
+            type="button"
+            disabled={transcribing}
+            onClick={() => void handleTranscribe()}
+            className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-raised px-1.5 py-0.5 type-caption text-ink-muted hover:border-rule-control hover:text-ink disabled:opacity-50"
+            title={
+              hasTranscript
+                ? translate(language, 'cloudVoiceRetranscribe')
+                : translate(language, 'cloudVoiceTranscribe')
+            }
+          >
+            {transcribing ? (
+              <Spinner size={10} />
+            ) : hasTranscript ? (
+              <RefreshCw size={10} aria-hidden="true" />
+            ) : (
+              <FileText size={10} aria-hidden="true" />
+            )}
+            <span>
+              {transcribing
+                ? translate(language, 'cloudVoiceTranscribing')
+                : hasTranscript
+                  ? translate(language, 'cloudVoiceRetranscribe')
+                  : translate(language, 'cloudVoiceTranscribe')}
+            </span>
+          </button>
+        )}
+        {hasTranscript && (
           <button
             type="button"
             className="type-caption text-ink-muted hover:text-ink"
@@ -107,9 +170,9 @@ export const CloudAudioBubble: React.FC<CloudAudioBubbleProps> = ({
           </button>
         )}
       </div>
-      {showTranscript && attachment.transcript && (
+      {showTranscript && hasTranscript && (
         <Caption className="border-l-2 border-rule-control pl-2 text-ink-muted">
-          {attachment.transcript}
+          {localTranscript}
         </Caption>
       )}
       {error && <Caption className="text-danger">{error}</Caption>}
@@ -123,123 +186,139 @@ export interface CloudMessageActionBarProps {
   language?: Language
   reactions?: readonly string[]
   voiceEnabled?: boolean
+  /** 结合角色语音配置的 TTS 缓存键（配置变更后自动失效旧缓存） */
+  ttsCacheKey?: string
   onPlayTts?: (text: string) => Promise<string | null>
-  onReplyTo?: () => void
-  onToggleReaction?: (reactionKey: string) => void | Promise<void>
+  onReplyTo?: (messageId: string) => void
+  onToggleReaction?: (reactionKey: string, messageId: string) => void | Promise<void>
 }
 
-/** 气泡轻量交互栏：按需 TTS 朗读 + 引用回复 + Lucide 图标反应 */
-export const CloudMessageActionBar: React.FC<CloudMessageActionBarProps> = ({
-  text,
-  language = 'zh',
-  reactions = [],
-  voiceEnabled = false,
-  onPlayTts,
-  onReplyTo,
-  onToggleReaction,
-}) => {
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [ttsState, setTtsState] = useState<'idle' | 'loading' | 'playing'>('idle')
+/** 气泡轻量交互栏：统一音频协调器按需 TTS 朗读 + 引用回复 + Lucide 图标反应 */
+export const CloudMessageActionBar: React.FC<CloudMessageActionBarProps> = React.memo(
+  function CloudMessageActionBar({
+    messageId,
+    text,
+    language = 'zh',
+    reactions = [],
+    voiceEnabled = false,
+    ttsCacheKey,
+    onPlayTts,
+    onReplyTo,
+    onToggleReaction,
+  }) {
+    const playerId = `tts:${messageId}`
+    const [playerSnap, setPlayerSnap] = useState(() => cloudAudioPlayer.getSnapshot())
+    const [ttsError, setTtsError] = useState<string | null>(null)
 
-  useEffect(() => {
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause()
-        audioRef.current = null
+    useEffect(() => {
+      const unsub = cloudAudioPlayer.subscribe(setPlayerSnap)
+      return () => {
+        unsub()
+        cloudAudioPlayer.stop(playerId)
+      }
+    }, [playerId])
+
+    const ttsState: 'idle' | 'loading' | 'playing' =
+      playerSnap.loadingId === playerId
+        ? 'loading'
+        : playerSnap.playingId === playerId
+          ? 'playing'
+          : 'idle'
+
+    const handleTts = async () => {
+      if (!onPlayTts || ttsState === 'loading') return
+      setTtsError(null)
+      const cleanedText = stripCompanionSplitMarkers(text, false, '\n')
+      const outcome = await cloudAudioPlayer.togglePlay(
+        playerId,
+        async () => {
+          const src = await onPlayTts(cleanedText)
+          if (!src) throw new Error(translate(language, 'cloudVoicePlayFailed'))
+          return src
+        },
+        { cacheKey: ttsCacheKey ? `${ttsCacheKey}:${cleanedText.slice(0, 120)}` : undefined }
+      )
+      if (!outcome.ok && outcome.error) {
+        setTtsError(translate(language, 'cloudVoicePlayFailed'))
       }
     }
-  }, [])
 
-  const handleTts = async () => {
-    if (!onPlayTts) return
-    if (ttsState === 'playing' && audioRef.current) {
-      audioRef.current.pause()
-      audioRef.current.currentTime = 0
-      setTtsState('idle')
-      return
-    }
-    setTtsState('loading')
-    try {
-      const src = await onPlayTts(stripCompanionSplitMarkers(text, false, '\n'))
-      if (!src) {
-        setTtsState('idle')
-        return
-      }
-      if (!audioRef.current) {
-        const audio = new Audio(src)
-        audio.onended = () => setTtsState('idle')
-        audio.onerror = () => setTtsState('idle')
-        audioRef.current = audio
-      } else {
-        audioRef.current.src = src
-      }
-      await audioRef.current.play()
-      setTtsState('playing')
-    } catch {
-      setTtsState('idle')
-    }
-  }
+    if (!voiceEnabled && !onReplyTo && !onToggleReaction) return null
 
-  if (!voiceEnabled && !onReplyTo && !onToggleReaction) return null
+    const replyLabel = translate(language, 'cloudReplyToMessage')
 
-  return (
-    <div className="mt-1 flex flex-wrap items-center gap-1">
-      {voiceEnabled && onPlayTts && text.trim() && (
-        <button
-          type="button"
-          onClick={() => void handleTts()}
-          className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-surface px-1.5 py-0.5 type-caption text-ink-muted hover:border-rule-control hover:text-ink"
-          aria-label={translate(language, 'cloudVoicePlayReply')}
-          title={translate(language, 'cloudVoicePlayReply')}
-        >
-          {ttsState === 'loading' ? (
-            <Spinner size={11} />
-          ) : ttsState === 'playing' ? (
-            <Square size={11} aria-hidden="true" />
-          ) : (
-            <Volume2 size={11} aria-hidden="true" />
-          )}
-          <span>
-            {ttsState === 'loading'
-              ? translate(language, 'cloudVoiceGenerating')
-              : translate(language, 'cloudVoicePlayReply')}
-          </span>
-        </button>
-      )}
-      {onReplyTo && (
-        <button
-          type="button"
-          onClick={onReplyTo}
-          className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-surface px-1.5 py-0.5 type-caption text-ink-muted hover:border-rule-control hover:text-ink"
-          aria-label={language === 'zh' ? '引用回复' : 'Reply'}
-          title={language === 'zh' ? '引用回复' : 'Reply'}
-        >
-          <Reply size={11} aria-hidden="true" />
-        </button>
-      )}
-      {onToggleReaction &&
-        CLOUD_REACTION_OPTIONS.map((opt) => {
-          const Icon = opt.icon
-          const active = reactions.includes(opt.key)
-          const label = language === 'zh' ? opt.labelZh : opt.labelEn
-          return (
+    return (
+      <div className="mt-1 flex flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-1">
+          {voiceEnabled && onPlayTts && text.trim() && (
             <button
-              key={opt.key}
               type="button"
-              onClick={() => void onToggleReaction(opt.key)}
-              aria-pressed={active}
-              aria-label={label}
-              title={label}
-              className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 type-caption transition-colors ${
-                active
-                  ? 'border-accent bg-sunken text-accent'
-                  : 'border-rule-hairline bg-surface text-ink-muted hover:border-rule-control hover:text-ink'
-              }`}
+              disabled={ttsState === 'loading'}
+              onClick={() => void handleTts()}
+              className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-surface px-1.5 py-0.5 type-caption text-ink-muted hover:border-rule-control hover:text-ink disabled:opacity-50"
+              aria-label={translate(language, 'cloudVoicePlayReply')}
+              title={translate(language, 'cloudVoicePlayReply')}
             >
-              <Icon size={11} aria-hidden="true" />
+              {ttsState === 'loading' ? (
+                <Spinner size={11} />
+              ) : ttsState === 'playing' ? (
+                <Square size={11} aria-hidden="true" />
+              ) : (
+                <Volume2 size={11} aria-hidden="true" />
+              )}
+              <span>
+                {ttsState === 'loading'
+                  ? translate(language, 'cloudVoiceGenerating')
+                  : translate(language, 'cloudVoicePlayReply')}
+              </span>
             </button>
-          )
-        })}
-    </div>
-  )
-}
+          )}
+          {onReplyTo && (
+            <button
+              type="button"
+              onClick={() => onReplyTo(messageId)}
+              className="inline-flex items-center gap-1 rounded-sm border border-rule-hairline bg-surface px-1.5 py-0.5 type-caption text-ink-muted hover:border-rule-control hover:text-ink"
+              aria-label={replyLabel}
+              title={replyLabel}
+            >
+              <Reply size={11} aria-hidden="true" />
+            </button>
+          )}
+          {onToggleReaction &&
+            CLOUD_REACTION_OPTIONS.map((opt) => {
+              const Icon = opt.icon
+              const active = reactions.includes(opt.key)
+              const label =
+                opt.key === 'bookmark'
+                  ? translate(language, 'cloudReactionBookmark')
+                  : language === 'zh'
+                    ? opt.labelZh
+                    : opt.labelEn
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => void onToggleReaction(opt.key, messageId)}
+                  aria-pressed={active}
+                  aria-label={label}
+                  title={label}
+                  className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 type-caption transition-colors ${
+                    active
+                      ? 'border-accent bg-sunken text-accent'
+                      : 'border-rule-hairline bg-surface text-ink-muted hover:border-rule-control hover:text-ink'
+                  }`}
+                >
+                  <Icon size={11} aria-hidden="true" />
+                </button>
+              )
+            })}
+        </div>
+        {(ttsError || playerSnap.errorId === playerId) && (
+          <Caption className="text-danger">
+            {ttsError || translate(language, 'cloudVoicePlayFailed')}
+          </Caption>
+        )}
+      </div>
+    )
+  }
+)

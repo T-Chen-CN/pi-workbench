@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { Clock, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2, Zap } from 'lucide-react'
 import { translate, type Language, type TranslationKey, type TranslationParams } from '@pi-workbench/i18n'
 import {
@@ -84,6 +84,49 @@ function defaultTimezone(): string {
 }
 
 /**
+ * 将 `<input type="datetime-local">` 字符串（`YYYY-MM-DDTHH:mm`）按用户指定 IANA 时区换算为 UTC 时间戳。
+ * 若浏览器不支持指定时区或格式不合法，则退回浏览器本地解析。
+ */
+function parseDateTimeInTimezone(localIso: string, tz: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(localIso.trim())
+  if (!m) return Number.NaN
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  const hour = Number(m[4])
+  const minute = Number(m[5])
+  const second = m[6] ? Number(m[6]) : 0
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second)
+  const cleanTz = tz.trim()
+  if (!cleanTz) return new Date(localIso).getTime()
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: cleanTz,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    const readOffsetMs = (utcMs: number): number => {
+      const parts = fmt.formatToParts(new Date(utcMs))
+      const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0')
+      const h = get('hour') === 24 ? 0 : get('hour')
+      const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), h, get('minute'), get('second'))
+      return asUtc - utcMs
+    }
+    const offset1 = readOffsetMs(utcGuess)
+    const candidate = utcGuess - offset1
+    const offset2 = readOffsetMs(candidate)
+    return utcGuess - offset2
+  } catch {
+    return new Date(localIso).getTime()
+  }
+}
+
+/**
  * 桌面端与云端 Web 共用的定时任务 / 提醒管理面板（Personal Agent M2a）。
  */
 export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
@@ -112,20 +155,27 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
   const [expandedRunsId, setExpandedRunsId] = useState<string | null>(null)
   const [runsBySchedule, setRunsBySchedule] = useState<Record<string, CloudScheduleRunItem[]>>({})
   const [loadingRunsId, setLoadingRunsId] = useState<string | null>(null)
+  const runsReqSeqRef = useRef(0)
 
   const toggleScheduleRuns = async (scheduleId: string) => {
     if (expandedRunsId === scheduleId) {
+      runsReqSeqRef.current += 1
       setExpandedRunsId(null)
+      setLoadingRunsId(null)
       return
     }
     setExpandedRunsId(scheduleId)
     if (!onLoadRuns) return
+    const seq = ++runsReqSeqRef.current
     setLoadingRunsId(scheduleId)
     try {
       const items = await onLoadRuns(scheduleId)
+      if (runsReqSeqRef.current !== seq) return
       setRunsBySchedule((prev) => ({ ...prev, [scheduleId]: items }))
     } finally {
-      setLoadingRunsId((prev) => (prev === scheduleId ? null : prev))
+      if (runsReqSeqRef.current === seq) {
+        setLoadingRunsId((prev) => (prev === scheduleId ? null : prev))
+      }
     }
   }
 
@@ -180,11 +230,17 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       setFormError(language === 'zh' ? '请填写任务名称与执行指令' : 'Title and instruction are required.')
       return
     }
+    const cleanTz = timezone.trim() || 'Asia/Shanghai'
     let parsedRunAt: number | undefined
-    if (kind === 'once') {
-      parsedRunAt = new Date(runAtLocal).getTime()
+    if (kind === 'cron') {
+      if (!cronExpr.trim()) {
+        setFormError(t('cloudScheduleCronRequired'))
+        return
+      }
+    } else {
+      parsedRunAt = parseDateTimeInTimezone(runAtLocal, cleanTz)
       if (!Number.isFinite(parsedRunAt)) {
-        setFormError(language === 'zh' ? '请选择有效的执行日期和时间' : 'Please enter a valid date and time.')
+        setFormError(t('cloudScheduleOnceInvalidTime'))
         return
       }
     }
@@ -192,7 +248,7 @@ export const CloudScheduleManager: React.FC<CloudScheduleManagerProps> = ({
       ...(roleId ? { roleId } : {}),
       title: cleanTitle,
       kind,
-      timezone: timezone.trim() || 'Asia/Shanghai',
+      timezone: cleanTz,
       prompt: cleanPrompt,
       executionMode,
       ...(kind === 'cron' ? { cronExpr: cronExpr.trim() } : { runAt: parsedRunAt }),

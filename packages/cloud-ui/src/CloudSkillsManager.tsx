@@ -203,6 +203,8 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
     label: string
   } | null>(null)
   const zipInputRef = useRef<HTMLInputElement | null>(null)
+  const skillReqSeqRef = useRef(0)
+  const fileReqSeqRef = useRef(0)
 
   const handleRefresh = async () => {
     setRefreshing(true)
@@ -244,8 +246,10 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
   }
 
   const openSkillModal = async (skill: CloudSkillSummary) => {
+    const seq = ++skillReqSeqRef.current
     setFeedback(null)
     const res = await onGetSkill(skill.id)
+    if (skillReqSeqRef.current !== seq) return
     if (!res.ok || !res.skill) {
       setFeedback({ text: res.error || t('unknownError'), tone: 'danger' })
       return
@@ -307,12 +311,15 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
   }
 
   const openFilesModal = async (skill: CloudSkillSummary) => {
+    const seq = ++skillReqSeqRef.current
     setFeedback(null)
     const res = await onGetSkill(skill.id)
+    if (skillReqSeqRef.current !== seq) return
     if (!res.ok || !res.skill) {
       setFeedback({ text: res.error || t('unknownError'), tone: 'danger' })
       return
     }
+    fileReqSeqRef.current += 1
     setFilesSkill(res.skill)
     setSelectedFilePath(null)
     setFilePathInput('')
@@ -323,11 +330,13 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
 
   const handleSelectCompanionFile = async (relPath: string) => {
     if (!filesSkill) return
+    const seq = ++fileReqSeqRef.current
     setFileLoading(true)
     setFileError(null)
     setFileFeedback(null)
     try {
       const res = await onReadFile(filesSkill.id, relPath)
+      if (fileReqSeqRef.current !== seq) return
       if (!res.ok) {
         setFileError(res.error || t('unknownError'))
         return
@@ -336,7 +345,9 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
       setFilePathInput(res.path ?? relPath)
       setFileContentInput(res.content ?? '')
     } finally {
-      setFileLoading(false)
+      if (fileReqSeqRef.current === seq) {
+        setFileLoading(false)
+      }
     }
   }
 
@@ -666,7 +677,7 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
               : t('cloudSkillsEditorViewTitle', { id: editorId })
         }
       >
-        <form onSubmit={(e) => void handleSaveSkill(e)} className="space-y-3">
+        <form onSubmit={(e) => void handleSaveSkill(e)} className="space-y-3 px-5 py-4">
           {editorMode === 'create' && (
             <Field
               label={t('cloudSkillsFieldId')}
@@ -731,7 +742,7 @@ export const CloudSkillsManager: React.FC<CloudSkillsManagerProps> = ({
         title={filesSkill ? t('cloudSkillsFilesTitle', { id: filesSkill.id }) : ''}
       >
         {filesSkill && (
-          <div className="space-y-3">
+          <div className="space-y-3 px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Caption className="text-ink-muted">
                 {t('cloudSkillsFilesCount', { count: filesSkill.fileCount })}
