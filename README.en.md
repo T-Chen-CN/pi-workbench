@@ -173,10 +173,10 @@ Open **Settings → Providers** on first run and complete three steps:
 
 | Item            | State                                                                                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Current version | `0.12.4` (2026-12-01)                                                                                                                                         |
+| Current version | `0.12.5` (2026-12-03)                                                                                                                                         |
 | Releases        | Installers, Windows Portable `.zip` and `latest*.yml` produced by CI on version tags                                                                          |
-| Phases          | Local Agent workbench & Pi-kernel Cloud Agent live; `utilityProcess` isolation, native multi-window detach, unified MCP, multi-role cloud personal agent, and strict two-folder layout shipped |
-| Quality         | 9-tsconfig type-check + `eslint --max-warnings 0` + 2,260+ Vitest cases + full `build` / `build:cloud` + Playwright Electron smoke E2E                        |
+| Phases          | Local Agent workbench & Pi-kernel Cloud Agent live; `utilityProcess` isolation (including cloud task executor), native multi-window detach, unified MCP, multi-role cloud companion & skills, and strict two-folder layout shipped |
+| Quality         | 9-tsconfig type-check + `eslint --max-warnings 0` + 2,320+ Vitest cases + full `build` / `build:cloud` + Playwright Electron smoke E2E                        |
 | Stack           | Electron 44 · React 19 · TypeScript 5.9 · Zustand 5 · Monaco 0.57 · Zod 4 · i18next · `@earendil-works/pi-coding-agent` 1.3                                   |
 | Known limits    | Not signed or notarized; legacy Office formats are not parsed; no OCR for scans; Linux tray degrades to minimize; manual macOS / Linux & live-credential checks pending |
 
