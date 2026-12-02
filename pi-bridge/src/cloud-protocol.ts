@@ -242,15 +242,16 @@ export function splitCompanionReplyBubbles(
   let text = rawText
   if (options?.streaming && text.length > 0) {
     const marker = CLOUD_COMPANION_BUBBLE_SPLIT_MARKER
+    const upper = text.toUpperCase()
     for (let len = marker.length - 1; len >= 1; len -= 1) {
-      if (text.endsWith(marker.slice(0, len))) {
+      if (upper.endsWith(marker.slice(0, len))) {
         text = text.slice(0, -len)
         break
       }
     }
   }
   const parts = text
-    .split(/\s*<<SPLIT>>\s*/g)
+    .split(/\s*<<SPLIT>>\s*/gi)
     .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0)
   if (parts.length > 0) return parts
@@ -260,7 +261,7 @@ export function splitCompanionReplyBubbles(
 
 /** 清理回复中的 `<<SPLIT>>` 标记为自然段落（用于预览摘要与 Markdown 导出） */
 export function stripCompanionSplitMarkers(rawText: string): string {
-  return rawText.replace(/\s*<<SPLIT>>\s*/g, '\n\n').trim()
+  return rawText.replace(/\s*<<SPLIT>>\s*/gi, '\n\n').trim()
 }
 
 export interface CloudRoleCapabilities {
@@ -919,6 +920,35 @@ export const cloudRoleCapabilitiesSchema = z
   })
   .loose()
 
+const cloudRoleCompanionConfigSchema = z
+  .object({
+    mode: z.enum(['assistant', 'companion']),
+    userNickname: z.string().max(40).optional(),
+    relationship: z.string().max(80).optional(),
+    antiSlop: z.boolean(),
+    replyLength: z.enum(['short', 'balanced', 'detailed']),
+    burstCoalesceMs: finiteNum,
+    splitReplies: z.boolean(),
+    showTechnicalDetails: z.boolean().optional(),
+    proactive: z
+      .object({
+        level: z.enum(['off', 'events_only', 'gentle']),
+        maxPerDay: finiteNum,
+        minGapHours: finiteNum,
+      })
+      .loose(),
+    voice: z
+      .object({
+        enabled: z.boolean(),
+        voiceId: z.string().max(80).optional(),
+        speed: finiteNum.optional(),
+        autoPlay: z.boolean().optional(),
+      })
+      .loose()
+      .optional(),
+  })
+  .loose()
+
 export const cloudRoleSummarySchema = z
   .object({
     id: roleIdStr,
@@ -934,6 +964,7 @@ export const cloudRoleSummarySchema = z
     capabilities: cloudRoleCapabilitiesSchema,
     memoryPolicy: cloudRoleMemoryPolicySchema,
     knowledgeTags: z.array(z.string().max(64)).max(24),
+    companionConfig: cloudRoleCompanionConfigSchema.optional(),
     status: cloudAgentStatusSchema,
     canStopReply: z.boolean(),
     unreadCount: nonNegInt,

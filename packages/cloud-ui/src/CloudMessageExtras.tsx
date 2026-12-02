@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Heart, Play, Reply, Smile, Sparkles, Square, ThumbsUp, Volume2 } from 'lucide-react'
 import { translate, type Language } from '@pi-workbench/i18n'
 import { Button, Caption, Spinner } from '@pi-workbench/ui'
-import type { CloudAttachmentRow } from './types'
+import { stripCompanionSplitMarkers, type CloudAttachmentRow } from './types'
 
 export const CLOUD_REACTION_OPTIONS = [
   { key: 'heart', icon: Heart, labelZh: '喜欢', labelEn: 'Like' },
@@ -160,7 +160,7 @@ export const CloudMessageActionBar: React.FC<CloudMessageActionBarProps> = ({
     }
     setTtsState('loading')
     try {
-      const src = await onPlayTts(text)
+      const src = await onPlayTts(stripCompanionSplitMarkers(text, false, '\n'))
       if (!src) {
         setTtsState('idle')
         return

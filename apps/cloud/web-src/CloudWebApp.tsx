@@ -54,6 +54,7 @@ import {
   mergeCloudSubagentRuns,
   prependCloudRoleHistory,
   splitCompanionBubbles,
+  stripCompanionSplitMarkers,
   switchCloudActiveRole,
   type CloudAttachmentRow,
   type CloudEmbeddingStatusView,
@@ -267,7 +268,11 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
             : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
       }
     >
-      <div className="flex w-full items-center gap-2 type-caption text-ink-muted">
+      <div
+        className={`flex w-full items-center gap-2 type-caption text-ink-muted ${
+          companionMode && isUser ? 'justify-end' : ''
+        }`}
+      >
         <span className="type-eyebrow">{isUser ? 'YOU' : assistantLabel}</span>
         <span className="type-data">{formatTime(message.at)}</span>
         {message.streaming && (
@@ -277,7 +282,9 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
           />
         )}
         {!editing && (canEdit || canRetry) && (
-          <div className="ml-auto flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          <div
+            className={`${companionMode && isUser ? '' : 'ml-auto'} flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100`}
+          >
             {canEdit && (
               <IconButton
                 size="sm"
@@ -375,7 +382,7 @@ const WebChatMessageRow = React.memo(function WebChatMessageRow({
             }
           >
             <StreamdownView
-              content={message.text}
+              content={stripCompanionSplitMarkers(message.text, Boolean(message.streaming), '\n\n')}
               isStreaming={Boolean(message.streaming)}
               showCursor={Boolean(message.streaming)}
               highlight={message.text.length <= 20_000}
@@ -2092,7 +2099,10 @@ export const CloudWebApp: React.FC = () => {
               [session.activeRoleId]: {
                 id: message.id,
                 senderLabel: message.role === 'user' ? 'YOU' : roleLabel,
-                preview: message.text.slice(0, 100),
+                preview: stripCompanionSplitMarkers(message.text)
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 100),
               },
             }))
           }

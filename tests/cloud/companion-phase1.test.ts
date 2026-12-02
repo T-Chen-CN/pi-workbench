@@ -30,6 +30,13 @@ import { CLOUD_ROLE_TEMPLATES } from '../../apps/cloud/src/roles/role-policy'
 import { CloudSession } from '../../apps/cloud/src/agent/cloud-session'
 import type { Hub } from '../../apps/cloud/src/ws/hub'
 import type { TaskDispatcher } from '../../apps/cloud/src/tasks/dispatcher'
+import {
+  INITIAL_CLOUD_SESSION_STATE,
+  applyCloudFrame,
+  isCompanionRoleRow,
+  splitCompanionBubbles as splitUiCompanionBubbles,
+  stripCompanionSplitMarkers as stripUiCompanionSplitMarkers,
+} from '../../packages/cloud-ui/src'
 
 const cleanupDirs: string[] = []
 const openStores: CloudStore[] = []
@@ -335,5 +342,105 @@ describe('Phase 1 · Burst Coalescing & Split Bubble Helpers', () => {
       '第二句',
     ])
     expect(stripCompanionSplitMarkers('第一句\n\n<<SPLIT>>\n\n第二句')).toBe('第一句\n\n第二句')
+    expect(splitUiCompanionBubbles('在呢~\n<<split>>\n刚午休完？')).toEqual(['在呢~', '刚午休完？'])
+    expect(stripUiCompanionSplitMarkers('在呢~ <<SPLIT>> 刚午休完？')).toBe('在呢~ 刚午休完？')
+    expect(stripUiCompanionSplitMarkers('在呢~ <<SP', true)).toBe('在呢~')
+  })
+
+  it('preserves companionConfig through WS snapshot/roles_updated and strips <<SPLIT>> from role previews', () => {
+    const companionRoleWire = {
+      id: 'partner',
+      slug: 'partner',
+      name: '专属伴侣',
+      avatar: 'heart',
+      description: '专属伴侣',
+      isDefault: false,
+      archived: false,
+      sortOrder: 10,
+      modelId: null,
+      thinkingLevel: null,
+      capabilities: DEFAULT_CLOUD_ROLE_CAPABILITIES,
+      memoryPolicy: 'role_only',
+      knowledgeTags: [],
+      companionConfig: {
+        mode: 'companion',
+        relationship: '恋人',
+        antiSlop: true,
+        replyLength: 'short',
+        burstCoalesceMs: 2000,
+        splitReplies: true,
+        showTechnicalDetails: false,
+        proactive: { level: 'gentle', maxPerDay: 2, minGapHours: 6 },
+      },
+      status: 'idle',
+      canStopReply: false,
+      unreadCount: 0,
+      lastMessagePreview: '在呢~ <<SPLIT>> 刚午休完？',
+      createdAt: 1,
+      updatedAt: 2,
+    }
+
+    const snapRes = applyCloudFrame(INITIAL_CLOUD_SESSION_STATE, {
+      v: 1,
+      type: 'snapshot',
+      seq: 1,
+      snapshot: {
+        serverVersion: '0.12.4',
+        protocol: 1,
+        lastSeq: 1,
+        activeRoleId: 'partner',
+        roles: [companionRoleWire],
+        cloud: { status: 'idle', canStopReply: false },
+        messages: [],
+        tasks: [],
+        devices: [],
+        units: [],
+        authorizations: [],
+      },
+    })
+    const partnerFromSnap = snapRes.state.roles.find((r) => r.id === 'partner')
+    expect(isCompanionRoleRow(partnerFromSnap)).toBe(true)
+    expect(partnerFromSnap?.companionConfig?.splitReplies).toBe(true)
+    expect(partnerFromSnap?.companionConfig?.relationship).toBe('恋人')
+    expect(partnerFromSnap?.lastMessagePreview).toBe('在呢~ 刚午休完？')
+
+    const updatedRes = applyCloudFrame(snapRes.state, {
+      v: 1,
+      type: 'event',
+      seq: 2,
+      event: {
+        type: 'roles_updated',
+        roles: [companionRoleWire],
+      },
+    })
+    expect(isCompanionRoleRow(updatedRes.state.roles.find((r) => r.id === 'partner'))).toBe(true)
+
+    const msgStart = applyCloudFrame(updatedRes.state, {
+      v: 1,
+      type: 'event',
+      seq: 3,
+      event: {
+        type: 'message_start',
+        roleId: 'partner',
+        messageId: 'm-1',
+        role: 'assistant',
+        at: 100,
+      },
+    })
+    const msgEnd = applyCloudFrame(msgStart.state, {
+      v: 1,
+      type: 'event',
+      seq: 4,
+      event: {
+        type: 'message_end',
+        roleId: 'partner',
+        messageId: 'm-1',
+        text: '在呢~\n<<SPLIT>>\n今天下午困不困？',
+        at: 101,
+      },
+    })
+    const partnerAfterMsg = msgEnd.state.roles.find((r) => r.id === 'partner')
+    expect(partnerAfterMsg?.lastMessagePreview).toBe('在呢~ 今天下午困不困？')
+    expect(partnerAfterMsg?.lastMessagePreview).not.toContain('<<SPLIT>>')
   })
 })

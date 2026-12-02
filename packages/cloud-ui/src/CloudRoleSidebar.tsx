@@ -8,7 +8,11 @@ import {
 } from '@pi-workbench/i18n'
 import { Button, Caption, IconButton, Modal } from '@pi-workbench/ui'
 import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
-import { isCompanionRoleRow, type CloudRoleSummaryRow } from './types'
+import {
+  isCompanionRoleRow,
+  stripCompanionSplitMarkers,
+  type CloudRoleSummaryRow,
+} from './types'
 
 export interface CloudRoleSidebarProps {
   roles: CloudRoleSummaryRow[]
@@ -39,10 +43,11 @@ const RoleItemRow: React.FC<RoleItemRowProps> = ({
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const isBusy = role.status === 'thinking' || role.status === 'replying'
   const isCompanion = isCompanionRoleRow(role)
+  const cleanPreview = role.lastMessagePreview
+    ? stripCompanionSplitMarkers(role.lastMessagePreview).replace(/\s+/g, ' ').trim()
+    : ''
   const subtitle =
-    isCompanion && isBusy
-      ? t('cloudRolesCompanionTyping')
-      : role.lastMessagePreview || role.description
+    isCompanion && isBusy ? t('cloudRolesCompanionTyping') : cleanPreview || role.description
 
   return (
     <div

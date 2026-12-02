@@ -59,6 +59,7 @@ import {
   isCompanionRoleRow,
   mergeCloudSubagentRuns,
   splitCompanionBubbles,
+  stripCompanionSplitMarkers,
   type CloudAttachmentRow,
   type CloudEmbeddingStatusView,
   type CloudKnowledgeDocItem,
@@ -203,7 +204,11 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
             : 'group flex flex-col gap-1 border-l-2 border-rule-divide pl-3'
       }
     >
-      <div className="flex w-full items-center gap-2 type-caption text-ink-muted">
+      <div
+        className={`flex w-full items-center gap-2 type-caption text-ink-muted ${
+          companionMode && message.role === 'user' ? 'justify-end' : ''
+        }`}
+      >
         <span className="type-eyebrow">{message.role === 'user' ? 'YOU' : assistantLabel}</span>
         <span className="type-data">{formatTime(message.at)}</span>
         {message.streaming && (
@@ -213,7 +218,9 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
           />
         )}
         {!editing && (canEdit || canRetry) && (
-          <div className="ml-auto flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          <div
+            className={`${companionMode && message.role === 'user' ? '' : 'ml-auto'} flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100`}
+          >
             {canEdit && (
               <IconButton
                 size="sm"
@@ -310,7 +317,7 @@ const CloudMessageItem = React.memo(function CloudMessageItem({
             }
           >
             <StreamingMarkdown
-              content={message.text}
+              content={stripCompanionSplitMarkers(message.text, Boolean(message.streaming), '\n\n')}
               isStreaming={Boolean(message.streaming)}
               showCursor={Boolean(message.streaming)}
               highlight={message.text.length <= 20_000}
@@ -1138,7 +1145,10 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
               [activeRoleId]: {
                 id: message.id,
                 senderLabel: message.role === 'user' ? 'YOU' : roleLabel,
-                preview: message.text.slice(0, 100),
+                preview: stripCompanionSplitMarkers(message.text)
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 100),
               },
             }))
           }

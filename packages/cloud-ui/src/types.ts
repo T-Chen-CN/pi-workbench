@@ -534,20 +534,41 @@ export function splitCompanionBubbles(rawText: string, streaming = false): strin
   let text = rawText
   if (streaming && text.length > 0) {
     const marker = CLOUD_COMPANION_SPLIT_MARKER
+    const upper = text.toUpperCase()
     for (let len = marker.length - 1; len >= 1; len -= 1) {
-      if (text.endsWith(marker.slice(0, len))) {
+      if (upper.endsWith(marker.slice(0, len))) {
         text = text.slice(0, -len)
         break
       }
     }
   }
   const parts = text
-    .split(/\s*<<SPLIT>>\s*/g)
+    .split(/\s*<<SPLIT>>\s*/gi)
     .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0)
   if (parts.length > 0) return parts
   const fallback = text.trim()
   return fallback ? [fallback] : []
+}
+
+/** 清理文本中的 `<<SPLIT>>` 气泡分隔标记（预览摘要、引用回复与非分气泡回退渲染共用） */
+export function stripCompanionSplitMarkers(
+  rawText: string,
+  streaming = false,
+  replacement = ' '
+): string {
+  let text = rawText
+  if (streaming && text.length > 0) {
+    const marker = CLOUD_COMPANION_SPLIT_MARKER
+    const upper = text.toUpperCase()
+    for (let len = marker.length - 1; len >= 1; len -= 1) {
+      if (upper.endsWith(marker.slice(0, len))) {
+        text = text.slice(0, -len)
+        break
+      }
+    }
+  }
+  return text.replace(/\s*<<SPLIT>>\s*/gi, replacement).trim()
 }
 
 export interface CloudRoleCapabilitiesRow {

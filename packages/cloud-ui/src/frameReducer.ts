@@ -6,7 +6,10 @@ import {
   CLOUD_DEFAULT_ROLE_ID,
   CLOUD_PROTOCOL_VERSION,
   CLOUD_ROLE_AVATAR_KEYS,
+  DEFAULT_ASSISTANT_COMPANION_CONFIG,
+  DEFAULT_COMPANION_CONFIG,
   isCloudTaskActiveStatus,
+  stripCompanionSplitMarkers,
   type CloudAgentStatusName,
   type CloudAttachmentRow,
   type CloudAuthorizationRow,
@@ -19,6 +22,7 @@ import {
   type CloudRoleAvatarName,
   type CloudRoleCapabilitiesRow,
   type CloudRoleChatSlice,
+  type CloudRoleCompanionConfigRow,
   type CloudRoleMemoryPolicyName,
   type CloudRoleSummaryRow,
   type CloudSecretHitRow,
@@ -289,6 +293,75 @@ function normalizeRoleCapabilities(raw: unknown): CloudRoleCapabilitiesRow {
   }
 }
 
+function normalizeRoleCompanionConfig(raw: unknown): CloudRoleCompanionConfigRow | undefined {
+  const obj = asRecord(raw)
+  if (!obj) return undefined
+  const mode = obj.mode === 'companion' ? 'companion' : 'assistant'
+  const defaults =
+    mode === 'companion' ? DEFAULT_COMPANION_CONFIG : DEFAULT_ASSISTANT_COMPANION_CONFIG
+  const replyLength =
+    obj.replyLength === 'short' ||
+    obj.replyLength === 'balanced' ||
+    obj.replyLength === 'detailed'
+      ? obj.replyLength
+      : defaults.replyLength
+  const burstRaw =
+    typeof obj.burstCoalesceMs === 'number' && Number.isFinite(obj.burstCoalesceMs)
+      ? Math.floor(obj.burstCoalesceMs)
+      : defaults.burstCoalesceMs
+  const proactiveObj = asRecord(obj.proactive)
+  const proactiveLevel =
+    proactiveObj?.level === 'off' ||
+    proactiveObj?.level === 'events_only' ||
+    proactiveObj?.level === 'gentle'
+      ? proactiveObj.level
+      : defaults.proactive.level
+  const maxPerDayRaw =
+    typeof proactiveObj?.maxPerDay === 'number' && Number.isFinite(proactiveObj.maxPerDay)
+      ? Math.floor(proactiveObj.maxPerDay)
+      : defaults.proactive.maxPerDay
+  const minGapRaw =
+    typeof proactiveObj?.minGapHours === 'number' && Number.isFinite(proactiveObj.minGapHours)
+      ? Math.floor(proactiveObj.minGapHours)
+      : defaults.proactive.minGapHours
+  const voiceObj = asRecord(obj.voice)
+  const voice = voiceObj
+    ? {
+        enabled: Boolean(voiceObj.enabled),
+        ...(typeof voiceObj.voiceId === 'string' && voiceObj.voiceId.trim()
+          ? { voiceId: voiceObj.voiceId.trim() }
+          : {}),
+        ...(typeof voiceObj.speed === 'number' && Number.isFinite(voiceObj.speed)
+          ? { speed: Math.max(0.5, Math.min(2.0, voiceObj.speed)) }
+          : {}),
+        ...(typeof voiceObj.autoPlay === 'boolean' ? { autoPlay: voiceObj.autoPlay } : {}),
+      }
+    : undefined
+  return {
+    mode,
+    ...(typeof obj.userNickname === 'string' && obj.userNickname.trim()
+      ? { userNickname: obj.userNickname.trim() }
+      : {}),
+    ...(typeof obj.relationship === 'string' && obj.relationship.trim()
+      ? { relationship: obj.relationship.trim() }
+      : {}),
+    antiSlop: typeof obj.antiSlop === 'boolean' ? obj.antiSlop : defaults.antiSlop,
+    replyLength,
+    burstCoalesceMs: Math.max(0, Math.min(5000, burstRaw)),
+    splitReplies: typeof obj.splitReplies === 'boolean' ? obj.splitReplies : defaults.splitReplies,
+    showTechnicalDetails:
+      typeof obj.showTechnicalDetails === 'boolean'
+        ? obj.showTechnicalDetails
+        : Boolean(defaults.showTechnicalDetails),
+    proactive: {
+      level: proactiveLevel,
+      maxPerDay: Math.max(1, Math.min(4, maxPerDayRaw)),
+      minGapHours: Math.max(2, Math.min(24, minGapRaw)),
+    },
+    ...(voice ? { voice } : {}),
+  }
+}
+
 export function normalizeCloudRoleSummary(
   raw: unknown,
   now = Date.now()
@@ -297,6 +370,11 @@ export function normalizeCloudRoleSummary(
   if (!obj) return null
   const id = String(obj.id ?? '').trim()
   if (!id) return null
+  const companionConfig = normalizeRoleCompanionConfig(obj.companionConfig)
+  const cleanedPreview =
+    typeof obj.lastMessagePreview === 'string' && obj.lastMessagePreview
+      ? stripCompanionSplitMarkers(obj.lastMessagePreview).replace(/\s+/g, ' ').trim()
+      : ''
   return {
     id,
     slug: String(obj.slug ?? id).trim() || id,
@@ -316,12 +394,11 @@ export function normalizeCloudRoleSummary(
     knowledgeTags: Array.isArray(obj.knowledgeTags)
       ? obj.knowledgeTags.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
       : [],
+    ...(companionConfig ? { companionConfig } : {}),
     status: normalizeAgentStatus(obj.status),
     canStopReply: Boolean(obj.canStopReply),
     unreadCount: Math.max(0, Number(obj.unreadCount ?? 0)),
-    ...(typeof obj.lastMessagePreview === 'string' && obj.lastMessagePreview
-      ? { lastMessagePreview: obj.lastMessagePreview }
-      : {}),
+    ...(cleanedPreview ? { lastMessagePreview: cleanedPreview } : {}),
     ...(typeof obj.lastMessageAt === 'number' && Number.isFinite(obj.lastMessageAt)
       ? { lastMessageAt: obj.lastMessageAt }
       : {}),
@@ -1068,7 +1145,7 @@ export function applyCloudFrame(
       }
       if (idx >= 0) messages[idx] = finalize(messages[idx])
       const textStr = String(event.text ?? '')
-      const preview = textStr.replace(/\s+/g, ' ').trim().slice(0, 140)
+      const preview = stripCompanionSplitMarkers(textStr).replace(/\s+/g, ' ').trim().slice(0, 140)
       const unreadWorthy =
         !targetId.startsWith(USER_ECHO_PREFIX) && textStr.trim().length > 0
       const roleEntry = base.roles.find((r) => r.id === eventRoleId)
