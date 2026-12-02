@@ -1226,6 +1226,7 @@ interface PreparedStatements {
   getRoleDiaryByDate: SqliteStatementSync
   upsertRoleDiaryEntry: SqliteStatementSync
   deleteRoleDiaryEntry: SqliteStatementSync
+  deleteRoleDiaryEntryForRole: SqliteStatementSync
   deleteRoleDiaryEntriesByRole: SqliteStatementSync
 
   listProactiveLogs: SqliteStatementSync
@@ -1626,6 +1627,9 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
       'INSERT INTO role_diary_entries (id, role_id, date_key, content, mood, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(role_id, date_key) DO UPDATE SET content = excluded.content, mood = excluded.mood, updated_at = excluded.updated_at'
     ),
     deleteRoleDiaryEntry: db.prepare('DELETE FROM role_diary_entries WHERE id = ?'),
+    deleteRoleDiaryEntryForRole: db.prepare(
+      'DELETE FROM role_diary_entries WHERE id = ? AND role_id = ?'
+    ),
     deleteRoleDiaryEntriesByRole: db.prepare('DELETE FROM role_diary_entries WHERE role_id = ?'),
 
     listProactiveLogs: db.prepare(
@@ -4439,10 +4443,12 @@ export class CloudStore {
     })
   }
 
-  deleteRoleDiaryEntry(id: string): boolean {
+  deleteRoleDiaryEntry(id: string, roleId?: string): boolean {
     if (this.closed) return false
     return this.runTransaction(() => {
-      const info = this.stmts.deleteRoleDiaryEntry.run(id)
+      const info = roleId
+        ? this.stmts.deleteRoleDiaryEntryForRole.run(id, roleId)
+        : this.stmts.deleteRoleDiaryEntry.run(id)
       return Number(info.changes) > 0
     })
   }

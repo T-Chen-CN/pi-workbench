@@ -463,4 +463,81 @@ describe('Category A Hardening Regressions', () => {
     expect(companionDraft.capabilities?.desktopDispatch).toBe(false)
     expect(companionDraft.capabilities?.mcpMode).toBe('none')
   })
+
+  it('custom 唤醒轮次同步提取 query 召回记忆，且 deleteRoleDiaryEntry 按 roleId 严格隔离', async () => {
+    const dir = await makeTempDir('pi-polish-')
+    const store = await CloudStore.open(dir)
+    openStores.push(store)
+    const memStore = await CloudMemoryStore.open(dir, store)
+
+    await memStore.addMemory({
+      kind: 'fact',
+      content: '每周五需要提交季度预算评审表给财务',
+      tags: ['预算', '财务'],
+      source: 'auto',
+      roleId: null,
+    })
+
+    const receivedQueries: string[] = []
+    const handlers = new Map<string, (event: unknown) => Promise<unknown> | unknown>()
+    const ext = createCloudMemoryExtension(memStore, {
+      resolveRoleContext: (q) => {
+        receivedQueries.push(q)
+        return {}
+      },
+    })
+    ext({
+      on: (name: string, fn: (event: unknown) => Promise<unknown> | unknown) => {
+        handlers.set(name, fn)
+      },
+    } as never)
+
+    await handlers.get('before_agent_start')!({
+      type: 'before_agent_start',
+      messageType: 'custom',
+      systemPrompt: 'base',
+      message: {
+        role: 'custom',
+        customType: 'schedule-event',
+        content: '提醒准备季度预算评审表',
+        display: false,
+        timestamp: Date.now(),
+      },
+    })
+    expect(receivedQueries[0]).toBe('提醒准备季度预算评审表')
+    const ctxOut = (await handlers.get('context')!({
+      messages: [{ role: 'custom', content: '提醒准备季度预算评审表' }],
+    })) as { messages?: Array<{ content?: string }> }
+    expect(ctxOut?.messages?.[0]?.content).toContain('季度预算评审表')
+
+    await handlers.get('before_agent_start')!({
+      type: 'before_agent_start',
+      messageType: 'custom',
+      systemPrompt: 'base',
+      message: {
+        role: 'custom',
+        customType: 'companion-proactive',
+        content: [{ type: 'text', text: '问候面试结果' }],
+        display: false,
+        timestamp: Date.now(),
+      },
+    })
+    expect(receivedQueries[1]).toBe('问候面试结果')
+
+    // deleteRoleDiaryEntry 传 roleId 时不得误删他角色日记
+    const now = Date.now()
+    const entry = store.upsertRoleDiaryEntry({
+      id: 'diary-owner-check',
+      roleId: 'role-alpha',
+      dateKey: '2026-12-02',
+      content: '只属于 alpha 角色的日记',
+      mood: '平静',
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(store.deleteRoleDiaryEntry(entry.id, 'role-beta')).toBe(false)
+    expect(store.getRoleDiaryByDate('role-alpha', '2026-12-02')?.id).toBe(entry.id)
+    expect(store.deleteRoleDiaryEntry(entry.id, 'role-alpha')).toBe(true)
+    expect(store.getRoleDiaryByDate('role-alpha', '2026-12-02')).toBeNull()
+  })
 })

@@ -883,6 +883,26 @@ function injectVolatileContextIntoMessages<T extends { role?: unknown; content?:
  * 2. `context`：在每次 LLM 调用前将冻结的易变上下文临时注入当前轮消息（不污染 JSONL，工具循环内亦保持前缀缓存）；
  * 3. `session_before_compact`：压缩前拿到完整 `branchEntries` 自动提炼长期记忆至对应作用域。
  */
+/** 从 `before_agent_start` 的用户消息或 custom 唤醒消息提取本轮记忆召回查询文本 */
+function extractBeforeAgentStartQueryText(event: unknown): string {
+  if (!event || typeof event !== 'object') return ''
+  const ev = event as { prompt?: unknown; message?: { content?: unknown } }
+  if (typeof ev.prompt === 'string') return ev.prompt
+  const content = ev.message?.content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (part): part is { type?: unknown; text?: unknown } =>
+          Boolean(part && typeof part === 'object' && (part as { type?: unknown }).type === 'text')
+      )
+      .map((part) => (typeof part.text === 'string' ? part.text : ''))
+      .filter(Boolean)
+      .join('\n')
+  }
+  return ''
+}
+
 export function createCloudMemoryExtension(
   store: CloudMemoryStore,
   options: CloudMemoryExtensionOptions = {}
@@ -892,8 +912,7 @@ export function createCloudMemoryExtension(
 
     pi.on('before_agent_start', async (event) => {
       try {
-        const promptText =
-          'prompt' in event && typeof event.prompt === 'string' ? event.prompt : ''
+        const promptText = extractBeforeAgentStartQueryText(event)
         const roleCtx = options.resolveRoleContext
           ? await options.resolveRoleContext(promptText)
           : {}

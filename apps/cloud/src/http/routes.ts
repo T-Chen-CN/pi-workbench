@@ -2148,7 +2148,7 @@ export function buildRouter(deps: RouteDeps): Router {
     const entryId = (ctx.params.entryId ?? '').trim()
     if (!id || !isValidCloudRoleId(id) || !entryId) throw new HttpError(400, 'Invalid id')
     if (!deps.store.getRole(id)) throw new HttpError(404, 'Role not found')
-    const ok = deps.store.deleteRoleDiaryEntry(entryId)
+    const ok = deps.store.deleteRoleDiaryEntry(entryId, id)
     if (!ok) throw new HttpError(404, 'Diary entry not found')
     return { ok: true }
   })
