@@ -19,6 +19,7 @@ import {
   type CloudPairInput,
   type CloudRoleOpenThreadContract,
   type CloudRoleSaveInputContract,
+  type CloudRoleWizardTurnInputContract,
   type CloudScheduleCreateInputContract,
   type CloudScheduleUpdateInputContract,
   type CloudSessionHistoryInputContract,
@@ -233,6 +234,9 @@ const electronAPI: ElectronAPIContract = {
     invoke('cloud:roles:update', input),
   cloudRolesDelete: (input: { id: string; deleteMemories?: boolean }) =>
     invoke('cloud:roles:delete', input),
+  cloudRolesWizardTurn: (input: CloudRoleWizardTurnInputContract) =>
+    invoke('cloud:roles:wizard:turn', input),
+  cloudRolesWizardReset: (wizardId: string) => invoke('cloud:roles:wizard:reset', wizardId),
   cloudRolesLivingStateGet: (roleId: string) => invoke('cloud:roles:livingState:get', roleId),
   cloudRolesLivingStateSave: (input: {
     roleId: string

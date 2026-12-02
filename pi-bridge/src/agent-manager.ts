@@ -109,6 +109,11 @@ export type { SessionMode }
 
 export type EphemeralPromptStepStatus = 'running' | 'done' | 'error' | 'blocked'
 
+export interface AuxiliaryChatMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
+
 export interface EphemeralPromptStep {
   toolName: string
   argsPreview?: string
@@ -1217,10 +1222,35 @@ export class AgentManager {
     userPrompt: string,
     options?: { maxTokens?: number; timeoutMs?: number; signal?: AbortSignal }
   ): Promise<string | null> {
+    return this.completeAuxiliaryChat(
+      systemPrompt,
+      [{ role: 'user', text: userPrompt }],
+      { ...options, temperature: 0.2 }
+    )
+  }
+
+  /**
+   * 复用当前已初始化的模型与凭证进行纯内存多轮轻量对话（无工具、不落盘；供云端角色向导等临时会话使用）。
+   * 走 SDK 原生 `completeSimple`，绝不另起请求层或碰明文 Key；失败返回 null。
+   */
+  async completeAuxiliaryChat(
+    systemPrompt: string,
+    messages: ReadonlyArray<AuxiliaryChatMessage>,
+    options?: {
+      maxTokens?: number
+      temperature?: number
+      timeoutMs?: number
+      signal?: AbortSignal
+    }
+  ): Promise<string | null> {
     const runtime = this.modelRuntime
     const config = this.config
     if (!runtime || !config) return null
     if (options?.signal?.aborted) return null
+    const cleaned = messages
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
+      .map((m) => ({ role: m.role, text: m.text }))
+    if (cleaned.length === 0) return null
     const model =
       this.catalogService.resolveActiveModel() ??
       runtime.getModel(config.apiConfig.providerId as never, config.apiConfig.modelId as never)
@@ -1228,22 +1258,46 @@ export class AgentManager {
     const controller = new AbortController()
     const onExternalAbort = () => controller.abort()
     options?.signal?.addEventListener('abort', onExternalAbort, { once: true })
-    const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 20_000)
+    const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 60_000)
     timer.unref?.()
     try {
+      const now = Date.now()
+      const sdkMessages = cleaned.map((msg, idx) =>
+        msg.role === 'user'
+          ? ({
+              role: 'user',
+              content: [{ type: 'text', text: msg.text }],
+              timestamp: now + idx,
+            } as never)
+          : ({
+              role: 'assistant',
+              content: [{ type: 'text', text: msg.text }],
+              api: model.api,
+              provider: model.provider,
+              model: model.id,
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: 'stop',
+              timestamp: now + idx,
+            } as never)
+      )
       const response = await runtime.completeSimple(
         model,
         {
           systemPrompt,
-          messages: [
-            {
-              role: 'user',
-              content: [{ type: 'text', text: userPrompt }],
-              timestamp: Date.now(),
-            } as never,
-          ],
+          messages: sdkMessages,
         },
-        { maxTokens: options?.maxTokens ?? 1024, temperature: 0.2, signal: controller.signal }
+        {
+          maxTokens: options?.maxTokens ?? 1024,
+          temperature: options?.temperature ?? 0.5,
+          signal: controller.signal,
+        }
       )
       const text = (response.content ?? [])
         .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
@@ -1252,7 +1306,7 @@ export class AgentManager {
         .trim()
       return text || null
     } catch (error) {
-      this.logger.warn('[Agent Manager] Auxiliary prompt failed:', error)
+      this.logger.warn('[Agent Manager] Auxiliary chat failed:', error)
       return null
     } finally {
       clearTimeout(timer)

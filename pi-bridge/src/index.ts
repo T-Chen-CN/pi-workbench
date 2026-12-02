@@ -8,6 +8,7 @@
 export {
   AgentManager,
   AgentRuntimeHost,
+  type AuxiliaryChatMessage,
   type EphemeralPromptOptions,
   type EphemeralPromptProgress,
   type EphemeralPromptResult,

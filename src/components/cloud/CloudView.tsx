@@ -1803,6 +1803,29 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
           }
           return { ok: true }
         }}
+        onWizardTurn={async (input) => {
+          if (typeof api.cloudRolesWizardTurn !== 'function') {
+            return { ok: false, error: 'Role wizard unavailable' }
+          }
+          const res = await api.cloudRolesWizardTurn(input)
+          if (!res.success) {
+            return { ok: false, error: res.error ?? t('unknownError') }
+          }
+          return {
+            ok: true,
+            wizardId: res.wizardId,
+            reply: res.reply ?? '',
+            draft: res.draft,
+            draftUpdated: Boolean(res.draftUpdated),
+            turnCount: res.turnCount ?? 0,
+            hasGlobalUserProfile: Boolean(res.hasGlobalUserProfile),
+          }
+        }}
+        onWizardReset={async (wizardId) => {
+          if (typeof api.cloudRolesWizardReset === 'function') {
+            await api.cloudRolesWizardReset(wizardId).catch(() => undefined)
+          }
+        }}
       />
     </div>
     </StreamdownLinkProvider>

@@ -152,7 +152,7 @@ pi-workbench/
 │   ├── i18n/                     # 类型安全 i18next 词条与错误目录（@pi-workbench/i18n，供桌面端渲染层、主进程与云端 Web 共用）
 │   │   └── src/                  # resources / errors / index
 │   └── cloud-ui/                 # 桌面端与云端 Web 共享云端业务 UI（@pi-workbench/cloud-ui，基于 @pi-workbench/ui & @pi-workbench/i18n）
-│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudRoleSidebar / CloudRoleEditorModal / CloudRoleAvatarIcon / CloudMcpManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings / CloudEmbeddingSettings / CloudVoiceSettings / CloudMessageExtras）
+│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudRoleSidebar / CloudRoleEditorModal / CloudRoleWizardPanel / CloudRoleAvatarIcon / CloudMcpManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings / CloudEmbeddingSettings / CloudVoiceSettings / CloudMessageExtras）
 │
 ├── apps/cloud/                   # 云端服务（npm workspace，不依赖 Electron）
 │   ├── src/
@@ -160,8 +160,8 @@ pi-workbench/
 │   │   ├── config.ts             # 环境变量（PI_CLOUD_*），加密 key 与 cookie secret 必填
 │   │   ├── companion/            # 陪伴模式主动关心心跳（proactive-engine.ts，5 道硬护栏）与语音 STT/TTS 服务（voice-service.ts）
 │   │   ├── memory/               # 结构化记忆、陪伴空闲抽取、近期状态、角色日记、梦境整理与本地 ONNX 向量工作线程（embedding-service.ts / embedding-worker.ts）
-│   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/USER.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）
-│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、user-profile/living-state/diary/proactive-logs/reactions、/v1/cloud-docs 含全局 USER.md 与角色 ROLE_USER.md、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
+│   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/USER.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）及对话式新建角色临时会话向导（role-wizard.ts）
+│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、wizard/turn、user-profile/living-state/diary/proactive-logs/reactions、/v1/cloud-docs 含全局 USER.md 与角色 ROLE_USER.md、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
 │   │   ├── mcp/                  # 云端 MCP 配置加密存储、脱敏、连接测试与输出脱敏
 │   │   ├── notifications/        # 自有客户端主动通知与 Web Push 分发服务（@block65/webcrypto-web-push + 加密 ES256 VAPID + 免打扰与 404/410 清理）
 │   │   ├── scheduler/            # croner 持久化定时任务与提醒调度器（宽限补跑 + 5 分钟下限护栏 + main/subagent 模式 + 分角色路由）
@@ -345,7 +345,7 @@ ChatPanel.handleSubmit
 | `cloud:subtasks:list` / `get` / `cancel` | invoke | 后台 Sub-Agent 任务列表、完整报告读取与运行中中止 |
 | `cloud:session:status` / `history` / `compact` / `setThinking` / `export` | invoke | 云端多角色会话上下文/累计用量统计查询、历史分页检索、手动压缩、思考档位切换与 Markdown 导出（支持 `roleId`） |
 | `cloud:notifications:get` / `save` / `deleteSub` / `test` | invoke | 云端主动通知偏好（含陪伴主动关心开关）、免打扰时段、推送设备管理与测试推送 |
-| `cloud:roles:list` / `create` / `update` / `delete` | invoke | 云端多角色通讯录、创建/编辑（人设/模式与陪伴配置/示例/模型/能力/记忆策略/MCP 范围）、归档与硬删除（可选删私有记忆） |
+| `cloud:roles:list` / `create` / `update` / `delete` / `wizard:turn` / `wizard:reset` | invoke | 云端多角色通讯录、创建/编辑（人设/模式与陪伴配置/两层 USER.md/示例/模型/能力/记忆策略/MCP 范围）、临时对话式新建角色向导、归档与硬删除（可选删私有记忆） |
 | `cloud:roles:livingState:get` / `save` / `diary:list` / `diary:save` / `diary:delete` / `proactiveLogs` / `reactions:list` / `reactions:toggle` | invoke | 陪伴角色近期状态、角色日记、主动关心日志与消息轻反应管理 |
 | `cloud:embedding:get` / `save` / `warmup` / `unload` | invoke | 云端语义记忆向量设置（本地量化 ONNX / 远端 OpenAI 兼容 / 关闭）、预热与释放 |
 | `cloud:voice:get` / `save` / `transcribe` / `tts` | invoke | 云端语音 STT/TTS 服务配置、录音转写与按需朗读合成 |

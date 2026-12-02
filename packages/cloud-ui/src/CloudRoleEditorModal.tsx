@@ -14,10 +14,12 @@ import {
   Modal,
   Select,
   StatusText,
+  Tab,
   Textarea,
 } from '@pi-workbench/ui'
 import { CloudConfirmDangerModal } from './ConfirmDangerModal'
 import { CloudRoleAvatarIcon } from './CloudRoleAvatarIcon'
+import { CloudRoleWizardPanel } from './CloudRoleWizardPanel'
 import { parseCloudTagsInput } from './format'
 import {
   CLOUD_ROLE_AVATAR_KEYS,
@@ -35,6 +37,10 @@ import {
   type CloudRoleReplyLengthName,
   type CloudRoleSaveInput,
   type CloudRoleTemplateRow,
+  type CloudRoleWizardDraft,
+  type CloudRoleWizardMessage,
+  type CloudRoleWizardTurnInput,
+  type CloudRoleWizardTurnResult,
 } from './types'
 
 const THINKING_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -68,10 +74,13 @@ export interface CloudRoleEditorModalProps {
     roleId: string,
     options?: { deleteMemories?: boolean }
   ) => Promise<{ ok: boolean; error?: string }>
+  /** 对话式新建角色临时向导（方案 B，传入后在新建弹窗启用「对话引导创建」标签） */
+  onWizardTurn?: (input: CloudRoleWizardTurnInput) => Promise<CloudRoleWizardTurnResult>
+  onWizardReset?: (wizardId: string) => Promise<void> | void
 }
 
 /**
- * 桌面端与云端 Web 共用的多角色创建/编辑弹窗（含一键模板、能力白名单、记忆策略与 MCP 权限收敛）。
+ * 桌面端与云端 Web 共用的多角色创建/编辑弹窗（含对话引导创建、一键模板、能力白名单、记忆策略与 MCP 权限收敛）。
  */
 export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   open,
@@ -83,6 +92,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   onClose,
   onSave,
   onDelete,
+  onWizardTurn,
+  onWizardReset,
 }) => {
   const t = (key: TranslationKey, params?: TranslationParams) => translate(language, key, params)
   const isEditing = role !== null
@@ -109,6 +120,14 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteMemories, setDeleteMemories] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const hasWizard = Boolean(onWizardTurn)
+  const [createTab, setCreateTab] = useState<'wizard' | 'form'>(hasWizard ? 'wizard' : 'form')
+  const [wizardId, setWizardId] = useState<string | undefined>(undefined)
+  const [wizardMessages, setWizardMessages] = useState<CloudRoleWizardMessage[]>([])
+  const [wizardDraft, setWizardDraft] = useState<CloudRoleWizardDraft>({})
+  const [wizardTurnCount, setWizardTurnCount] = useState(0)
+  const [wizardSending, setWizardSending] = useState(false)
+  const [wizardError, setWizardError] = useState('')
   const initializedKeyRef = useRef<string | null>(null)
   const dirtyRef = useRef(false)
 
@@ -117,6 +136,13 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       initializedKeyRef.current = null
       dirtyRef.current = false
       return
+    }
+    if (role) {
+      setCreateTab('form')
+    } else if (!hasWizard) {
+      setCreateTab('form')
+    } else if (initializedKeyRef.current === null) {
+      setCreateTab('wizard')
     }
     const nextKey = role
       ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}`
@@ -175,7 +201,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setCapabilities(DEFAULT_CAPABILITIES)
       setSelectedMcpIds([])
     }
-  }, [open, role])
+  }, [open, role, hasWizard])
 
   const applyTemplate = (tpl: CloudRoleTemplateRow | null) => {
     dirtyRef.current = true
@@ -300,6 +326,184 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         setError(res.error || 'Failed to save role')
         return
       }
+      if (!role && wizardId) {
+        void Promise.resolve(onWizardReset?.(wizardId)).catch(() => undefined)
+        setWizardId(undefined)
+        setWizardMessages([])
+        setWizardDraft({})
+        setWizardTurnCount(0)
+        setWizardError('')
+      }
+      onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const buildDraftFromCurrentForm = (): CloudRoleWizardDraft => {
+    const tags = parseCloudTagsInput(tagsInput)
+    return {
+      ...(name.trim() ? { name: name.trim() } : {}),
+      ...(slug.trim() ? { slug: slug.trim() } : {}),
+      avatar,
+      ...(description.trim() ? { description: description.trim() } : {}),
+      ...(systemPrompt.trim() ? { systemPrompt } : {}),
+      ...(userProfile.trim() ? { userProfile } : {}),
+      ...(examples.trim() ? { examples } : {}),
+      useGlobalUserProfile,
+      memoryPolicy,
+      ...(tags.length > 0 ? { knowledgeTags: tags } : {}),
+      capabilities: {
+        ...capabilities,
+        ...(capabilities.mcpMode === 'selected' ? { mcpServerIds: selectedMcpIds } : {}),
+      },
+      companionConfig,
+    }
+  }
+
+  const applyDraftToFormFields = (draft: CloudRoleWizardDraft) => {
+    dirtyRef.current = true
+    if (draft.name) setName(draft.name)
+    if (draft.slug) setSlug(draft.slug)
+    if (draft.avatar) setAvatar(draft.avatar)
+    if (draft.description !== undefined) setDescription(draft.description)
+    if (draft.systemPrompt !== undefined) setSystemPrompt(draft.systemPrompt)
+    if (draft.userProfile !== undefined) setUserProfile(draft.userProfile)
+    if (draft.useGlobalUserProfile !== undefined) {
+      setUseGlobalUserProfile(draft.useGlobalUserProfile)
+    }
+    if (draft.examples !== undefined) setExamples(draft.examples)
+    if (draft.memoryPolicy) setMemoryPolicy(draft.memoryPolicy)
+    if (Array.isArray(draft.knowledgeTags)) setTagsInput(draft.knowledgeTags.join(', '))
+    if (draft.companionConfig) {
+      const baseCfg =
+        draft.companionConfig.mode === 'companion'
+          ? DEFAULT_COMPANION_CONFIG
+          : DEFAULT_ASSISTANT_COMPANION_CONFIG
+      setCompanionConfig({
+        ...baseCfg,
+        ...draft.companionConfig,
+        proactive: {
+          ...baseCfg.proactive,
+          ...(draft.companionConfig.proactive ?? {}),
+        },
+      })
+    }
+    if (draft.capabilities) {
+      setCapabilities((prev) => ({
+        ...prev,
+        ...draft.capabilities,
+      }))
+      if (Array.isArray(draft.capabilities.mcpServerIds)) {
+        setSelectedMcpIds(draft.capabilities.mcpServerIds)
+      }
+    }
+  }
+
+  const handleWizardSend = async (text: string) => {
+    if (!onWizardTurn || wizardSending) return
+    setWizardSending(true)
+    setWizardError('')
+    const userMsg: CloudRoleWizardMessage = {
+      id: `wu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      text,
+    }
+    setWizardMessages((prev) => [...prev, userMsg])
+    try {
+      const mergedDraft = dirtyRef.current
+        ? { ...wizardDraft, ...buildDraftFromCurrentForm() }
+        : Object.keys(wizardDraft).length > 0
+          ? wizardDraft
+          : undefined
+      const res = await onWizardTurn({
+        wizardId,
+        message: text,
+        currentDraft: mergedDraft,
+        language,
+      })
+      if (!res.ok) {
+        setWizardError(res.error || 'Wizard failed')
+        setWizardMessages((prev) => prev.filter((m) => m.id !== userMsg.id))
+        return
+      }
+      if (res.wizardId) setWizardId(res.wizardId)
+      if (res.draft) setWizardDraft(res.draft)
+      if (typeof res.turnCount === 'number') setWizardTurnCount(res.turnCount)
+      const assistantMsg: CloudRoleWizardMessage = {
+        id: `wa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        text: res.reply ?? '',
+        draftUpdated: Boolean(res.draftUpdated),
+      }
+      setWizardMessages((prev) => [...prev, assistantMsg])
+    } catch (err) {
+      setWizardError(err instanceof Error ? err.message : String(err))
+      setWizardMessages((prev) => prev.filter((m) => m.id !== userMsg.id))
+    } finally {
+      setWizardSending(false)
+    }
+  }
+
+  const handleWizardReset = async () => {
+    const prevId = wizardId
+    setWizardId(undefined)
+    setWizardMessages([])
+    setWizardDraft({})
+    setWizardTurnCount(0)
+    setWizardError('')
+    if (prevId && onWizardReset) {
+      await Promise.resolve(onWizardReset(prevId)).catch(() => undefined)
+    }
+  }
+
+  const handleWizardApplyToForm = () => {
+    applyDraftToFormFields(wizardDraft)
+    setCreateTab('form')
+  }
+
+  const handleWizardCreateDirect = async () => {
+    const finalName = wizardDraft.name?.trim()
+    if (!finalName || saving) return
+    setSaving(true)
+    setWizardError('')
+    try {
+      const isComp = wizardDraft.companionConfig?.mode === 'companion'
+      const baseCfg = isComp ? DEFAULT_COMPANION_CONFIG : DEFAULT_ASSISTANT_COMPANION_CONFIG
+      const payload: CloudRoleSaveInput = {
+        name: finalName,
+        ...(wizardDraft.slug?.trim() ? { slug: wizardDraft.slug.trim() } : {}),
+        avatar: wizardDraft.avatar ?? (isComp ? 'heart' : 'sparkles'),
+        description: wizardDraft.description ?? '',
+        systemPrompt: wizardDraft.systemPrompt ?? '',
+        userProfile: wizardDraft.userProfile ?? '',
+        examples: wizardDraft.examples ?? '',
+        useGlobalUserProfile: wizardDraft.useGlobalUserProfile !== false,
+        memoryPolicy: wizardDraft.memoryPolicy ?? (isComp ? 'role_only' : 'global_plus_role'),
+        knowledgeTags: wizardDraft.knowledgeTags ?? [],
+        capabilities: {
+          ...DEFAULT_CAPABILITIES,
+          desktopDispatch: false,
+          mcpMode: 'none',
+          ...(wizardDraft.capabilities ?? {}),
+        },
+        companionConfig: wizardDraft.companionConfig
+          ? {
+              ...baseCfg,
+              ...wizardDraft.companionConfig,
+              proactive: {
+                ...baseCfg.proactive,
+                ...(wizardDraft.companionConfig.proactive ?? {}),
+              },
+            }
+          : DEFAULT_ASSISTANT_COMPANION_CONFIG,
+      }
+      const res = await onSave(payload, undefined)
+      if (!res.ok) {
+        setWizardError(res.error || 'Failed to save role')
+        return
+      }
+      await handleWizardReset()
       onClose()
     } finally {
       setSaving(false)
@@ -369,6 +573,45 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         size="lg"
         closeLabel={t('close')}
       >
+        {!isEditing && Boolean(onWizardTurn) && (
+          <div className="flex items-center gap-1 border-b border-rule-hairline px-5 pt-2">
+            <Tab
+              size="sm"
+              active={createTab === 'wizard'}
+              label={t('cloudRoleWizardTabChat')}
+              onSelect={() => {
+                if (dirtyRef.current) {
+                  setWizardDraft((prev) => ({ ...prev, ...buildDraftFromCurrentForm() }))
+                }
+                setCreateTab('wizard')
+              }}
+            />
+            <Tab
+              size="sm"
+              active={createTab === 'form'}
+              label={t('cloudRoleWizardTabForm')}
+              onSelect={() => setCreateTab('form')}
+            />
+          </div>
+        )}
+
+        {!isEditing && Boolean(onWizardTurn) && createTab === 'wizard' ? (
+          <div className="px-5 py-4">
+            <CloudRoleWizardPanel
+              messages={wizardMessages}
+              draft={wizardDraft}
+              turnCount={wizardTurnCount}
+              sending={wizardSending}
+              savingRole={saving}
+              error={wizardError}
+              language={language}
+              onSendMessage={handleWizardSend}
+              onReset={handleWizardReset}
+              onApplyToForm={handleWizardApplyToForm}
+              onCreateDirect={handleWizardCreateDirect}
+            />
+          </div>
+        ) : (
         <form
           onSubmit={(e) => void handleSubmit(e)}
           onInput={() => {
@@ -893,6 +1136,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
             </div>
           </div>
         </form>
+        )}
       </Modal>
 
       {isEditing && !role.isDefault && (

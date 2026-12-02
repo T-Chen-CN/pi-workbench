@@ -1224,6 +1224,43 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true }
   })
 
+  handleTypedIpc('cloud:roles:wizard:turn', async (_event, input) => {
+    const message = String(input?.message ?? '').trim()
+    if (!message) return { success: false, error: 'message is required' }
+    const res = await cloudRequest(
+      'POST',
+      '/v1/roles/wizard/turn',
+      {
+        ...(input?.wizardId ? { wizardId: input.wizardId } : {}),
+        message,
+        ...(input?.currentDraft ? { currentDraft: input.currentDraft } : {}),
+        ...(input?.language ? { language: input.language } : {}),
+      },
+      75_000
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      wizardId: typeof res.data.wizardId === 'string' ? res.data.wizardId : undefined,
+      reply: typeof res.data.reply === 'string' ? res.data.reply : '',
+      draft:
+        res.data.draft && typeof res.data.draft === 'object'
+          ? (res.data.draft as Record<string, unknown>)
+          : {},
+      draftUpdated: Boolean(res.data.draftUpdated),
+      turnCount: typeof res.data.turnCount === 'number' ? res.data.turnCount : 0,
+      hasGlobalUserProfile: Boolean(res.data.hasGlobalUserProfile),
+    }
+  })
+
+  handleTypedIpc('cloud:roles:wizard:reset', async (_event, wizardId) => {
+    const clean = String(wizardId ?? '').trim()
+    if (!clean) return { success: true }
+    const res = await cloudRequest('DELETE', `/v1/roles/wizard/${encodeURIComponent(clean)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true }
+  })
+
   handleTypedIpc('cloud:roles:livingState:get', async (_event, roleId) => {
     const id = String(roleId ?? '').trim()
     if (!id) return { success: false, error: 'roleId is required' }

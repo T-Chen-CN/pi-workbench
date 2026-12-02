@@ -655,6 +655,36 @@ export interface CloudRoleSaveInput {
   sortOrder?: number
 }
 
+export interface CloudRoleWizardDraft extends Partial<CloudRoleSaveInput> {
+  readyToCreate?: boolean
+  missingHints?: string[]
+}
+
+export interface CloudRoleWizardMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  draftUpdated?: boolean
+}
+
+export interface CloudRoleWizardTurnInput {
+  wizardId?: string
+  message: string
+  currentDraft?: CloudRoleWizardDraft | null
+  language?: 'zh' | 'en'
+}
+
+export interface CloudRoleWizardTurnResult {
+  ok: boolean
+  wizardId?: string
+  reply?: string
+  draft?: CloudRoleWizardDraft
+  draftUpdated?: boolean
+  turnCount?: number
+  hasGlobalUserProfile?: boolean
+  error?: string
+}
+
 export interface CloudRoleOpenThreadRow {
   id: string
   topic: string

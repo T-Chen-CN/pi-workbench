@@ -3320,6 +3320,34 @@ export const CloudWebApp: React.FC = () => {
           }
           return { ok: true }
         }}
+        onWizardTurn={async (input) => {
+          const res = await request<{
+            wizardId?: string
+            reply?: string
+            draft?: Record<string, unknown>
+            draftUpdated?: boolean
+            turnCount?: number
+            hasGlobalUserProfile?: boolean
+            error?: string
+          }>('POST', '/v1/roles/wizard/turn', input)
+          if (!res.ok) {
+            return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+          }
+          return {
+            ok: true,
+            wizardId: res.payload?.wizardId,
+            reply: res.payload?.reply ?? '',
+            draft: res.payload?.draft,
+            draftUpdated: Boolean(res.payload?.draftUpdated),
+            turnCount: res.payload?.turnCount ?? 0,
+            hasGlobalUserProfile: Boolean(res.payload?.hasGlobalUserProfile),
+          }
+        }}
+        onWizardReset={async (wizardId) => {
+          await request('DELETE', `/v1/roles/wizard/${encodeURIComponent(wizardId)}`).catch(
+            () => undefined
+          )
+        }}
       />
     </div>
   )

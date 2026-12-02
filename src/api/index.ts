@@ -775,6 +775,14 @@ const mockAPI = {
     success: false,
     error: 'Cloud roles are only available in the Electron app',
   }),
+  cloudRolesWizardTurn: async () => ({
+    success: false,
+    error: 'Cloud role wizard is only available in the Electron app',
+  }),
+  cloudRolesWizardReset: async () => ({
+    success: false,
+    error: 'Cloud role wizard is only available in the Electron app',
+  }),
   cloudRolesLivingStateGet: async () => ({
     success: false,
     livingState: null,
@@ -1359,6 +1367,8 @@ export const api = {
   cloudRolesCreate: createContractApiCall(getBridge, 'cloudRolesCreate'),
   cloudRolesUpdate: createContractApiCall(getBridge, 'cloudRolesUpdate'),
   cloudRolesDelete: createContractApiCall(getBridge, 'cloudRolesDelete'),
+  cloudRolesWizardTurn: createContractApiCall(getBridge, 'cloudRolesWizardTurn'),
+  cloudRolesWizardReset: createContractApiCall(getBridge, 'cloudRolesWizardReset'),
   cloudRolesLivingStateGet: createContractApiCall(getBridge, 'cloudRolesLivingStateGet'),
   cloudRolesLivingStateSave: createContractApiCall(getBridge, 'cloudRolesLivingStateSave'),
   cloudRolesDiaryList: createContractApiCall(getBridge, 'cloudRolesDiaryList', {

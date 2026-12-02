@@ -89,6 +89,7 @@ import {
   writeRoleFiles,
   writeRoleUserProfile,
 } from '../roles/role-files.js'
+import type { CloudRoleWizardDraft, CloudRoleWizardService } from '../roles/role-wizard.js'
 import type { CloudRoleRecord } from '../store/store.js'
 import {
   CLOUD_DOC_MAX_BYTES,
@@ -211,6 +212,8 @@ export interface RouteDeps {
   proactiveEngine?: CloudProactiveEngine
   /** 云端语音消息服务（Companion Phase 4：STT / TTS） */
   voiceService?: CloudVoiceService
+  /** 对话式新建角色临时会话向导（方案 B：纯内存隔离，不污染任何角色） */
+  roleWizard?: CloudRoleWizardService
   /** 消息轻量反应变更后广播 `reaction_updated` 事件 */
   onReactionUpdated?: (roleId: string, messageId: string, reactions: string[]) => void
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
@@ -1949,6 +1952,50 @@ export function buildRouter(deps: RouteDeps): Router {
     deps.onRolesChanged?.()
     const summary = deps.listRoleSummaries?.(true).find((item) => item.id === updated.id)
     return { role: await serializeRoleDetail(updated, summary) }
+  })
+
+  /** 对话式新建角色临时向导（纯内存隔离，不写库不污染任何角色） */
+  router.post('/v1/roles/wizard/turn', async (ctx) => {
+    requireUser(ctx)
+    if (!deps.roleWizard) throw new HttpError(503, 'Role wizard is unavailable')
+    const body = await ctx.json<{
+      wizardId?: unknown
+      message?: unknown
+      currentDraft?: unknown
+      language?: unknown
+    }>(128 * 1024)
+    const message = typeof body?.message === 'string' ? body.message.trim() : ''
+    if (!message) throw new HttpError(400, 'Wizard message cannot be empty')
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    ctx.req.on('close', onAbort)
+    try {
+      const result = await deps.roleWizard.runTurn({
+        wizardId: typeof body?.wizardId === 'string' ? body.wizardId : undefined,
+        message,
+        currentDraft:
+          body?.currentDraft && typeof body.currentDraft === 'object' && !Array.isArray(body.currentDraft)
+            ? (body.currentDraft as CloudRoleWizardDraft)
+            : undefined,
+        language: body?.language === 'en' ? 'en' : 'zh',
+        signal: controller.signal,
+      })
+      return result
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(502, error instanceof Error ? error.message : 'Role wizard failed')
+    } finally {
+      ctx.req.off('close', onAbort)
+    }
+  })
+
+  router.delete('/v1/roles/wizard/:id', (ctx) => {
+    requireUser(ctx)
+    if (!deps.roleWizard) throw new HttpError(503, 'Role wizard is unavailable')
+    const id = (ctx.params.id ?? '').trim()
+    if (!id || id.length > 64) throw new HttpError(400, 'Invalid wizardId')
+    deps.roleWizard.reset(id)
+    return { ok: true }
   })
 
   router.get('/v1/roles/:id/user-profile', async (ctx) => {

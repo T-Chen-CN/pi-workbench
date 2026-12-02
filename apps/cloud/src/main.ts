@@ -55,6 +55,7 @@ import {
   readRoleUserProfileFromDisk,
   syncRoleFilesOnStartup,
 } from './roles/role-files.js'
+import { CloudRoleWizardService, type WizardChatCompleter } from './roles/role-wizard.js'
 import {
   CloudApprovalBroker,
   normalizeCloudApprovalDecision,
@@ -119,6 +120,7 @@ export interface CloudServer {
   embeddingService: CloudEmbeddingService
   proactiveEngine: CloudProactiveEngine
   voiceService: CloudVoiceService
+  roleWizard: CloudRoleWizardService
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -162,6 +164,8 @@ export interface CloudServerHooks {
   proactiveIntervalMs?: number
   /** 覆盖语音服务 STT/TTS 请求（测试避免打公网） */
   voiceFetch?: typeof fetch
+  /** 覆盖角色共创向导多轮模型调用（测试注入确定性替身） */
+  completeWizardChat?: WizardChatCompleter
 }
 
 export async function createCloudServer(
@@ -889,6 +893,22 @@ export async function createCloudServer(
   })
   proactiveEngine.start()
 
+  const roleWizard = new CloudRoleWizardService({
+    completeChat:
+      hooks.completeWizardChat ??
+      (async (systemPrompt, messages, options) => {
+        if (!agentReady) {
+          await ensureAgent()
+        }
+        return agent.completeAuxiliaryChat(systemPrompt, messages, options)
+      }),
+    hasGlobalUserProfile: async () => {
+      const doc = await memoryStore.readDoc('USER.md')
+      return Boolean(doc.content.trim())
+    },
+    logger,
+  })
+
   const router = buildRouter({
     config,
     store,
@@ -943,6 +963,7 @@ export async function createCloudServer(
     embeddingService,
     proactiveEngine,
     voiceService,
+    roleWizard,
     onReactionUpdated: (roleId, messageId, reactions) => {
       hub.publish({ type: 'reaction_updated', roleId, messageId, reactions, at: Date.now() })
     },
@@ -2149,6 +2170,7 @@ export async function createCloudServer(
     embeddingService,
     proactiveEngine,
     voiceService,
+    roleWizard,
     hub,
     dispatcher,
     session,
@@ -2209,6 +2231,7 @@ export async function createCloudServer(
         // 2. 停止调度器、审批代理、后台子任务与 WS 连接并等在途设备帧与后台子任务收尾
         scheduler.stop()
         proactiveEngine.stop()
+        roleWizard.dispose()
         approvalBroker.dispose('Cloud service is shutting down.')
         subagents.dispose()
         hub.stop()

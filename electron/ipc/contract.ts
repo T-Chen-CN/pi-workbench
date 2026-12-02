@@ -718,6 +718,29 @@ export interface CloudRoleSaveInputContract {
   sortOrder?: number
 }
 
+export interface CloudRoleWizardDraftContract extends Partial<CloudRoleSaveInputContract> {
+  readyToCreate?: boolean
+  missingHints?: string[]
+}
+
+export interface CloudRoleWizardTurnInputContract {
+  wizardId?: string
+  message: string
+  currentDraft?: CloudRoleWizardDraftContract | null
+  language?: 'zh' | 'en'
+}
+
+export interface CloudRoleWizardTurnResultContract {
+  success: boolean
+  wizardId?: string
+  reply?: string
+  draft?: CloudRoleWizardDraftContract
+  draftUpdated?: boolean
+  turnCount?: number
+  hasGlobalUserProfile?: boolean
+  error?: string
+}
+
 export interface CloudRoleOpenThreadContract {
   id: string
   topic: string
@@ -2239,6 +2262,8 @@ export const IPC_INVOKE_CHANNELS = {
   cloudRolesCreate: 'cloud:roles:create',
   cloudRolesUpdate: 'cloud:roles:update',
   cloudRolesDelete: 'cloud:roles:delete',
+  cloudRolesWizardTurn: 'cloud:roles:wizard:turn',
+  cloudRolesWizardReset: 'cloud:roles:wizard:reset',
   cloudRolesLivingStateGet: 'cloud:roles:livingState:get',
   cloudRolesLivingStateSave: 'cloud:roles:livingState:save',
   cloudRolesDiaryList: 'cloud:roles:diary:list',
@@ -2973,6 +2998,14 @@ export interface IpcInvokeContract {
   }
   'cloud:roles:delete': {
     args: [input: { id: string; deleteMemories?: boolean }]
+    result: { success: boolean; error?: string }
+  }
+  'cloud:roles:wizard:turn': {
+    args: [input: CloudRoleWizardTurnInputContract]
+    result: CloudRoleWizardTurnResultContract
+  }
+  'cloud:roles:wizard:reset': {
+    args: [wizardId: string]
     result: { success: boolean; error?: string }
   }
   'cloud:roles:livingState:get': {
@@ -3803,6 +3836,15 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         deleteMemories: z.boolean().optional(),
       }),
     ]),
+    'cloud:roles:wizard:turn': z.tuple([
+      z.object({
+        wizardId: z.string().min(1).max(64).optional(),
+        message: z.string().trim().min(1).max(4_000),
+        currentDraft: z.record(z.string(), z.unknown()).nullable().optional(),
+        language: z.enum(['zh', 'en']).optional(),
+      }),
+    ]),
+    'cloud:roles:wizard:reset': z.tuple([z.string().min(1).max(64)]),
     'cloud:roles:livingState:get': z.tuple([z.string().min(1).max(64)]),
     'cloud:roles:livingState:save': z.tuple([
       z.object({
