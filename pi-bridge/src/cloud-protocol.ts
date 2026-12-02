@@ -964,6 +964,7 @@ export const cloudRoleSummarySchema = z
     capabilities: cloudRoleCapabilitiesSchema,
     memoryPolicy: cloudRoleMemoryPolicySchema,
     knowledgeTags: z.array(z.string().max(64)).max(24),
+    useGlobalUserProfile: z.boolean().optional(),
     companionConfig: cloudRoleCompanionConfigSchema.optional(),
     status: cloudAgentStatusSchema,
     canStopReply: z.boolean(),
@@ -1919,6 +1920,8 @@ export interface CloudRoleSummary {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 是否读取全局用户档案 memory/USER.md（缺省按 true 处理） */
+  useGlobalUserProfile?: boolean
   /** 角色级持久化陪伴模式配置（缺省按 assistant 助理模式处理） */
   companionConfig?: CloudRoleCompanionConfig
   status: CloudAgentStatus

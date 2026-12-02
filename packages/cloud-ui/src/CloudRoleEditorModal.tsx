@@ -94,6 +94,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [modelId, setModelId] = useState('')
   const [thinkingLevel, setThinkingLevel] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [userProfile, setUserProfile] = useState('')
+  const [useGlobalUserProfile, setUseGlobalUserProfile] = useState(true)
   const [examples, setExamples] = useState('')
   const [companionConfig, setCompanionConfig] = useState<CloudRoleCompanionConfigRow>(
     DEFAULT_ASSISTANT_COMPANION_CONFIG
@@ -117,7 +119,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       return
     }
     const nextKey = role
-      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}`
+      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}`
       : '__new__'
     const prevRoleId = initializedKeyRef.current?.split(':')[0] ?? null
     const nextRoleId = role ? role.id : '__new__'
@@ -137,6 +139,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setModelId(role.modelId ?? '')
       setThinkingLevel(role.thinkingLevel ?? '')
       setSystemPrompt(role.systemPrompt ?? '')
+      setUserProfile(role.userProfile ?? '')
+      setUseGlobalUserProfile(role.useGlobalUserProfile !== false)
       setExamples(role.examples ?? '')
       setCompanionConfig(
         role.companionConfig
@@ -162,6 +166,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setModelId('')
       setThinkingLevel('')
       setSystemPrompt('')
+      setUserProfile('')
+      setUseGlobalUserProfile(true)
       setExamples('')
       setCompanionConfig(DEFAULT_ASSISTANT_COMPANION_CONFIG)
       setMemoryPolicy('global_plus_role')
@@ -180,6 +186,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setAvatar('sparkles')
       setThinkingLevel('')
       setSystemPrompt('')
+      setUserProfile('')
+      setUseGlobalUserProfile(true)
       setExamples('')
       setCompanionConfig(DEFAULT_ASSISTANT_COMPANION_CONFIG)
       setMemoryPolicy('global_plus_role')
@@ -194,6 +202,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     setAvatar(tpl.avatar)
     setThinkingLevel(tpl.thinkingLevel ?? '')
     setSystemPrompt(tpl.systemPrompt)
+    setUserProfile(tpl.userProfile ?? '')
+    setUseGlobalUserProfile(tpl.useGlobalUserProfile !== false)
     setExamples(tpl.examples ?? '')
     setCompanionConfig(
       tpl.companionConfig
@@ -272,11 +282,13 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         avatar,
         description: description.trim(),
         systemPrompt,
+        userProfile,
         examples,
         modelId: modelId.trim() || null,
         thinkingLevel: thinkingLevel.trim() || null,
         memoryPolicy,
         knowledgeTags: parseCloudTagsInput(tagsInput),
+        useGlobalUserProfile,
         companionConfig,
         capabilities: {
           ...capabilities,
@@ -707,11 +719,53 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
           >
             <Textarea
               value={systemPrompt}
-              onChange={(e) => setSystemPrompt(e.target.value)}
+              onChange={(e) => {
+                dirtyRef.current = true
+                setSystemPrompt(e.target.value)
+              }}
               placeholder={t('cloudRolesFieldPromptPlaceholder')}
               rows={5}
             />
           </Field>
+
+          <div className="space-y-3 rounded-sm border border-rule-hairline bg-sunken p-3">
+            <label className="flex cursor-pointer items-start gap-2 type-caption text-ink">
+              <input
+                type="checkbox"
+                checked={useGlobalUserProfile}
+                onChange={(e) => {
+                  dirtyRef.current = true
+                  setUseGlobalUserProfile(e.target.checked)
+                }}
+                className="mt-0.5 h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
+              />
+              <span className="flex flex-col gap-0.5">
+                <span className="type-label text-ink">
+                  {t('cloudRolesFieldUseGlobalUserProfile')}
+                </span>
+                <Caption className="text-ink-muted">
+                  {t('cloudRolesFieldUseGlobalUserProfileHint')}
+                </Caption>
+              </span>
+            </label>
+
+            <Field
+              label={t('cloudRolesFieldUserProfile')}
+              hint={t('cloudRolesFieldUserProfileHint', {
+                slug: role?.id || slug.trim() || 'role-id',
+              })}
+            >
+              <Textarea
+                value={userProfile}
+                onChange={(e) => {
+                  dirtyRef.current = true
+                  setUserProfile(e.target.value)
+                }}
+                placeholder={t('cloudRolesFieldUserProfilePlaceholder')}
+                rows={4}
+              />
+            </Field>
+          </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label={t('cloudRolesFieldMemoryPolicy')}>

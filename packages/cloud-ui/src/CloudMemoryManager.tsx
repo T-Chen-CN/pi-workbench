@@ -18,6 +18,7 @@ import { formatCloudTime, parseCloudTagsInput } from './format'
 import type {
   CloudDocItem,
   CloudDreamItem,
+  CloudEditableDocName,
   CloudMemoryItem,
   CloudMemoryKind,
   CloudRoleDiaryRow,
@@ -81,7 +82,7 @@ export interface CloudMemoryManagerProps {
   layout?: 'tabs' | 'cards'
   confirmDelete?: boolean
   showKindFilter?: boolean
-  onDocDraftChange: (name: 'AGENTS.md' | 'SOUL.md', content: string) => void
+  onDocDraftChange: (name: CloudEditableDocName, content: string) => void
   onRefresh: () => Promise<void>
   onAddMemory: (input: {
     kind: CloudMemoryKind
@@ -98,7 +99,7 @@ export interface CloudMemoryManagerProps {
   }) => Promise<CloudMemoryMutationResult>
   onDeleteMemory: (id: string) => Promise<CloudMemoryMutationResult>
   onSaveDoc: (input: {
-    name: 'AGENTS.md' | 'SOUL.md'
+    name: CloudEditableDocName
     content: string
     roleId?: string
   }) => Promise<CloudMemoryMutationResult>
@@ -186,7 +187,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   const [pendingDelete, setPendingDelete] = useState<CloudMemoryItem | null>(null)
   const [deletingMemory, setDeletingMemory] = useState(false)
 
-  const [selectedDoc, setSelectedDoc] = useState<'AGENTS.md' | 'SOUL.md'>('AGENTS.md')
+  const [selectedDoc, setSelectedDoc] = useState<CloudEditableDocName>('AGENTS.md')
   const [docSaving, setDocSaving] = useState(false)
   const [docFeedback, setDocFeedback] = useState<FeedbackState>(null)
 
@@ -200,7 +201,9 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
     [activeRoles]
   )
   const hasMultipleRoles = roles.length > 1
-  const currentRoleName = roles.find((r) => r.id === activeRoleId)?.name ?? activeRoleId
+  const currentRoleSummary = roles.find((r) => r.id === activeRoleId)
+  const currentRoleName = currentRoleSummary?.name ?? activeRoleId
+  const currentRoleIgnoresGlobalUser = currentRoleSummary?.useGlobalUserProfile === false
   const resolveRoleLabel = (rid?: string | null): string | null => {
     if (!rid) return null
     return roles.find((r) => r.id === rid)?.name ?? rid
@@ -295,18 +298,27 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
     }
   }
 
+  const docDisplayLabel = (name: CloudEditableDocName): string => {
+    if (name === 'USER.md') return translate(language, 'cloudDocLabelGlobalUser')
+    if (name === 'ROLE_USER.md') return translate(language, 'cloudDocLabelRoleUser')
+    if (name === 'EXAMPLES.md') return translate(language, 'cloudDocLabelExamples')
+    return name
+  }
+
   const handleSaveDoc = async () => {
     if (docSaving) return
     setDocSaving(true)
     try {
+      const isRoleDoc =
+        selectedDoc === 'SOUL.md' || selectedDoc === 'ROLE_USER.md' || selectedDoc === 'EXAMPLES.md'
       const res = await onSaveDoc({
         name: selectedDoc,
         content: currentDocValue,
-        ...(selectedDoc === 'SOUL.md' && activeRoleId ? { roleId: activeRoleId } : {}),
+        ...(isRoleDoc && activeRoleId ? { roleId: activeRoleId } : {}),
       })
       if (res.ok) {
         setDocFeedback({
-          text: translate(language, 'cloudWebDocsSavedName', { name: selectedDoc }),
+          text: translate(language, 'cloudWebDocsSavedName', { name: docDisplayLabel(selectedDoc) }),
           tone: 'info',
         })
       } else if (res.error) {
@@ -672,59 +684,106 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
   )
 
   const docSwitcher = (
-    <div className="flex items-center gap-1">
-      {(['AGENTS.md', 'SOUL.md'] as const).map((name) => (
-        <Button
-          key={name}
-          variant={selectedDoc === name ? 'primary' : 'secondary'}
-          size="sm"
-          onClick={() => {
-            setSelectedDoc(name)
-            setDocFeedback(null)
-          }}
-        >
-          {name}
-        </Button>
-      ))}
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <div className="flex flex-wrap items-center gap-1">
+        <Caption className="mr-0.5 text-ink-subtle">{translate(language, 'cloudDocsGroupGlobal')}</Caption>
+        {(['AGENTS.md', 'USER.md'] as const).map((name) => (
+          <Button
+            key={name}
+            variant={selectedDoc === name ? 'primary' : 'secondary'}
+            size="sm"
+            onClick={() => {
+              setSelectedDoc(name)
+              setDocFeedback(null)
+            }}
+          >
+            {docDisplayLabel(name)}
+          </Button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        <Caption className="mr-0.5 text-ink-subtle">
+          {translate(language, 'cloudDocsGroupRole', { name: currentRoleName })}
+        </Caption>
+        {(['SOUL.md', 'ROLE_USER.md', 'EXAMPLES.md'] as const).map((name) => (
+          <Button
+            key={name}
+            variant={selectedDoc === name ? 'primary' : 'secondary'}
+            size="sm"
+            onClick={() => {
+              setSelectedDoc(name)
+              setDocFeedback(null)
+            }}
+          >
+            {docDisplayLabel(name)}
+          </Button>
+        ))}
+      </div>
     </div>
   )
 
+  const docPlaceholder =
+    selectedDoc === 'USER.md'
+      ? translate(language, 'cloudWebDocsGlobalUserPlaceholder')
+      : selectedDoc === 'ROLE_USER.md'
+        ? translate(language, 'cloudWebDocsRoleUserPlaceholder')
+        : selectedDoc === 'EXAMPLES.md'
+          ? translate(language, 'cloudWebDocsExamplesPlaceholder')
+          : selectedDoc === 'SOUL.md'
+            ? translate(language, 'cloudWebDocsSoulPlaceholder')
+            : isTabs
+              ? translate(language, 'cloudDocPlaceholder')
+              : translate(language, 'cloudWebDocsAgentsPlaceholder')
+
   const docEditorBody = (
     <div className="flex flex-col gap-2.5">
-      {isTabs ? (
-        <div className="flex items-center gap-2">
-          {docSwitcher}
-          <Caption className="ml-auto text-ink-muted">
-            {currentDocMeta?.updatedAt
+      <div className="flex flex-wrap items-center gap-2">
+        {docSwitcher}
+        <Caption className="ml-auto text-ink-muted">
+          {isTabs
+            ? currentDocMeta?.updatedAt
               ? new Date(currentDocMeta.updatedAt).toLocaleString()
-              : translate(language, 'cloudDocUnsaved')}
-          </Caption>
-        </div>
-      ) : (
-        <Caption className="text-ink-muted">
-          {currentDocMeta?.updatedAt
-            ? translate(language, 'cloudWebDocsLastSaved', {
-                time: new Date(currentDocMeta.updatedAt).toLocaleString(),
-              })
-            : translate(language, 'cloudWebDocsUnsavedHint')}
+              : translate(language, 'cloudDocUnsaved')
+            : currentDocMeta?.updatedAt
+              ? translate(language, 'cloudWebDocsLastSaved', {
+                  time: new Date(currentDocMeta.updatedAt).toLocaleString(),
+                })
+              : translate(language, 'cloudWebDocsUnsavedHint')}
         </Caption>
-      )}
+      </div>
       {selectedDoc === 'SOUL.md' && hasMultipleRoles && (
         <Caption className="text-accent">
           {translate(language, 'cloudMemorySoulForRole', { name: currentRoleName })}
+        </Caption>
+      )}
+      {selectedDoc === 'USER.md' && (
+        <Caption className={currentRoleIgnoresGlobalUser ? 'text-danger' : 'text-ink-muted'}>
+          {currentRoleIgnoresGlobalUser
+            ? translate(language, 'cloudMemoryGlobalUserIgnoredHint', { name: currentRoleName })
+            : translate(language, 'cloudMemoryGlobalUserForAll')}
+        </Caption>
+      )}
+      {selectedDoc === 'ROLE_USER.md' && (
+        <Caption className="text-accent">
+          {translate(language, 'cloudMemoryRoleUserForRole', {
+            name: currentRoleName,
+            id: activeRoleId,
+          })}
+        </Caption>
+      )}
+      {selectedDoc === 'EXAMPLES.md' && (
+        <Caption className="text-accent">
+          {translate(language, 'cloudMemoryExamplesForRole', {
+            name: currentRoleName,
+            id: activeRoleId,
+          })}
         </Caption>
       )}
       <Textarea
         aria-label={translate(language, 'cloudWebDocsEditorAria', { name: selectedDoc })}
         rows={isTabs ? 12 : 10}
         value={currentDocValue}
-        placeholder={
-          isTabs
-            ? translate(language, 'cloudDocPlaceholder')
-            : selectedDoc === 'SOUL.md'
-              ? translate(language, 'cloudWebDocsSoulPlaceholder')
-              : translate(language, 'cloudWebDocsAgentsPlaceholder')
-        }
+        placeholder={docPlaceholder}
         onChange={(event) => onDocDraftChange(selectedDoc, event.target.value)}
       />
       {!isTabs && docFeedback && (
@@ -1222,7 +1281,7 @@ export const CloudMemoryManager: React.FC<CloudMemoryManagerProps> = ({
       )}
 
       <Card>
-        <CardHeader title={translate(language, 'cloudWebDocsTitle')} action={docSwitcher} />
+        <CardHeader title={translate(language, 'cloudWebDocsTitle')} />
         <div className="mt-3">{docEditorBody}</div>
       </Card>
 

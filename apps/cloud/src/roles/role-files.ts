@@ -28,6 +28,7 @@ import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 
 const ROLE_CONFIG_FILENAME = 'role.json'
 const ROLE_SOUL_FILENAME = 'SOUL.md'
+const ROLE_USER_FILENAME = 'USER.md'
 const ROLE_EXAMPLES_FILENAME = 'EXAMPLES.md'
 const ROLE_SESSIONS_DIRNAME = 'sessions'
 
@@ -48,6 +49,8 @@ export interface CloudRoleConfigFile {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 是否读取全局用户档案 memory/USER.md（缺省按 true 处理） */
+  useGlobalUserProfile?: boolean
   /** 角色级持久化陪伴配置（开启后跨重启持续维持，直至用户手动更改） */
   companionConfig?: CloudRoleCompanionConfig
   isDefault: boolean
@@ -176,6 +179,7 @@ function toConfigFile(
     capabilities: normalizeCloudRoleCapabilities(role.capabilities),
     memoryPolicy: role.memoryPolicy,
     knowledgeTags: [...role.knowledgeTags],
+    useGlobalUserProfile: role.useGlobalUserProfile !== false,
     ...(role.companionConfig
       ? { companionConfig: normalizeCloudRoleCompanionConfig(role.companionConfig) }
       : {}),
@@ -227,6 +231,62 @@ export async function readRoleSoulFromDisk(
   } catch {
     return fallbackPrompt
   }
+}
+
+/** 运行期读取角色 `USER.md` 及其元数据（供 /v1/cloud-docs 返回真实 exists 与 updatedAt） */
+export async function readRoleUserProfileMetaFromDisk(
+  dataDir: string,
+  roleId: string
+): Promise<{ content: string; exists: boolean; updatedAt: number | null }> {
+  try {
+    const userPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_USER_FILENAME)
+    const found = await readTextIfExists(userPath, CLOUD_DOC_MAX_BYTES)
+    return found
+      ? { content: found.text, exists: true, updatedAt: Math.floor(found.mtimeMs) }
+      : { content: '', exists: false, updatedAt: null }
+  } catch {
+    return { content: '', exists: false, updatedAt: null }
+  }
+}
+
+/** 运行期读取角色 `EXAMPLES.md` 及其元数据 */
+export async function readRoleExamplesMetaFromDisk(
+  dataDir: string,
+  roleId: string
+): Promise<{ content: string; exists: boolean; updatedAt: number | null }> {
+  try {
+    const examplesPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_EXAMPLES_FILENAME)
+    const found = await readTextIfExists(examplesPath, CLOUD_EXAMPLES_MAX_BYTES)
+    return found
+      ? { content: found.text, exists: true, updatedAt: Math.floor(found.mtimeMs) }
+      : { content: '', exists: false, updatedAt: null }
+  } catch {
+    return { content: '', exists: false, updatedAt: null }
+  }
+}
+
+/** 运行期读取角色 `USER.md`（该角色眼中的用户设定；磁盘手改即时生效，不与全局 memory/USER.md 混写） */
+export async function readRoleUserProfileFromDisk(dataDir: string, roleId: string): Promise<string> {
+  try {
+    const userPath = path.join(resolveRoleDir(dataDir, roleId), ROLE_USER_FILENAME)
+    const found = await readTextIfExists(userPath, CLOUD_DOC_MAX_BYTES)
+    return found ? found.text : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 原子写入角色 `USER.md`（限 64 KiB，用于角色视角专属用户设定） */
+export async function writeRoleUserProfile(
+  dataDir: string,
+  roleId: string,
+  content: string
+): Promise<string> {
+  const roleDir = resolveRoleDir(dataDir, roleId)
+  await fs.mkdir(roleDir, { recursive: true })
+  const safeText = truncateUtf8Bytes(content, CLOUD_DOC_MAX_BYTES)
+  await writeTextAtomic(path.join(roleDir, ROLE_USER_FILENAME), safeText)
+  return safeText
 }
 
 /** 运行期读取角色 `EXAMPLES.md`（Few-shot 语气与对话范例；磁盘手改即时生效） */
@@ -320,6 +380,10 @@ function parseRoleConfigFromDisk(
     capabilities: normalizeCloudRoleCapabilities(raw.capabilities, existing?.capabilities),
     memoryPolicy,
     knowledgeTags,
+    useGlobalUserProfile:
+      typeof raw.useGlobalUserProfile === 'boolean'
+        ? raw.useGlobalUserProfile
+        : existing?.useGlobalUserProfile !== false,
     ...(raw.companionConfig !== undefined
       ? {
           companionConfig: normalizeCloudRoleCompanionConfig(

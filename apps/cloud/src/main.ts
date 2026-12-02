@@ -52,6 +52,7 @@ import {
 import {
   readRoleExamplesFromDisk,
   readRoleSoulFromDisk,
+  readRoleUserProfileFromDisk,
   syncRoleFilesOnStartup,
 } from './roles/role-files.js'
 import {
@@ -1838,13 +1839,19 @@ export async function createCloudServer(
             logger,
             resolveRoleContext: async (queryText) => {
               const role = store.getRole(roleId)
-              const [roleSoulText, roleExamplesText, semanticScores] = await Promise.all([
-                role
-                  ? readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
-                  : Promise.resolve(undefined),
-                role ? readRoleExamplesFromDisk(config.dataDir, role.id) : Promise.resolve(undefined),
-                embeddingService.scoreMemoriesForQuery(queryText),
-              ])
+              const [roleSoulText, roleUserProfileText, roleExamplesText, semanticScores] =
+                await Promise.all([
+                  role
+                    ? readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt)
+                    : Promise.resolve(undefined),
+                  role
+                    ? readRoleUserProfileFromDisk(config.dataDir, role.id)
+                    : Promise.resolve(undefined),
+                  role
+                    ? readRoleExamplesFromDisk(config.dataDir, role.id)
+                    : Promise.resolve(undefined),
+                  embeddingService.scoreMemoriesForQuery(queryText),
+                ])
               const delegatableRoles = role?.capabilities.subagents
                 ? store.listRoles({ includeArchived: false })
                 : undefined
@@ -1856,6 +1863,7 @@ export async function createCloudServer(
               return {
                 role,
                 roleSoulText,
+                roleUserProfileText,
                 roleExamplesText,
                 delegatableRoles,
                 livingState,

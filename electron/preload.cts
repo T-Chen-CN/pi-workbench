@@ -9,6 +9,7 @@ import {
   type CloudClientState,
   type CloudConfigInput,
   type CloudDeviceState,
+  type CloudDocNameContract,
   type CloudEmbeddingSaveInputContract,
   type CloudKnowledgeAddNoteInputContract,
   type CloudKnowledgeUpdateInputContract,
@@ -162,7 +163,7 @@ const electronAPI: ElectronAPIContract = {
     roleId?: string | null
   }) => invoke('cloud:updateMemory', input),
   cloudDeleteMemory: (id: string) => invoke('cloud:deleteMemory', id),
-  cloudSaveDoc: (input: { name: 'AGENTS.md' | 'SOUL.md'; content: string; roleId?: string }) =>
+  cloudSaveDoc: (input: { name: CloudDocNameContract; content: string; roleId?: string }) =>
     invoke('cloud:saveDoc', input),
   cloudRunDream: (roleId?: string | null) => invoke('cloud:runDream', roleId),
   cloudMcpList: () => invoke('cloud:mcp:list'),

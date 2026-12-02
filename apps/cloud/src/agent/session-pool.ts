@@ -439,6 +439,7 @@ export class CloudSessionPool {
         capabilities: role.capabilities,
         memoryPolicy: role.memoryPolicy,
         knowledgeTags: role.knowledgeTags,
+        useGlobalUserProfile: role.useGlobalUserProfile !== false,
         ...(role.companionConfig ? { companionConfig: role.companionConfig } : {}),
         status: runtime?.status ?? 'idle',
         canStopReply: runtime?.canStopReply ?? false,

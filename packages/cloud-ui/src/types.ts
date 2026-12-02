@@ -192,7 +192,7 @@ export interface CloudMemoryItem {
 }
 
 export interface CloudDocItem {
-  name: 'AGENTS.md' | 'SOUL.md'
+  name: CloudEditableDocName
   content: string
   exists: boolean
   updatedAt: number | null
@@ -584,6 +584,8 @@ export interface CloudRoleCapabilitiesRow {
   allowAsSubagent: boolean
 }
 
+export type CloudEditableDocName = 'AGENTS.md' | 'SOUL.md' | 'USER.md' | 'ROLE_USER.md' | 'EXAMPLES.md'
+
 export interface CloudRoleSummaryRow {
   id: string
   slug: string
@@ -598,6 +600,8 @@ export interface CloudRoleSummaryRow {
   capabilities: CloudRoleCapabilitiesRow
   memoryPolicy: CloudRoleMemoryPolicyName
   knowledgeTags: string[]
+  /** 是否读取全局用户档案 memory/USER.md（缺省按 true 处理） */
+  useGlobalUserProfile?: boolean
   companionConfig?: CloudRoleCompanionConfigRow
   status: CloudAgentStatusName
   canStopReply: boolean
@@ -610,6 +614,7 @@ export interface CloudRoleSummaryRow {
 
 export interface CloudRoleDetailRow extends CloudRoleSummaryRow {
   systemPrompt: string
+  userProfile?: string
   examples?: string
   sessionId?: string | null
 }
@@ -621,11 +626,13 @@ export interface CloudRoleTemplateRow {
   avatar: CloudRoleAvatarName
   description: string
   systemPrompt: string
+  userProfile?: string
   examples?: string
   thinkingLevel?: string | null
   memoryPolicy: CloudRoleMemoryPolicyName
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesRow
+  useGlobalUserProfile?: boolean
   companionConfig?: CloudRoleCompanionConfigRow
 }
 
@@ -635,12 +642,14 @@ export interface CloudRoleSaveInput {
   avatar?: CloudRoleAvatarName
   description?: string
   systemPrompt?: string
+  userProfile?: string
   examples?: string
   modelId?: string | null
   thinkingLevel?: string | null
   capabilities?: Partial<CloudRoleCapabilitiesRow>
   memoryPolicy?: CloudRoleMemoryPolicyName
   knowledgeTags?: string[]
+  useGlobalUserProfile?: boolean
   companionConfig?: Partial<CloudRoleCompanionConfigRow>
   archived?: boolean
   sortOrder?: number

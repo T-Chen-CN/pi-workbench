@@ -160,8 +160,8 @@ pi-workbench/
 │   │   ├── config.ts             # 环境变量（PI_CLOUD_*），加密 key 与 cookie secret 必填
 │   │   ├── companion/            # 陪伴模式主动关心心跳（proactive-engine.ts，5 道硬护栏）与语音 STT/TTS 服务（voice-service.ts）
 │   │   ├── memory/               # 结构化记忆、陪伴空闲抽取、近期状态、角色日记、梦境整理与本地 ONNX 向量工作线程（embedding-service.ts / embedding-worker.ts）
-│   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）
-│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、living-state/diary/proactive-logs/reactions、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
+│   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/USER.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）
+│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、user-profile/living-state/diary/proactive-logs/reactions、/v1/cloud-docs 含全局 USER.md 与角色 ROLE_USER.md、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
 │   │   ├── mcp/                  # 云端 MCP 配置加密存储、脱敏、连接测试与输出脱敏
 │   │   ├── notifications/        # 自有客户端主动通知与 Web Push 分发服务（@block65/webcrypto-web-push + 加密 ES256 VAPID + 免打扰与 404/410 清理）
 │   │   ├── scheduler/            # croner 持久化定时任务与提醒调度器（宽限补跑 + 5 分钟下限护栏 + main/subagent 模式 + 分角色路由）
@@ -172,7 +172,7 @@ pi-workbench/
 │   │   ├── agent/                # 多角色会话池（session-pool.ts LRU 6）与云端会话（内置工具 + 陪伴模式连发合并/分气泡/主动关心隐藏轮次 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批 + 会话控制与导出）及 trace 投影
 │   │   ├── auth/                 # scrypt 口令、token 哈希、限速熔断、cookie
 │   │   ├── secure/               # AES-256-GCM 配置加密
-│   │   └── store/                # Node 24 node:sqlite (WAL Schema v13：含 roles / role_living_state / role_diary_entries / proactive_logs / message_reactions / role_read_state / task_diffs / mcp_servers / schedules / attachments / knowledge FTS5 / tool_approval_policies / subagent_runs / push_subscriptions + 自动迁移)
+│   │   └── store/                # Node 24 node:sqlite (WAL Schema v14：含 roles 含 use_global_user_profile / role_living_state / role_diary_entries / proactive_logs / message_reactions / role_read_state / task_diffs / mcp_servers / schedules / attachments / knowledge FTS5 / tool_approval_policies / subagent_runs / push_subscriptions + 自动迁移)
 │   ├── web-src/                  # Web 控制台与 PWA 源码（React + Tailwind + @pi-workbench/cloud-ui + manifest.webmanifest/sw.js/icons，本地 Vite 构建到 web-dist/）
 │   └── deploy/                   # systemd 单元、Caddy 片段（含 /v1/attachments* 与 /v1/knowledge* 25MB 路由）、每日备份、按需拉取更新脚本
 │

@@ -362,8 +362,15 @@ export interface CloudMemoryItemContract {
   updatedAt: number
 }
 
+export type CloudDocNameContract =
+  | 'AGENTS.md'
+  | 'SOUL.md'
+  | 'USER.md'
+  | 'ROLE_USER.md'
+  | 'EXAMPLES.md'
+
 export interface CloudDocItemContract {
-  name: 'AGENTS.md' | 'SOUL.md'
+  name: CloudDocNameContract
   content: string
   exists: boolean
   updatedAt: number | null
@@ -656,6 +663,7 @@ export interface CloudRoleSummaryContract {
   memoryPolicy: CloudRoleMemoryPolicyContract
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesContract
+  useGlobalUserProfile?: boolean
   companionConfig?: CloudRoleCompanionConfigContract
   status: 'idle' | 'thinking' | 'replying' | 'error'
   canStopReply: boolean
@@ -668,6 +676,7 @@ export interface CloudRoleSummaryContract {
 
 export interface CloudRoleDetailContract extends CloudRoleSummaryContract {
   systemPrompt: string
+  userProfile?: string
   examples?: string
   sessionId?: string | null
 }
@@ -679,11 +688,13 @@ export interface CloudRoleTemplateContract {
   avatar: CloudRoleAvatarContract
   description: string
   systemPrompt: string
+  userProfile?: string
   examples?: string
   thinkingLevel?: string | null
   memoryPolicy: CloudRoleMemoryPolicyContract
   knowledgeTags: string[]
   capabilities: CloudRoleCapabilitiesContract
+  useGlobalUserProfile?: boolean
   companionConfig?: CloudRoleCompanionConfigContract
 }
 
@@ -694,11 +705,13 @@ export interface CloudRoleSaveInputContract {
   avatar?: CloudRoleAvatarContract
   description?: string
   systemPrompt?: string
+  userProfile?: string
   examples?: string
   modelId?: string | null
   thinkingLevel?: string | null
   memoryPolicy?: CloudRoleMemoryPolicyContract
   knowledgeTags?: string[]
+  useGlobalUserProfile?: boolean
   capabilities?: Partial<CloudRoleCapabilitiesContract>
   companionConfig?: Partial<CloudRoleCompanionConfigContract>
   archived?: boolean
@@ -2766,7 +2779,7 @@ export interface IpcInvokeContract {
   }
   'cloud:deleteMemory': { args: [id: string]; result: { success: boolean; error?: string } }
   'cloud:saveDoc': {
-    args: [input: { name: 'AGENTS.md' | 'SOUL.md'; content: string; roleId?: string }]
+    args: [input: { name: CloudDocNameContract; content: string; roleId?: string }]
     result: { success: boolean; doc?: CloudDocItemContract; error?: string }
   }
   'cloud:runDream': {
@@ -3481,7 +3494,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     'cloud:deleteMemory': z.tuple([z.string().trim().min(1).max(64)]),
     'cloud:saveDoc': z.tuple([
       z.object({
-        name: z.enum(['AGENTS.md', 'SOUL.md']),
+        name: z.enum(['AGENTS.md', 'SOUL.md', 'USER.md', 'ROLE_USER.md', 'EXAMPLES.md']),
         content: z.string().max(64 * 1024),
         roleId: z.string().min(1).max(64).optional(),
       }),
@@ -3657,11 +3670,13 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           .optional(),
         description: z.string().max(400).optional(),
         systemPrompt: z.string().max(40_000).optional(),
+        userProfile: z.string().max(64 * 1024).optional(),
         examples: z.string().max(20_000).optional(),
         modelId: z.string().max(256).nullable().optional(),
         thinkingLevel: z.string().max(32).nullable().optional(),
         memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
         knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        useGlobalUserProfile: z.boolean().optional(),
         companionConfig: z
           .object({
             mode: z.enum(['assistant', 'companion']).optional(),
@@ -3730,11 +3745,13 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           .optional(),
         description: z.string().max(400).optional(),
         systemPrompt: z.string().max(40_000).optional(),
+        userProfile: z.string().max(64 * 1024).optional(),
         examples: z.string().max(20_000).optional(),
         modelId: z.string().max(256).nullable().optional(),
         thinkingLevel: z.string().max(32).nullable().optional(),
         memoryPolicy: z.enum(['global_plus_role', 'role_only', 'global_only']).optional(),
         knowledgeTags: z.array(z.string().max(32)).max(20).optional(),
+        useGlobalUserProfile: z.boolean().optional(),
         companionConfig: z
           .object({
             mode: z.enum(['assistant', 'companion']).optional(),

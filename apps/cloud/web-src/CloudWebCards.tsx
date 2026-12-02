@@ -609,12 +609,13 @@ export const MemoryTab: React.FC<{
     }}
     onSaveDoc={async ({ name, content, roleId }) => {
       const targetRoleId = roleId ?? activeRoleId
+      const isRoleDoc = name === 'SOUL.md' || name === 'ROLE_USER.md' || name === 'EXAMPLES.md'
       const res = await request<{ doc?: CloudDocItem; error?: string }>(
         'PUT',
         `/v1/cloud-docs/${encodeURIComponent(name)}`,
         {
           content,
-          ...(name === 'SOUL.md' && targetRoleId ? { roleId: targetRoleId } : {}),
+          ...(isRoleDoc && targetRoleId ? { roleId: targetRoleId } : {}),
         }
       )
       if (res.ok && res.payload?.doc) {

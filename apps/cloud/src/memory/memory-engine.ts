@@ -30,9 +30,10 @@ import {
 
 export const CLOUD_DREAM_IDLE_MS = 30 * 60 * 1000
 export const CLOUD_IDLE_EXTRACT_MS = 8 * 60 * 1000
-const MAX_INJECT_CHARS = 6_000
-const MAX_COMPANION_INJECT_CHARS = 9_000
+const MAX_INJECT_CHARS = 7_500
+const MAX_COMPANION_INJECT_CHARS = 10_500
 const MAX_DOC_INJECT_CHARS = 2_000
+const MAX_USER_DOC_INJECT_CHARS = 1_500
 const MAX_EXAMPLES_INJECT_CHARS = 2_400
 const MAX_MEMORY_INJECT_ITEMS = 16
 const MAX_TRANSCRIPT_EXTRACT_CHARS = 12_000
@@ -242,6 +243,10 @@ export interface BuildMemoryContextOptions {
   role?: CloudRoleRecord | null
   /** 从磁盘实时读取的角色 SOUL.md 正文（优先于 DB systemPrompt） */
   roleSoulText?: string
+  /** 可选覆盖全局用户档案（缺省在 role.useGlobalUserProfile !== false 时自动读取 memory/USER.md） */
+  globalUserProfileText?: string
+  /** 从磁盘实时读取的角色专属用户设定（roles/<id>/USER.md） */
+  roleUserProfileText?: string
   /** 从磁盘实时读取的角色 EXAMPLES.md 范例对话（陪伴角色 Few-shot 锚点） */
   roleExamplesText?: string
   /** 当前可被委派的后台专家角色列表（仅在角色启用 subagents 时内联精简名录，最多 20 个） */
@@ -269,7 +274,18 @@ export async function buildMemoryContextBlock(
 ): Promise<string> {
   const role = options.role ?? null
   const memoryPolicy = role?.memoryPolicy ?? 'global_plus_role'
-  const [legacySoul, agents] = await Promise.all([store.readDoc('SOUL.md'), store.readDoc('AGENTS.md')])
+  const useGlobalUser = role?.useGlobalUserProfile !== false
+  const [legacySoul, agents, globalUserDoc] = await Promise.all([
+    store.readDoc('SOUL.md'),
+    store.readDoc('AGENTS.md'),
+    useGlobalUser && options.globalUserProfileText === undefined
+      ? store.readDoc('USER.md')
+      : Promise.resolve(null),
+  ])
+  const effectiveGlobalUser = useGlobalUser
+    ? (options.globalUserProfileText ?? globalUserDoc?.content ?? '')
+    : ''
+  const effectiveRoleUser = options.roleUserProfileText ?? ''
   const nonce = randomBytes(8).toString('hex')
   const userDocSections: string[] = []
   const userDocTag = `cloud-user-docs-${nonce}`
@@ -318,6 +334,24 @@ export async function buildMemoryContextBlock(
 
   if (memoryPolicy !== 'role_only' && agents.content.trim()) {
     pushUserDoc('Cloud Working Rules (AGENTS.md)', agents.content, MAX_DOC_INJECT_CHARS)
+  }
+
+  const hasGlobalUser = Boolean(effectiveGlobalUser.trim())
+  const hasRoleUser = Boolean(effectiveRoleUser.trim())
+  if (hasGlobalUser) {
+    pushUserDoc('Global User Profile (USER.md)', effectiveGlobalUser, MAX_USER_DOC_INJECT_CHARS)
+  }
+  if (hasRoleUser) {
+    const roleUserBody = hasGlobalUser
+      ? `（若与全局用户档案存在差异或更细化，以本角色视角为准。）\n${effectiveRoleUser.trim()}`
+      : effectiveRoleUser.trim()
+    pushUserDoc(
+      role && !role.isDefault
+        ? `Role-Specific User Profile (${role.name} · USER.md)`
+        : 'Role-Specific User Profile (USER.md)',
+      roleUserBody,
+      MAX_USER_DOC_INJECT_CHARS
+    )
   }
 
   if (role?.capabilities.subagents && options.delegatableRoles && options.delegatableRoles.length > 0) {
@@ -539,6 +573,11 @@ export async function buildCompanionSystemPrompt(
     options.roleSoulText !== undefined
       ? options.roleSoulText
       : (role?.systemPrompt ?? '')
+  const useGlobalUser = role?.useGlobalUserProfile !== false
+  const effectiveGlobalUser = useGlobalUser
+    ? (options.globalUserProfileText ?? (await store.readDoc('USER.md')).content)
+    : ''
+  const effectiveRoleUser = options.roleUserProfileText ?? ''
   const userDocTag = `cloud-companion-persona-${nonce}`
   const personaSections: string[] = []
   if (effectiveSoul.trim() && remaining > 200) {
@@ -556,6 +595,27 @@ export async function buildCompanionSystemPrompt(
     )
     personaSections.push(`## 说话口吻与对话范例（EXAMPLES.md）\n${body}`)
     remaining -= body.length + 48
+  }
+  const hasGlobalUser = Boolean(effectiveGlobalUser.trim())
+  const hasRoleUser = Boolean(effectiveRoleUser.trim())
+  if (hasGlobalUser && remaining > 200) {
+    const body = sliceCodePointSafe(
+      escapeClosingXmlTags(effectiveGlobalUser.trim()),
+      Math.min(MAX_USER_DOC_INJECT_CHARS, remaining - 120)
+    )
+    personaSections.push(`## 用户全局档案（USER.md）\n${body}`)
+    remaining -= body.length + 40
+  }
+  if (hasRoleUser && remaining > 200) {
+    const rawRoleUser = hasGlobalUser
+      ? `（若与用户全局档案存在差异或更细化，以本角色视角为准。）\n${effectiveRoleUser.trim()}`
+      : effectiveRoleUser.trim()
+    const body = sliceCodePointSafe(
+      escapeClosingXmlTags(rawRoleUser),
+      Math.min(MAX_USER_DOC_INJECT_CHARS, remaining - 120)
+    )
+    personaSections.push(`## 本角色眼中的用户设定（角色 USER.md）\n${body}`)
+    remaining -= body.length + 52
   }
   if (personaSections.length > 0) {
     blocks.push([`<${userDocTag}>`, ...personaSections, `</${userDocTag}>`].join('\n\n'))

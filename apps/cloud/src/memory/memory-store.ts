@@ -33,7 +33,7 @@ export const CLOUD_MEMORY_KINDS = [
 export type CloudMemoryKind = (typeof CLOUD_MEMORY_KINDS)[number]
 export type CloudMemorySource = 'auto' | 'dream' | 'manual'
 
-export const CLOUD_DOC_WHITELIST = ['AGENTS.md', 'SOUL.md'] as const
+export const CLOUD_DOC_WHITELIST = ['AGENTS.md', 'SOUL.md', 'USER.md'] as const
 export type CloudDocName = (typeof CLOUD_DOC_WHITELIST)[number]
 
 export const CLOUD_DOC_MAX_BYTES = 64 * 1024

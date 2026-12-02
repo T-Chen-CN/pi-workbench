@@ -188,7 +188,7 @@ describe('Companion AI Phase 4 — Voice Messages & Light Reactions', () => {
   })
 
   it('Schema v13 持久化消息轻量反应，且 WS reaction_updated 帧可多端实时归并', async () => {
-    expect(CLOUD_DB_SCHEMA_VERSION).toBe(13)
+    expect(CLOUD_DB_SCHEMA_VERSION).toBeGreaterThanOrEqual(13)
     const dir = await makeTempDir('pi-comp-p4-react-')
     const store = await CloudStore.open(dir)
     openStores.push(store)

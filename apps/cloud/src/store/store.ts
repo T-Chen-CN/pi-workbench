@@ -194,6 +194,8 @@ export interface CloudRoleRecord {
   capabilities: CloudRoleCapabilities
   memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
+  /** 是否读取全局用户档案 memory/USER.md（缺省按 true 处理） */
+  useGlobalUserProfile?: boolean
   /** 角色级持久化陪伴配置（缺省按 assistant 助理模式处理） */
   companionConfig?: CloudRoleCompanionConfig
   isDefault: boolean
@@ -469,7 +471,7 @@ interface ClientStateFile {
   lastReadAt?: number | null
 }
 
-export const CLOUD_DB_SCHEMA_VERSION = 13
+export const CLOUD_DB_SCHEMA_VERSION = 14
 export const PAIRING_CODE_TTL_MS = 5 * 60 * 1000
 export const MAX_ACTIVE_PAIRING_CODES = 5
 export const MAX_CLOSED_UNITS_RETENTION = 500
@@ -549,6 +551,7 @@ interface RoleDbRow {
   capabilities_json: string
   memory_policy: string
   knowledge_tags_json: string
+  use_global_user_profile?: number | null
   companion_config_json?: string | null
   is_default: number
   archived: number
@@ -630,6 +633,7 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
     capabilities: normalizeCloudRoleCapabilities(parseJsonSafe<unknown>(row.capabilities_json, {})),
     memoryPolicy,
     knowledgeTags,
+    useGlobalUserProfile: row.use_global_user_profile !== 0,
     ...(parsedCompanion ? { companionConfig: parsedCompanion } : {}),
     isDefault: Boolean(row.is_default),
     archived: Boolean(row.archived),
@@ -1543,20 +1547,20 @@ function prepareAllStatements(db: SqliteDatabaseSync): PreparedStatements {
     deletePushSubscriptionByEndpoint: db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?'),
 
     listRolesActive: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, use_global_user_profile, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE archived = 0 ORDER BY is_default DESC, sort_order ASC, created_at ASC'
     ),
     listRolesAll: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, use_global_user_profile, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles ORDER BY is_default DESC, archived ASC, sort_order ASC, created_at ASC'
     ),
     getRole: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE id = ?'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, use_global_user_profile, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE id = ?'
     ),
     findRoleBySlug: db.prepare(
-      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
+      'SELECT id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, use_global_user_profile, companion_config_json, is_default, archived, sort_order, last_message_preview, last_message_at, created_at, updated_at FROM roles WHERE LOWER(slug) = LOWER(?) LIMIT 1'
     ),
     countActiveRoles: db.prepare('SELECT COUNT(*) AS cnt FROM roles WHERE archived = 0'),
     upsertRole: db.prepare(
-      'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, companion_config_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, companion_config_json = excluded.companion_config_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
+      'INSERT INTO roles (id, slug, name, avatar, description, system_prompt, session_id, model_id, thinking_level, capabilities_json, memory_policy, knowledge_tags_json, use_global_user_profile, companion_config_json, is_default, archived, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET slug = excluded.slug, name = excluded.name, avatar = excluded.avatar, description = excluded.description, system_prompt = excluded.system_prompt, session_id = excluded.session_id, model_id = excluded.model_id, thinking_level = excluded.thinking_level, capabilities_json = excluded.capabilities_json, memory_policy = excluded.memory_policy, knowledge_tags_json = excluded.knowledge_tags_json, use_global_user_profile = excluded.use_global_user_profile, companion_config_json = excluded.companion_config_json, archived = excluded.archived, sort_order = excluded.sort_order, updated_at = excluded.updated_at'
     ),
     updateRoleSessionId: db.prepare('UPDATE roles SET session_id = ?, updated_at = ? WHERE id = ?'),
     updateRoleLastMessage: db.prepare(
@@ -1726,6 +1730,10 @@ export class CloudStore {
 
       if (readSchemaVersion(db) < 13) {
         CloudStore.applyMigrationV13(db)
+      }
+
+      if (readSchemaVersion(db) < 14) {
+        CloudStore.applyMigrationV14(db)
       }
 
       return new CloudStore(db)
@@ -2470,6 +2478,26 @@ export class CloudStore {
 
         PRAGMA user_version = 13;
       `)
+      db.exec('COMMIT')
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // ignore
+      }
+      throw error
+    }
+  }
+
+  /** v13 → v14：角色级全局用户档案继承开关（use_global_user_profile，默认 1 开启） */
+  private static applyMigrationV14(db: SqliteDatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const cols = db.prepare('PRAGMA table_info(roles)').all() as Array<{ name: string }>
+      if (!cols.some((c) => c.name === 'use_global_user_profile')) {
+        db.exec('ALTER TABLE roles ADD COLUMN use_global_user_profile INTEGER NOT NULL DEFAULT 1')
+      }
+      db.exec('PRAGMA user_version = 14;')
       db.exec('COMMIT')
     } catch (error) {
       try {
@@ -4207,6 +4235,7 @@ export class CloudStore {
         JSON.stringify(normalizeCloudRoleCapabilities(role.capabilities)),
         role.memoryPolicy,
         JSON.stringify(role.knowledgeTags),
+        role.useGlobalUserProfile === false ? 0 : 1,
         role.companionConfig
           ? JSON.stringify(normalizeCloudRoleCompanionConfig(role.companionConfig))
           : null,

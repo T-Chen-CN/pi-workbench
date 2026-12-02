@@ -596,7 +596,13 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   handleTypedIpc('cloud:saveDoc', async (_event, input) => {
     const name = String(input?.name ?? '').trim()
-    if (name !== 'AGENTS.md' && name !== 'SOUL.md') {
+    if (
+      name !== 'AGENTS.md' &&
+      name !== 'SOUL.md' &&
+      name !== 'USER.md' &&
+      name !== 'ROLE_USER.md' &&
+      name !== 'EXAMPLES.md'
+    ) {
       return { success: false, error: 'Unsupported document name' }
     }
     const cleanRoleId =

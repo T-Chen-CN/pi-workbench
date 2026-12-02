@@ -394,6 +394,7 @@ export function normalizeCloudRoleSummary(
     knowledgeTags: Array.isArray(obj.knowledgeTags)
       ? obj.knowledgeTags.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
       : [],
+    useGlobalUserProfile: obj.useGlobalUserProfile !== false,
     ...(companionConfig ? { companionConfig } : {}),
     status: normalizeAgentStatus(obj.status),
     canStopReply: Boolean(obj.canStopReply),
