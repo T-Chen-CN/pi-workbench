@@ -33,14 +33,21 @@ const WRITE_PATH_KEYS = ['path', 'file_path', 'filePath', 'target'] as const
 const READ_PATH_KEYS = ['path', 'file_path', 'filePath', 'target', 'dir', 'directory', 'cwd'] as const
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g
 
-/** 管道执行：下载内容直接进 shell / 解释器，或下载落地后直接执行 */
+/** 管道执行（兼容导出）：下载内容直接进 shell / 解释器，或下载落地后直接执行 */
 const PIPE_TO_SHELL =
   /(?:^|[^\w])(curl|wget|iwr|invoke-webrequest)\b[\s\S]*?(?:\||>\s*\S*\s*|(?:-o|--output|-O|--output-document|-OutFile)\s+\S+[\s\S]*?(?:&&|;|\n))[\s\S]*?\b(?:sudo\s+)?(?:(?:ba|z|k|da)?sh|pwsh|powershell|iex|invoke-expression|python3?|node|eval)\b/i
+const SINGLE_STMT_PIPE_TO_SHELL =
+  /(?:^|[^\w])(curl|wget|iwr|invoke-webrequest)\b[^;&\n]*\|[^;&\n]*\b(?:sudo\s+)?(?:(?:ba|z|k|da)?sh|pwsh|powershell|iex|invoke-expression|python3?|node|eval)\b/i
+const DOWNLOAD_AND_EXEC_SHELL =
+  /(?:^|[^\w])(curl|wget|iwr|invoke-webrequest)\b[^;&|\n]*(?:>\s*\S+|(?:-o|--output|-O|--output-document|-OutFile)\s+\S+)[\s\S]*?\b(?:sudo\s+)?(?:(?:ba|z|k|da)?sh|pwsh|powershell|iex|invoke-expression|python3?|node|eval)\b/i
+const PROCESS_SUB_DOWNLOAD =
+  /(?:\b(?:sudo\s+)?(?:(?:ba|z|k|da)?sh|pwsh|powershell|python3?|node|eval|source|\.)\s+<\(\s*(?:curl|wget)\b|<\(\s*(?:curl|wget)\b)/i
 /** 保留兼容导出的基础正则；完整拦截由词法级 `detectBlockedGitCommand` 执行 */
 const GIT_PUSH =
-  /(?:^|[;&|\n`($]\s*|\s)(?:(?:[^\s"';&|]*[\\/])?\\?g['"\\]*i['"\\]*t(?:\.exe)?)(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env)\s+\S+|-[^\s]+|--[a-z-]+(?:=\S+)?))*\s+(?:\\?p['"\\]*u['"\\]*s['"\\]*h|send-pack)\b/i
+  /(?:^|[;&|\n`($]\s*|\s)(?:(?:[^\s"';&|]*[\\/])?\\?g['"\\]*i['"\\]*t(?:\.exe)?)(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|config-env|attr-source)\s+\S+|-[^\s]+|--[a-z-]+(?:=\S+)?))*\s+(?:\\?p['"\\]*u['"\\]*s['"\\]*h|send-pack)\b/i
 
 const CD_COMMANDS = new Set(['cd', 'pushd', 'set-location', 'sl', 'chdir'])
+const POPD_COMMANDS = new Set(['popd', 'pop-location'])
 const RM_COMMANDS = new Set(['rm', 'del', 'rmdir', 'rd', 'erase', 'remove-item', 'ri'])
 const SHELL_INTERPRETERS = new Set([
   'sh',
@@ -89,7 +96,15 @@ const GIT_OPTS_WITH_ARG = new Set([
   '--exec-path',
   '--config-env',
   '--list-cmds',
+  '--attr-source',
 ])
+const GIT_CONFIG_ENV_VAR_RE = /^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/i
+const PS_ENCODED_CMD_RE =
+  /^-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i
+const PS_FULL_PATH_ASSIGNED_RE = /^-(?:literal)?path[:=](.+)$/i
+const PS_FULL_PATH_FLAG_RE = /^-(?:literal)?path$/i
+const PS_ABBREV_PATH_ASSIGNED_RE = /^-(?:lp|lit(?:eral)?p(?:ath)?|p(?:a(?:t(?:h)?)?)?)[:=](.+)$/i
+const PS_ABBREV_PATH_FLAG_RE = /^-(?:lp|lit(?:eral)?p(?:ath)?|p(?:a(?:t(?:h)?)?)?)$/i
 
 export interface TaskGuardInfo {
   toolName: string
@@ -156,6 +171,33 @@ function flattenCommand(command: string): string {
   return command.replace(/(?:\\|`)\r?\n/g, ' ')
 }
 
+/** 剥离 PowerShell 单引号之外的反引号字符转义（例如 `` g`it p`ush `` / `` r`m ../x ``） */
+function stripPowerShellBackticks(command: string): string {
+  let out = ''
+  let inSingle = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (ch === "'") {
+      inSingle = !inSingle
+      out += ch
+      continue
+    }
+    if (!inSingle && ch === '`' && i + 1 < command.length) {
+      // 仅对转义后的普通字符解包；保留换行控制转义以防粘连命令词
+      const next = command[i + 1]
+      if (next === 'n' || next === 'r' || next === 't') {
+        out += ' '
+      } else {
+        out += next
+      }
+      i += 1
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 /**
  * 引号感知的 shell 参数分词器：
  * 必须把相邻的引号片段与裸字符拼成同一个参数（例如 `'.'./outside` → `../outside`），
@@ -210,14 +252,168 @@ function tokenizeShellArgs(args: string): string[] {
   return tokens
 }
 
-/** 按未加引号的命令分隔符（`&&`/`||`/`;`/`&`/`|`/`\n`/子壳括号/反引号）切分命令片段，并去除首尾空白 */
-function splitShellSegments(command: string): string[] {
-  const segments: string[] = []
+interface ShellSegment {
+  text: string
+  sepBefore: string
+  enterSubshell?: boolean
+  exitSubshell?: boolean
+}
+
+/**
+ * 按未加引号的命令分隔符切分命令片段：
+ * - 保留参数内的 `{a,b}` 花括号展开与 `$(...)` / `` `...` `` 命令替换在当前片段内，确保 `rm` 目标不会丢参数；
+ * - 同时递归抽出 `$(...)` 与 `` `...` `` 内部命令作为额外片段，确保内嵌 `git push` / `rm` 同样受检；
+ * - 记录分隔符类型与子壳边界，供 `escapingRmTarget` 维护保守工作目录集合。
+ */
+function splitShellSegmentsWithMeta(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = []
+  const nestedSubBodies: string[] = []
+  let current = ''
+  let sepBefore = ''
+  let pendingEnter = false
+  let pendingExit = false
+  let quote: '"' | "'" | null = null
+
+  const flush = (nextSep: string, enter = false, exit = false) => {
+    const trimmed = current.trim()
+    if (trimmed) {
+      segments.push({
+        text: trimmed,
+        sepBefore,
+        ...(pendingEnter ? { enterSubshell: true } : {}),
+        ...(pendingExit ? { exitSubshell: true } : {}),
+      })
+      pendingEnter = false
+      pendingExit = false
+    }
+    current = ''
+    sepBefore = nextSep
+    if (enter) pendingEnter = true
+    if (exit) pendingExit = true
+  }
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (quote) {
+      current += ch
+      if (quote === '"' && ch === '\\' && i + 1 < command.length) {
+        current += command[i + 1]
+        i += 1
+        continue
+      }
+      if (quote === '"' && ch === '$' && command[i + 1] === '(') {
+        let depth = 1
+        let j = i + 2
+        while (j < command.length && depth > 0) {
+          if (command[j] === '(') depth += 1
+          else if (command[j] === ')') depth -= 1
+          j += 1
+        }
+        const inner = command.slice(i + 2, depth === 0 ? j - 1 : j)
+        if (inner.trim()) nestedSubBodies.push(inner)
+        current += command.slice(i + 1, j)
+        i = j - 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      let depth = 1
+      let j = i + 2
+      let innerQuote: '"' | "'" | null = null
+      while (j < command.length && depth > 0) {
+        const c = command[j]
+        if (innerQuote) {
+          if (innerQuote === '"' && c === '\\' && j + 1 < command.length) {
+            j += 2
+            continue
+          }
+          if (c === innerQuote) innerQuote = null
+        } else if (c === '"' || c === "'") {
+          innerQuote = c
+        } else if (c === '(') {
+          depth += 1
+        } else if (c === ')') {
+          depth -= 1
+        }
+        j += 1
+      }
+      const inner = command.slice(i + 2, depth === 0 ? j - 1 : j)
+      if (inner.trim()) nestedSubBodies.push(inner)
+      // 保留 `$(...)` 在当前段中，防止 `rm $(...)` 失去目标参数而逃逸
+      current += command.slice(i, j)
+      i = j - 1
+      continue
+    }
+    if (ch === '`') {
+      let j = i + 1
+      while (j < command.length && command[j] !== '`') {
+        if (command[j] === '\\' && j + 1 < command.length) {
+          j += 2
+          continue
+        }
+        j += 1
+      }
+      const endIdx = j < command.length ? j + 1 : j
+      const inner = command.slice(i + 1, j)
+      if (inner.trim()) nestedSubBodies.push(inner)
+      current += command.slice(i, endIdx)
+      i = endIdx - 1
+      continue
+    }
+    if (ch === '&' || ch === '|') {
+      const doubled = command[i + 1] === ch
+      flush(doubled ? ch + ch : ch)
+      if (doubled) i += 1
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      flush(ch)
+      continue
+    }
+    if (ch === '(') {
+      flush('(', true, false)
+      continue
+    }
+    if (ch === ')') {
+      flush(')', false, true)
+      continue
+    }
+    // 仅把独立命令组 `{ cmd; }` 的花括号当作分隔符，保留 `{a,b}` 花括号展开参数不被拆散
+    if (ch === '{' && current.trim() === '' && (i + 1 >= command.length || /[\s\r\n]/.test(command[i + 1]))) {
+      flush('{')
+      continue
+    }
+    if (ch === '}' && current.trim() === '' && (i + 1 >= command.length || /[\s;\r\n&|)]/.test(command[i + 1]))) {
+      flush('}')
+      continue
+    }
+    current += ch
+  }
+  flush('')
+
+  for (const body of nestedSubBodies) {
+    for (const nested of splitShellSegmentsWithMeta(body)) {
+      segments.push({ ...nested, sepBefore: ';' })
+    }
+  }
+  return segments
+}
+
+/** 按逻辑语句边界（`;`/`\n`/`&&`/`||`）切分，用于精准判定单条管线里的 `curl | sh` 而避免跨语句误报 */
+function splitLogicalStatements(command: string): string[] {
+  const statements: string[] = []
   let current = ''
   let quote: '"' | "'" | null = null
   const flush = () => {
     const trimmed = current.trim()
-    if (trimmed) segments.push(trimmed)
+    if (trimmed) statements.push(trimmed)
     current = ''
   }
   for (let i = 0; i < command.length; i += 1) {
@@ -237,24 +433,29 @@ function splitShellSegments(command: string): string[] {
       current += ch
       continue
     }
-    if (ch === '$' && command[i + 1] === '(') {
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      flush()
+      continue
+    }
+    if ((ch === '&' || ch === '|') && command[i + 1] === ch) {
       flush()
       i += 1
-      continue
-    }
-    if (ch === '&' || ch === '|') {
-      flush()
-      if (command[i + 1] === ch) i += 1
-      continue
-    }
-    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '`' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
-      flush()
       continue
     }
     current += ch
   }
   flush()
-  return segments
+  return statements
+}
+
+/** 检测下载内容直接送进 shell/解释器（含进程替换 `bash <(curl ...)`），并按语句边界隔离管道检测减少误报 */
+function detectPipeToShell(flatCommand: string): boolean {
+  if (PROCESS_SUB_DOWNLOAD.test(flatCommand)) return true
+  if (DOWNLOAD_AND_EXEC_SHELL.test(flatCommand)) return true
+  for (const stmt of splitLogicalStatements(flatCommand)) {
+    if (SINGLE_STMT_PIPE_TO_SHELL.test(stmt)) return true
+  }
+  return false
 }
 
 /** 归一化命令词：剥离路径前缀、引号、反斜杠转义与 Windows 可执行后缀 */
@@ -272,13 +473,17 @@ function normalizeCommandWord(raw: string): string {
     .replace(/\.(?:exe|cmd|bat|ps1)$/, '')
 }
 
-/** 定位命令片段内真实执行的命令位置（跳过环境变量赋值、shell 关键字与 sudo/env 等包装命令） */
-function extractInvocations(tokens: string[]): Array<{ cmd: string; args: string[] }> {
-  const invocations: Array<{ cmd: string; args: string[] }> = []
+/** 定位命令片段内真实执行的命令位置（收集环境变量赋值并跳过 shell 关键字与 sudo/env 等包装命令） */
+function extractInvocations(
+  tokens: string[]
+): Array<{ cmd: string; args: string[]; envAssignments: string[] }> {
+  const invocations: Array<{ cmd: string; args: string[]; envAssignments: string[] }> = []
+  const envAssignments: string[] = []
   let i = 0
   while (i < tokens.length) {
     const tok = tokens[i]
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      envAssignments.push(tok)
       i += 1
       continue
     }
@@ -299,7 +504,7 @@ function extractInvocations(tokens: string[]): Array<{ cmd: string; args: string
       if (word === 'timeout' && i < tokens.length && /^\d/.test(tokens[i])) i += 1
       continue
     }
-    invocations.push({ cmd: word, args: tokens.slice(i + 1) })
+    invocations.push({ cmd: word, args: tokens.slice(i + 1), envAssignments: [...envAssignments] })
     // 兼顾 `find . -exec rm -rf ../x \;` 与 `xargs rm -rf ../x`
     if (word === 'xargs') {
       i += 1
@@ -310,7 +515,13 @@ function extractInvocations(tokens: string[]): Array<{ cmd: string; args: string
       }
       if (i < tokens.length) {
         const nested = normalizeCommandWord(tokens[i])
-        if (nested) invocations.push({ cmd: nested, args: tokens.slice(i + 1) })
+        if (nested) {
+          invocations.push({
+            cmd: nested,
+            args: tokens.slice(i + 1),
+            envAssignments: [...envAssignments],
+          })
+        }
       }
     } else if (word === 'find') {
       for (let j = i + 1; j < tokens.length; j += 1) {
@@ -319,7 +530,13 @@ function extractInvocations(tokens: string[]): Array<{ cmd: string; args: string
           const slice = tokens.slice(j + 1, endIdx >= 0 ? endIdx : tokens.length)
           if (slice.length > 0) {
             const nested = normalizeCommandWord(slice[0])
-            if (nested) invocations.push({ cmd: nested, args: slice.slice(1) })
+            if (nested) {
+              invocations.push({
+                cmd: nested,
+                args: slice.slice(1),
+                envAssignments: [...envAssignments],
+              })
+            }
           }
         }
       }
@@ -330,34 +547,62 @@ function extractInvocations(tokens: string[]): Array<{ cmd: string; args: string
 }
 
 /** 若命令是 `bash -c "..."` / `cmd /c "..."` / `powershell -Command "..."`，取出内嵌脚本文本 */
-function extractNestedShellScripts(cmd: string, args: string[]): string[] {
+function extractNestedShellScripts(
+  cmd: string,
+  args: string[]
+): Array<{ script: string; toolName: 'bash' | 'powershell' }> {
   if (!SHELL_INTERPRETERS.has(cmd)) return []
-  const scripts: string[] = []
+  const nestedTool: 'bash' | 'powershell' =
+    cmd === 'powershell' || cmd === 'pwsh' ? 'powershell' : 'bash'
+  const scripts: Array<{ script: string; toolName: 'bash' | 'powershell' }> = []
   for (let i = 0; i < args.length; i += 1) {
     const flag = args[i].toLowerCase()
     if (
-      (flag === '-c' || flag === '-lc' || flag === '/c' || flag === '-command' || flag === '-cmd') &&
+      (flag === '-c' ||
+        flag === '-lc' ||
+        flag === '/c' ||
+        flag === '-command' ||
+        flag === '-cmd') &&
       i + 1 < args.length
     ) {
-      scripts.push(args[i + 1])
+      scripts.push({ script: args[i + 1], toolName: nestedTool })
       i += 1
     }
   }
   return scripts
 }
 
-/** 词法级检测禁止的 git 命令：push、send-pack、core.hooksPath 篡改与别名绕过 */
-function detectBlockedGitCommand(command: string, depth = 0): string | null {
-  if (depth > MAX_NESTED_SHELL_DEPTH) return null
-  const flat = flattenCommand(command)
-  for (const segment of splitShellSegments(flat)) {
-    const tokens = tokenizeShellArgs(segment)
-    for (const { cmd, args } of extractInvocations(tokens)) {
+/** 词法级检测禁止的 git 命令与嵌套混淆：push、send-pack、core.hooksPath、别名/环境变量配置绕过、PowerShell 编码命令 */
+function detectBlockedGitCommand(
+  command: string,
+  depth = 0,
+  toolName: 'bash' | 'powershell' = 'bash'
+): string | null {
+  if (depth > MAX_NESTED_SHELL_DEPTH) {
+    return 'Command nesting depth exceeded security limit (fail-closed).'
+  }
+  const flatBase = flattenCommand(command)
+  const flat = toolName === 'powershell' ? stripPowerShellBackticks(flatBase) : flatBase
+  for (const segment of splitShellSegmentsWithMeta(flat)) {
+    const tokens = tokenizeShellArgs(segment.text)
+    for (const { cmd, args, envAssignments } of extractInvocations(tokens)) {
+      if (cmd === 'powershell' || cmd === 'pwsh') {
+        if (args.some((arg) => PS_ENCODED_CMD_RE.test(arg))) {
+          return 'Encoded PowerShell commands (-EncodedCommand) are not allowed in a delegated task.'
+        }
+      }
       for (const nested of extractNestedShellScripts(cmd, args)) {
-        const reason = detectBlockedGitCommand(nested, depth + 1)
+        const reason = detectBlockedGitCommand(nested.script, depth + 1, nested.toolName)
         if (reason) return reason
       }
       if (cmd !== 'git') continue
+      for (const assignment of envAssignments) {
+        const eqIdx = assignment.indexOf('=')
+        const envKey = eqIdx > 0 ? assignment.slice(0, eqIdx) : assignment
+        if (GIT_CONFIG_ENV_VAR_RE.test(envKey)) {
+          return 'Overriding git configuration via GIT_CONFIG_* environment variables is not allowed in a delegated task.'
+        }
+      }
       let i = 0
       while (i < args.length) {
         const tok = args[i]
@@ -367,8 +612,11 @@ function detectBlockedGitCommand(command: string, depth = 0): string | null {
           if (/^core\.hookspath(?:=|$)/i.test(kv)) {
             return 'Modifying git core.hooksPath is not allowed in a delegated task.'
           }
-          if (/^alias\.[^=]+=\s*!?.*?\b(?:push|send-pack)\b/i.test(kv)) {
-            return 'Pushing to a remote is not allowed in a delegated task. Commit locally if needed and report the branch instead.'
+          if (lower === '--config-env' && /^alias\./i.test(kv)) {
+            return 'Overriding git aliases via --config-env is not allowed in a delegated task.'
+          }
+          if (/^alias\.[^=]+=\s*(?:!|.*?\b(?:push|send-pack)\b)/i.test(kv)) {
+            return 'Pushing to a remote or running shell git aliases is not allowed in a delegated task.'
           }
           i += 2
           continue
@@ -378,15 +626,19 @@ function detectBlockedGitCommand(command: string, depth = 0): string | null {
           if (/^core\.hookspath(?:=|$)/i.test(kv)) {
             return 'Modifying git core.hooksPath is not allowed in a delegated task.'
           }
-          if (/^alias\.[^=]+=\s*!?.*?\b(?:push|send-pack)\b/i.test(kv)) {
-            return 'Pushing to a remote is not allowed in a delegated task. Commit locally if needed and report the branch instead.'
+          if (/^alias\.[^=]+=\s*(?:!|.*?\b(?:push|send-pack)\b)/i.test(kv)) {
+            return 'Pushing to a remote or running shell git aliases is not allowed in a delegated task.'
           }
           i += 1
           continue
         }
         if (lower.startsWith('--config-env=')) {
-          if (/^--config-env=core\.hookspath(?:=|$)/i.test(tok)) {
+          const kv = tok.slice('--config-env='.length)
+          if (/^core\.hookspath(?:=|$)/i.test(kv)) {
             return 'Modifying git core.hooksPath is not allowed in a delegated task.'
+          }
+          if (/^alias\./i.test(kv)) {
+            return 'Overriding git aliases via --config-env is not allowed in a delegated task.'
           }
           i += 1
           continue
@@ -407,6 +659,9 @@ function detectBlockedGitCommand(command: string, depth = 0): string | null {
           const rest = args.slice(i + 1)
           if (rest.some((item) => /core\.hookspath/i.test(item))) {
             return 'Modifying git core.hooksPath is not allowed in a delegated task.'
+          }
+          if (rest.some((item) => /^alias\./i.test(item))) {
+            return 'Defining or modifying git aliases is not allowed in a delegated task.'
           }
         }
         break
@@ -442,33 +697,66 @@ function resolveShellTargetPath(cwd: string, rawTarget: string, treatBackslashAs
 }
 
 /** 从 rm / del / rmdir / rd / erase / Remove-Item 段里取出目标路径；返回越界的那一个（有则拒绝） */
-function escapingRmTarget(cwd: string, root: string, command: string, depth = 0): string | null {
-  if (depth > MAX_NESTED_SHELL_DEPTH) return null
-  const flat = flattenCommand(command)
+function escapingRmTarget(
+  cwd: string,
+  root: string,
+  command: string,
+  depth = 0,
+  toolName: 'bash' | 'powershell' = 'bash'
+): string | null {
+  if (depth > MAX_NESTED_SHELL_DEPTH) return '<nested-depth-exceeded>'
+  const flatBase = flattenCommand(command)
+  const flat = toolName === 'powershell' ? stripPowerShellBackticks(flatBase) : flatBase
   const canonicalRoot = canonicalizePath(root)
-  // 若命令前段含 cd / pushd / Set-Location 切目录，跟踪有效工作目录避免 `true && cd .. && rm -rf dir` 绕过
-  let effectiveCwd: string | null = canonicalizePath(cwd)
-  const segments = splitShellSegments(flat)
-  for (const segment of segments) {
-    const tokens = tokenizeShellArgs(segment)
+  // 维护可能工作目录集合：条件分支 `||`/分号/子壳返回时保留原目录，防止 `cd sub || true; rm ../x` 绕过
+  let candidateCwds = new Set<string | null>([canonicalizePath(cwd)])
+  const subshellStack: Array<Set<string | null>> = []
+  const segments = splitShellSegmentsWithMeta(flat)
+
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const segment = segments[segIdx]
+    if (segment.enterSubshell) {
+      subshellStack.push(new Set(candidateCwds))
+    }
+    if (segment.exitSubshell) {
+      const saved = subshellStack.pop()
+      if (saved) {
+        for (const item of saved) candidateCwds.add(item)
+      } else {
+        candidateCwds.add(canonicalizePath(cwd))
+      }
+    }
+
+    const tokens = tokenizeShellArgs(segment.text)
     const invocations = extractInvocations(tokens)
     for (const { cmd, args } of invocations) {
       for (const nested of extractNestedShellScripts(cmd, args)) {
-        const nestedEscaping = escapingRmTarget(effectiveCwd ?? cwd, root, nested, depth + 1)
-        if (nestedEscaping) return nestedEscaping
+        for (const cand of candidateCwds) {
+          const nestedEscaping = escapingRmTarget(cand ?? cwd, root, nested.script, depth + 1, nested.toolName)
+          if (nestedEscaping) return nestedEscaping
+        }
+      }
+
+      if (POPD_COMMANDS.has(cmd)) {
+        // 无法静态确定目录栈来源时保守并入工作树外目录（fail-closed）
+        candidateCwds.add(canonicalizePath(os.homedir()))
+        continue
       }
 
       if (CD_COMMANDS.has(cmd)) {
         const isWinCd = cmd === 'chdir' || cmd === 'set-location' || cmd === 'sl'
+        const isPsCd = toolName === 'powershell' || cmd === 'set-location' || cmd === 'sl'
+        const pathAssignedRe = isPsCd ? PS_ABBREV_PATH_ASSIGNED_RE : PS_FULL_PATH_ASSIGNED_RE
+        const pathFlagRe = isPsCd ? PS_ABBREV_PATH_FLAG_RE : PS_FULL_PATH_FLAG_RE
         let cdTarget: string | undefined
         for (let i = 0; i < args.length; i += 1) {
           const tok = args[i]
-          const psAssigned = /^-(?:literal)?path[:=](.+)$/i.exec(tok)
+          const psAssigned = pathAssignedRe.exec(tok)
           if (psAssigned) {
             cdTarget = psAssigned[1]
             break
           }
-          if (/^-(?:literal)?path$/i.test(tok) && i + 1 < args.length) {
+          if (pathFlagRe.test(tok) && i + 1 < args.length) {
             cdTarget = args[i + 1]
             break
           }
@@ -480,11 +768,22 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
           cdTarget = tok
           break
         }
-        // 裸 `cd` / `cd -` / 含变量展开切目录保守按家目录处理（工作树外）
-        if (!cdTarget || cdTarget === '-' || /[$%`]/.test(cdTarget)) {
-          effectiveCwd = canonicalizePath(os.homedir())
+        const nextCwds = new Set<string | null>()
+        // 裸 `cd` / `cd -` / 含变量或替换切目录保守按家目录处理（工作树外）
+        if (!cdTarget || cdTarget === '-' || /[$%`{]/.test(cdTarget)) {
+          nextCwds.add(canonicalizePath(os.homedir()))
         } else {
-          effectiveCwd = effectiveCwd ? resolveShellTargetPath(effectiveCwd, cdTarget, isWinCd) : null
+          for (const cand of candidateCwds) {
+            nextCwds.add(cand ? resolveShellTargetPath(cand, cdTarget, isWinCd || isPsCd) : null)
+          }
+        }
+        const nextSeg = segments[segIdx + 1]
+        const strictChain =
+          nextSeg?.sepBefore === '&&' && !nextSeg.enterSubshell && !nextSeg.exitSubshell
+        if (strictChain) {
+          candidateCwds = nextCwds
+        } else {
+          for (const item of nextCwds) candidateCwds.add(item)
         }
         continue
       }
@@ -492,6 +791,9 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
       if (!RM_COMMANDS.has(cmd)) continue
       const isWindowsCmd = cmd === 'del' || cmd === 'rmdir' || cmd === 'rd' || cmd === 'erase'
       const isPowerShellCmd = cmd === 'remove-item' || cmd === 'ri'
+      const isPowerShellContext = toolName === 'powershell' || isPowerShellCmd
+      const pathAssignedRe = isPowerShellContext ? PS_ABBREV_PATH_ASSIGNED_RE : PS_FULL_PATH_ASSIGNED_RE
+      const pathFlagRe = isPowerShellContext ? PS_ABBREV_PATH_FLAG_RE : PS_FULL_PATH_FLAG_RE
 
       const targets: string[] = []
       let afterDoubleDash = false
@@ -502,8 +804,8 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
             afterDoubleDash = true
             continue
           }
-          // 处理 PowerShell `-Path=...` / `-Path:...` / `-LiteralPath:...` 与 `-Path <val1>, <val2>`
-          const psPathAssigned = /^-(?:literal)?path[:=](.+)$/i.exec(token)
+          // 处理 PowerShell `-Path=...` / `-LiteralPath:...`（以及 PowerShell 上下文中的 `-p` / `-lp` 缩写）与逗号数组
+          const psPathAssigned = pathAssignedRe.exec(token)
           if (psPathAssigned) {
             let chunk = psPathAssigned[1]
             pushTargets(targets, chunk, true)
@@ -516,7 +818,7 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
             }
             continue
           }
-          if (/^-(?:literal)?path$/i.test(token) && i + 1 < args.length) {
+          if (pathFlagRe.test(token) && i + 1 < args.length) {
             let chunk = args[++i]
             pushTargets(targets, chunk, true)
             while (
@@ -532,40 +834,48 @@ function escapingRmTarget(cwd: string, root: string, command: string, depth = 0)
             continue
           }
         }
-        pushTargets(targets, token, isPowerShellCmd)
+        pushTargets(targets, token, isPowerShellContext)
       }
       if (targets.length === 0) continue
 
-      // fail-closed：无法解析工作树根或当前工作目录（如符号链接循环）时一律拒绝删除
-      if (!canonicalRoot || !effectiveCwd) return targets[0]
+      // fail-closed：无法解析工作树根或任一候选工作目录（如符号链接循环）时一律拒绝删除
+      if (!canonicalRoot || candidateCwds.size === 0) return targets[0]
 
-      const treatBackslashAsSep = isWindowsCmd || isPowerShellCmd
+      const treatBackslashAsSep = isWindowsCmd || isPowerShellContext
       for (const raw of targets) {
         const cleaned = raw.replace(/^['"]|['"]$/g, '')
         if (!cleaned) continue
-        // 通配符、环境变量或家目录展开：先检查静态前缀（阻断 `rm -rf link/*` 符号链接父目录）
-        if (/[$*?~%]/.test(cleaned)) {
+        // 命令替换、花括号展开、通配符、环境变量或家目录展开：含动态/越界语法一律 fail-closed
+        if (/[$*?~%`{]/.test(cleaned)) {
           if (
             cleaned.startsWith('/') ||
             cleaned.startsWith('~') ||
             cleaned.includes('$') ||
             cleaned.includes('%') ||
+            cleaned.includes('`') ||
+            cleaned.includes('{') ||
             cleaned.includes('..') ||
             /^[A-Za-z]:/.test(cleaned)
           ) {
             return cleaned
           }
           const staticPrefix = cleaned.split(/[*?]/)[0].replace(/[\\/]+$/, '')
-          const prefixTarget = resolveShellTargetPath(
-            effectiveCwd,
-            staticPrefix || '.',
-            treatBackslashAsSep
-          )
-          if (!prefixTarget || !isPathInsideRoot(canonicalRoot, prefixTarget)) return cleaned
+          for (const effCwd of candidateCwds) {
+            if (!effCwd) return cleaned
+            const prefixTarget = resolveShellTargetPath(
+              effCwd,
+              staticPrefix || '.',
+              treatBackslashAsSep
+            )
+            if (!prefixTarget || !isPathInsideRoot(canonicalRoot, prefixTarget)) return cleaned
+          }
           continue
         }
-        const target = resolveShellTargetPath(effectiveCwd, cleaned, treatBackslashAsSep)
-        if (!target || !isPathInsideRoot(canonicalRoot, target)) return target ?? cleaned
+        for (const effCwd of candidateCwds) {
+          if (!effCwd) return cleaned
+          const target = resolveShellTargetPath(effCwd, cleaned, treatBackslashAsSep)
+          if (!target || !isPathInsideRoot(canonicalRoot, target)) return target ?? cleaned
+        }
       }
     }
   }
@@ -660,17 +970,18 @@ export function createTaskGuardExtension(context: TaskGuardContext): ExtensionFa
         if (SHELL_TOOLS.has(toolName)) {
           const command = String(input.command ?? input.script ?? input.cmd ?? '')
           if (!command) return undefined
+          const shellTool: 'bash' | 'powershell' = toolName === 'powershell' ? 'powershell' : 'bash'
           const flat = flattenCommand(command)
-          const blockedGit = detectBlockedGitCommand(flat)
+          const blockedGit = detectBlockedGitCommand(flat, 0, shellTool)
           if (blockedGit) {
             return block(blockedGit)
           }
-          if (PIPE_TO_SHELL.test(flat)) {
+          if (detectPipeToShell(shellTool === 'powershell' ? stripPowerShellBackticks(flat) : flat)) {
             return block(
               'Running downloaded content through a shell (curl | sh) is not allowed in a delegated task.'
             )
           }
-          const escaping = escapingRmTarget(root, root, flat)
+          const escaping = escapingRmTarget(root, root, flat, 0, shellTool)
           if (escaping) {
             return block(
               `Refusing to delete outside the task worktree: ${escaping}. Stay inside ${root}.`

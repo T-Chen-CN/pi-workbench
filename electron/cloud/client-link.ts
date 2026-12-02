@@ -13,13 +13,18 @@ import {
   MAX_CLOUD_SNAPSHOT_FRAME_BYTES,
   buildSnapshotRequest,
   clientCursorQuery,
+  negotiateProtocolCapabilities,
+  parseServerToClientFrame,
   type ClientToServerFrame,
+  type CloudProtocolCapability,
   type ServerToClientFrame,
 } from 'pi-bridge'
 import { readCloudClientToken, readCloudLink, readCloudToken, wsUrl } from './link-store.js'
+import { decodeWsRawData } from './ws-raw.js'
 import { isSystemProxyActive, resolveWebSocketProxyAgent } from '../system-proxy.js'
 
 const HEARTBEAT_MS = 25_000
+const PONG_WATCHDOG_MS = 10_000
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 30_000
 
@@ -49,10 +54,13 @@ export class CloudClientBridge {
   private deps: CloudClientBridgeDeps
   private socket: WebSocket | null = null
   private heartbeat: NodeJS.Timeout | null = null
+  private pongWatchdog: NodeJS.Timeout | null = null
+  private lastInboundAt = 0
   private reconnectTimer: NodeJS.Timeout | null = null
   private reconnectDelay = RECONNECT_MIN_MS
   private lastAckSeq = 0
   private lastBootId: string | null = null
+  private negotiatedCapabilities: CloudProtocolCapability[] = []
   private closed = true
   /** 解绑后永久停手（直到用户重新打开 / 重新配对） */
   private durableStop = false
@@ -70,6 +78,10 @@ export class CloudClientBridge {
 
   getLastAckSeq(): number {
     return this.lastAckSeq
+  }
+
+  getNegotiatedCapabilities(): readonly CloudProtocolCapability[] {
+    return this.negotiatedCapabilities
   }
 
   /**
@@ -208,39 +220,46 @@ export class CloudClientBridge {
 
     socket.on('open', () => {
       if (this.socket !== socket) return
+      this.lastInboundAt = Date.now()
       this.reconnectDelay = RECONNECT_MIN_MS
       this.updateState({ status: 'open', lastSeq: this.lastAckSeq })
       this.startHeartbeat()
     })
+    socket.on('pong', () => {
+      if (this.socket !== socket) return
+      this.lastInboundAt = Date.now()
+      this.clearPongWatchdog()
+    })
     socket.on('message', (raw) => {
       if (this.socket !== socket) return
-      let frame: ServerToClientFrame
-      try {
-        frame = JSON.parse(String(raw)) as ServerToClientFrame
-      } catch {
+      this.lastInboundAt = Date.now()
+      this.clearPongWatchdog()
+      const decoded = parseServerToClientFrame(decodeWsRawData(raw))
+      if (!decoded.ok) {
+        if (decoded.code === 'protocol-version') {
+          this.deps.logger.warn('[Cloud Client] protocol version mismatch:', decoded.message)
+        }
         return
       }
-      if (!frame || typeof frame !== 'object') return
-      if ((frame as { v?: number }).v !== CLOUD_PROTOCOL_VERSION) return
-      if (typeof (frame as { seq?: number }).seq === 'number') {
-        const seq = (frame as { seq: number }).seq
+      const frame = decoded.frame
+      if ('seq' in frame && typeof frame.seq === 'number') {
         // 服务端重启后游标可能从 0 重新开始；收到 snapshot 时必须直接重置游标与 bootId，避免被旧大值钉死
-        this.lastAckSeq = frame.type === 'snapshot' ? seq : Math.max(this.lastAckSeq, seq)
+        this.lastAckSeq = frame.type === 'snapshot' ? frame.seq : Math.max(this.lastAckSeq, frame.seq)
       }
       if (frame.type === 'snapshot') {
-        const snapBootId = (frame as { snapshot?: { bootId?: unknown } }).snapshot?.bootId
+        const snapBootId = frame.snapshot.bootId
         if (typeof snapBootId === 'string' && snapBootId.trim()) {
           this.lastBootId = snapBootId.trim()
         }
+        this.negotiatedCapabilities = negotiateProtocolCapabilities(frame.snapshot.capabilities)
       }
       try {
         this.deps.onFrame(frame)
       } catch (error) {
         this.deps.logger.warn('[Cloud Client] frame handler failed:', error)
       }
-      const errorFrame = frame as { type?: string; fatal?: boolean; message?: string }
-      if (errorFrame.type === 'error' && errorFrame.fatal) {
-        this.markRejected(String(errorFrame.message ?? 'The cloud rejected this client'))
+      if (frame.type === 'error' && frame.fatal) {
+        this.markRejected(String(frame.message || 'The cloud rejected this client'))
       }
     })
     socket.on('close', (code) => {
@@ -281,10 +300,39 @@ export class CloudClientBridge {
     })
   }
 
+  private clearPongWatchdog(): void {
+    if (this.pongWatchdog) {
+      clearTimeout(this.pongWatchdog)
+      this.pongWatchdog = null
+    }
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat()
     this.heartbeat = setInterval(() => {
-      this.send({ type: 'ping', at: Date.now() })
+      const socket = this.socket
+      if (!socket || socket.readyState !== WebSocket.OPEN) return
+      const pingSentAt = Date.now()
+      this.send({ type: 'ping', at: pingSentAt })
+      if (!this.pongWatchdog) {
+        this.pongWatchdog = setTimeout(() => {
+          this.pongWatchdog = null
+          if (this.socket !== socket || this.closed || this.durableStop) return
+          if (this.lastInboundAt >= pingSentAt) return
+          // 半开僵尸连接：发 ping 后 10s 未收到任何 pong 或入站帧，主动终止触发退避重连
+          this.deps.logger.warn('[Cloud Client] pong timeout; terminating zombie socket')
+          try {
+            socket.terminate()
+          } catch {
+            try {
+              socket.close()
+            } catch {
+              // ignore
+            }
+          }
+        }, PONG_WATCHDOG_MS)
+        this.pongWatchdog.unref?.()
+      }
     }, HEARTBEAT_MS)
     this.heartbeat.unref?.()
   }
@@ -292,6 +340,7 @@ export class CloudClientBridge {
   private stopHeartbeat(): void {
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
+    this.clearPongWatchdog()
   }
 
   /** 已被云端解绑：停手，等用户重新配对（F-08 / A-15） */

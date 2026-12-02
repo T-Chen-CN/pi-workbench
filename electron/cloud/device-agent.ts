@@ -12,10 +12,12 @@ import {
   CLOUD_PROTOCOL_VERSION,
   CLOUD_WS_PATHS,
   MAX_CLOUD_FRAME_BYTES,
+  negotiateProtocolCapabilities,
+  parseServerToDeviceFrame,
   type CloudChangedFile,
+  type CloudProtocolCapability,
   type CloudTaskSpec,
   type DeviceToServerFrame,
-  type ServerToDeviceFrame,
 } from 'pi-bridge'
 import {
   readCloudLink,
@@ -25,6 +27,7 @@ import {
   type CloudLinkRecord,
 } from './link-store.js'
 import { CloudTaskRunner } from './task-runner.js'
+import { decodeWsRawData } from './ws-raw.js'
 import { isSystemProxyActive, resolveWebSocketProxyAgent } from '../system-proxy.js'
 
 /** 出站帧不带 v（序列化时统一补），否则联合类型要求每条调用都手写版本号 */
@@ -38,6 +41,13 @@ const HEARTBEAT_MS = 25_000
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 30_000
 const OUTBOX_LIMIT = 1_000
+/** 瞬时保活/确认帧绝不进入离线 outbox，否则断网期间会挤掉真正的工单终态与回收回执 */
+const EPHEMERAL_OUTBOX_TYPES: ReadonlySet<OutgoingDeviceFrame['type']> = new Set([
+  'ack',
+  'heartbeat',
+  'task_heartbeat',
+  'ping',
+])
 
 export type DeviceLinkStatus = 'unlinked' | 'connecting' | 'online' | 'offline' | 'error'
 
@@ -98,6 +108,8 @@ export class DeviceAgent {
   /** 在途异步 ws.send 回调 Promise 集合，退出 flush 时必须等待它们真正刷出内核缓冲 */
   private pendingSends = new Set<Promise<void>>()
   private lastAckSeq = 0
+  private lastServerBootId: string | null = null
+  private negotiatedCapabilities: CloudProtocolCapability[] = []
   private handshaking = false
   private stopped = false
   private durableStop = false
@@ -207,6 +219,8 @@ export class DeviceAgent {
     ) {
       this.outbox = []
       this.lastAckSeq = 0
+      this.lastServerBootId = null
+      this.negotiatedCapabilities = []
     }
 
     await this.runner.load()
@@ -260,13 +274,20 @@ export class DeviceAgent {
     this.token = ''
     this.outbox = []
     this.lastAckSeq = 0
+    this.lastServerBootId = null
+    this.negotiatedCapabilities = []
     this.running.clear()
     this.updateState({ status: 'unlinked' })
     await this.runner.dispose()
   }
 
+  getNegotiatedCapabilities(): readonly CloudProtocolCapability[] {
+    return this.negotiatedCapabilities
+  }
+
   /** 手动重连（换网络 / 云端重启）；不重置凭据，也不销毁执行器 */
   async reconnect(): Promise<void> {
+    this.runner.syncSystemProxyState()
     this.stopped = false
     this.durableStop = false
     this.clearTimers()
@@ -375,7 +396,10 @@ export class DeviceAgent {
     this.updateState({ status: 'connecting', revoked: false })
     let url: string
     try {
-      url = `${wsUrl(this.link.baseUrl, CLOUD_WS_PATHS.device)}?lastAckSeq=${this.lastAckSeq}`
+      const bootParam = this.lastServerBootId
+        ? `&bootId=${encodeURIComponent(this.lastServerBootId)}`
+        : ''
+      url = `${wsUrl(this.link.baseUrl, CLOUD_WS_PATHS.device)}?lastAckSeq=${this.lastAckSeq}${bootParam}`
     } catch (error) {
       this.updateState({
         status: 'error',
@@ -484,6 +508,7 @@ export class DeviceAgent {
           workspaces,
           // 重连对账（F-21 / A-13）：服务端据此把掉线期间已判终态的工单重新下发 cancel
           runningTasks: [...this.running],
+          ...(this.lastServerBootId ? { bootId: this.lastServerBootId } : {}),
           capabilities: [...CLOUD_PROTOCOL_CAPABILITIES],
         })
       )
@@ -549,6 +574,8 @@ export class DeviceAgent {
   }
 
   private enqueueOutbox(frame: OutgoingDeviceFrame): void {
+    // 瞬时保活/ack 帧绝不入队，避免断网期间挤掉终态回报与工作树回收回执
+    if (EPHEMERAL_OUTBOX_TYPES.has(frame.type)) return
     // 离线：有界队列，丢最旧的（进度帧本来就可丢，终态帧重连后还能再发）
     this.outbox.push(frame)
     if (this.outbox.length > OUTBOX_LIMIT) this.outbox.splice(0, this.outbox.length - OUTBOX_LIMIT)
@@ -623,22 +650,19 @@ export class DeviceAgent {
   }
 
   private onMessage(raw: unknown): void {
-    let frame: ServerToDeviceFrame
-    try {
-      const text = typeof raw === 'string' ? raw : String(raw)
-      frame = JSON.parse(text) as ServerToDeviceFrame
-    } catch {
-      this.deps.logger.warn('[Cloud Device] dropped a malformed frame')
+    const decoded = parseServerToDeviceFrame(decodeWsRawData(raw))
+    if (!decoded.ok) {
+      if (decoded.code === 'protocol-version') {
+        this.deps.logger.warn('[Cloud Device] protocol version mismatch; ignoring frame')
+      } else {
+        this.deps.logger.warn('[Cloud Device] dropped a malformed frame:', decoded.message)
+      }
       return
     }
-    if (!frame || typeof frame !== 'object') return
-    if ((frame as { v?: number }).v !== CLOUD_PROTOCOL_VERSION) {
-      this.deps.logger.warn('[Cloud Device] protocol version mismatch; ignoring frame')
-      return
-    }
+    const frame = decoded.frame
 
     const ackIfSequenced = () => {
-      const seq = (frame as { seq?: unknown }).seq
+      const seq = 'seq' in frame ? frame.seq : undefined
       if (typeof seq === 'number' && seq > 0) {
         if (seq > this.lastAckSeq) this.lastAckSeq = seq
         this.send({ type: 'ack', seq })
@@ -647,44 +671,32 @@ export class DeviceAgent {
 
     try {
       switch (frame.type) {
-        case 'ack':
+        case 'ack': {
+          const serverBootId =
+            typeof frame.bootId === 'string' && frame.bootId.trim() ? frame.bootId.trim() : null
+          if (serverBootId && this.lastServerBootId && serverBootId !== this.lastServerBootId) {
+            this.lastAckSeq = 0
+          }
+          if (serverBootId) this.lastServerBootId = serverBootId
+          if (Array.isArray(frame.capabilities)) {
+            this.negotiatedCapabilities = negotiateProtocolCapabilities(frame.capabilities)
+          }
           if (typeof frame.seq === 'number') {
             // 服务端下发 ack(seq: 0) 表示重启或日志溢出后的游标重置，必须清零避免后续重连永远传旧高位游标导致丢帧
             if (frame.seq === 0) this.lastAckSeq = 0
             else if (frame.seq > this.lastAckSeq) this.lastAckSeq = frame.seq
           }
           return
+        }
         case 'task': {
-          const task = (frame as { task?: unknown }).task as
-            | { id?: unknown; spec?: { workUnitId?: unknown; repo?: { workspacePath?: unknown } } }
-            | undefined
-          if (
-            !task ||
-            typeof task !== 'object' ||
-            typeof task.id !== 'string' ||
-            !task.id.trim() ||
-            !task.spec ||
-            typeof task.spec !== 'object' ||
-            typeof task.spec.workUnitId !== 'string' ||
-            !task.spec.repo ||
-            typeof task.spec.repo !== 'object' ||
-            typeof task.spec.repo.workspacePath !== 'string'
-          ) {
-            this.deps.logger.warn('[Cloud Device] dropped malformed task frame')
-            return
-          }
           ackIfSequenced()
-          this.running.add(task.id)
-          void this.runner.start(task.id, task.spec as CloudTaskSpec).catch((error) => {
+          this.running.add(frame.task.id)
+          void this.runner.start(frame.task.id, frame.task.spec as CloudTaskSpec).catch((error) => {
             this.deps.logger.error('[Cloud Device] task start failed:', error)
           })
           return
         }
         case 'task_cancel': {
-          if (typeof frame.taskId !== 'string' || !frame.taskId.trim()) {
-            this.deps.logger.warn('[Cloud Device] dropped malformed task_cancel frame')
-            return
-          }
           ackIfSequenced()
           this.running.delete(frame.taskId)
           const reason = typeof frame.reason === 'string' ? frame.reason : undefined
@@ -694,14 +706,6 @@ export class DeviceAgent {
           return
         }
         case 'task_answer': {
-          if (
-            typeof frame.taskId !== 'string' ||
-            !frame.taskId.trim() ||
-            typeof frame.text !== 'string'
-          ) {
-            this.deps.logger.warn('[Cloud Device] dropped malformed task_answer frame')
-            return
-          }
           ackIfSequenced()
           const questionId = typeof frame.questionId === 'string' ? frame.questionId : undefined
           void this.runner.answer(frame.taskId, frame.text, questionId).catch((error) => {
@@ -710,14 +714,6 @@ export class DeviceAgent {
           return
         }
         case 'task_message': {
-          if (
-            typeof frame.taskId !== 'string' ||
-            !frame.taskId.trim() ||
-            typeof frame.text !== 'string'
-          ) {
-            this.deps.logger.warn('[Cloud Device] dropped malformed task_message frame')
-            return
-          }
           ackIfSequenced()
           void this.runner.message(frame.taskId, frame.text).catch((error) => {
             this.deps.logger.warn('[Cloud Device] task message failed:', error)
@@ -725,10 +721,6 @@ export class DeviceAgent {
           return
         }
         case 'close_unit': {
-          if (typeof frame.unitId !== 'string' || !frame.unitId.trim()) {
-            this.deps.logger.warn('[Cloud Device] dropped malformed close_unit frame')
-            return
-          }
           ackIfSequenced()
           // F-19a：回收工作单元（先判干净再删，脏树保留）
           void this.runner.closeUnit(frame.unitId).catch((error) =>
@@ -739,11 +731,9 @@ export class DeviceAgent {
         case 'pong':
           return
         case 'error': {
-          const code = String((frame as { code?: unknown }).code ?? 'unknown')
-          const message = String((frame as { message?: unknown }).message ?? '')
-          this.deps.logger.warn(`[Cloud Device] server error ${code}: ${message}`)
-          if ((frame as { fatal?: unknown }).fatal === true) {
-            this.updateState({ status: 'error', lastError: message })
+          this.deps.logger.warn(`[Cloud Device] server error ${frame.code}: ${frame.message}`)
+          if (frame.fatal) {
+            this.updateState({ status: 'error', lastError: frame.message })
             this.durableStop = true
             this.connectEpoch += 1
             this.clearTimers()

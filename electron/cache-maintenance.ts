@@ -17,6 +17,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 export const DEFAULT_UPDATER_PENDING_MAX_AGE_MS = 7 * DAY_MS
 export const DEFAULT_TEMP_MAX_AGE_MS = 7 * DAY_MS
 export const DEFAULT_TEMP_MAX_BYTES = 100 * 1024 * 1024
+export const DEFAULT_CLOUD_ATTACHMENTS_MAX_AGE_MS = 7 * DAY_MS
+export const DEFAULT_CLOUD_ATTACHMENTS_MAX_BYTES = 200 * 1024 * 1024
 export const DEFAULT_DRAFT_MAX_AGE_MS = 30 * DAY_MS
 export const DEFAULT_TERMINAL_LOG_MAX_BYTES = 5 * 1024 * 1024
 export const DEFAULT_TERMINAL_LOG_KEEP = 3
@@ -47,6 +49,7 @@ export interface StartupMaintenanceResult {
   updater: UpdaterCleanupResult
   temp: FileCleanupResult
   drafts: FileCleanupResult
+  cloudAttachments?: FileCleanupResult
 }
 
 interface ScannedFile {
@@ -473,7 +476,59 @@ export async function rotateTerminalLogs(
 }
 
 /**
- * 启动期异步缓存维护总入口：并行执行更新缓存、临时文件与孤儿草稿清理，
+ * 清理 `{appDir}/cache/cloud-attachments/` 中过期（默认 7 天）或超出容量上限（默认 200 MiB）的桌面端云附件下载缓存。
+ */
+export async function cleanupCloudAttachmentsCache(
+  appDir: string,
+  options: { maxAgeMs?: number; maxTotalBytes?: number; now?: number } = {}
+): Promise<FileCleanupResult> {
+  const dir = path.join(appDir, 'cache', 'cloud-attachments')
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_CLOUD_ATTACHMENTS_MAX_AGE_MS
+  const maxTotalBytes = Math.max(0, options.maxTotalBytes ?? DEFAULT_CLOUD_ATTACHMENTS_MAX_BYTES)
+  const now = options.now ?? Date.now()
+  const cutoff = now - maxAgeMs
+
+  const { files, dirs } = await scanDirectoryTree(dir)
+  let removedFiles = 0
+  let freedBytes = 0
+  const remaining: ScannedFile[] = []
+
+  for (const file of files) {
+    if (file.mtimeMs < cutoff) {
+      try {
+        await fsp.unlink(file.fullPath)
+        removedFiles += 1
+        freedBytes += file.size
+      } catch {
+        remaining.push(file)
+      }
+    } else {
+      remaining.push(file)
+    }
+  }
+
+  let totalBytes = remaining.reduce((sum, file) => sum + file.size, 0)
+  if (totalBytes > maxTotalBytes) {
+    remaining.sort((a, b) => a.mtimeMs - b.mtimeMs || a.fullPath.localeCompare(b.fullPath))
+    for (const file of remaining) {
+      if (totalBytes <= maxTotalBytes) break
+      try {
+        await fsp.unlink(file.fullPath)
+        removedFiles += 1
+        freedBytes += file.size
+        totalBytes -= file.size
+      } catch {
+        // ignore busy files
+      }
+    }
+  }
+
+  await removeEmptyDirsBottomUp(dirs)
+  return { removedFiles, freedBytes }
+}
+
+/**
+ * 启动期异步缓存维护总入口：并行执行更新缓存、临时文件、孤儿草稿与云端附件缓存清理，
  * 单项失败不影响其余项目，绝不向调用方抛错。
  */
 export async function runStartupCacheMaintenance(
@@ -491,7 +546,7 @@ export async function runStartupCacheMaintenance(
   }
   const emptyFiles: FileCleanupResult = { removedFiles: 0, freedBytes: 0 }
 
-  const [updater, temp, drafts] = await Promise.all([
+  const [updater, temp, drafts, cloudAttachments] = await Promise.all([
     cleanupInstalledUpdaterCache(appDir, { now }).catch((error) => {
       logger.warn('[CacheMaintenance] Updater cache cleanup failed:', error)
       return emptyUpdater
@@ -504,16 +559,22 @@ export async function runStartupCacheMaintenance(
       logger.warn('[CacheMaintenance] Orphan drafts cleanup failed:', error)
       return emptyFiles
     }),
+    cleanupCloudAttachmentsCache(appDir, { now }).catch((error) => {
+      logger.warn('[CacheMaintenance] Cloud attachments cache cleanup failed:', error)
+      return emptyFiles
+    }),
   ])
 
-  const totalRemoved = updater.removedFiles + temp.removedFiles + drafts.removedFiles
-  const totalFreed = updater.freedBytes + temp.freedBytes + drafts.freedBytes
+  const totalRemoved =
+    updater.removedFiles + temp.removedFiles + drafts.removedFiles + cloudAttachments.removedFiles
+  const totalFreed =
+    updater.freedBytes + temp.freedBytes + drafts.freedBytes + cloudAttachments.freedBytes
   if (totalRemoved > 0 || updater.removedPending || updater.clearedFlag) {
     logger.log(
       `[CacheMaintenance] Cleaned ${totalRemoved} file(s), freed ${totalFreed} bytes ` +
-        `(updaterPending=${updater.removedPending}, temp=${temp.removedFiles}, drafts=${drafts.removedFiles})`
+        `(updaterPending=${updater.removedPending}, temp=${temp.removedFiles}, drafts=${drafts.removedFiles}, cloudAttachments=${cloudAttachments.removedFiles})`
     )
   }
 
-  return { updater, temp, drafts }
+  return { updater, temp, drafts, cloudAttachments }
 }

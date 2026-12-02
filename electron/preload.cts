@@ -159,6 +159,9 @@ const electronAPI: ElectronAPIContract = {
     tags?: string[]
     pinned?: boolean
     roleId?: string | null
+    eventAt?: number | null
+    expiresAt?: number | null
+    salience?: number
   }) => invoke('cloud:addMemory', input),
   cloudUpdateMemory: (input: {
     id: string
@@ -167,6 +170,9 @@ const electronAPI: ElectronAPIContract = {
     tags?: string[]
     pinned?: boolean
     roleId?: string | null
+    eventAt?: number | null
+    expiresAt?: number | null
+    salience?: number
   }) => invoke('cloud:updateMemory', input),
   cloudDeleteMemory: (id: string) => invoke('cloud:deleteMemory', id),
   cloudSaveDoc: (input: { name: CloudDocNameContract; content: string; roleId?: string }) =>
@@ -200,8 +206,9 @@ const electronAPI: ElectronAPIContract = {
   cloudAttachmentsUpload: (input: CloudAttachmentUploadInputContract) =>
     invoke('cloud:attachments:upload', input),
   cloudAttachmentsDelete: (id: string) => invoke('cloud:attachments:delete', id),
-  cloudAttachmentsOpen: (input: { id: string; filename?: string }) =>
+  cloudAttachmentsOpen: (input: { id: string; filename?: string; allowDangerous?: boolean }) =>
     invoke('cloud:attachments:open', input),
+  cloudAttachmentsReveal: (filePath: string) => invoke('cloud:attachments:reveal', filePath),
   cloudAttachmentsThumbnail: (id: string) => invoke('cloud:attachments:thumbnail', id),
   cloudKnowledgeList: () => invoke('cloud:knowledge:list'),
   cloudKnowledgeRead: (id: string) => invoke('cloud:knowledge:read', id),
@@ -272,6 +279,7 @@ const electronAPI: ElectronAPIContract = {
     invoke('cloud:roles:diary:delete', input),
   cloudRolesProactiveLogs: (roleId: string, limit?: number) =>
     invoke('cloud:roles:proactiveLogs', roleId, limit),
+  cloudRolesProactiveCheck: (roleId: string) => invoke('cloud:roles:proactiveCheck', roleId),
   cloudEmbeddingGet: () => invoke('cloud:embedding:get'),
   cloudEmbeddingSave: (input: CloudEmbeddingSaveInputContract) =>
     invoke('cloud:embedding:save', input),
@@ -279,7 +287,8 @@ const electronAPI: ElectronAPIContract = {
   cloudEmbeddingUnload: () => invoke('cloud:embedding:unload'),
   cloudVoiceGet: () => invoke('cloud:voice:get'),
   cloudVoiceSave: (input: CloudVoiceSaveInputContract) => invoke('cloud:voice:save', input),
-  cloudVoiceTranscribe: (attachmentId: string) => invoke('cloud:voice:transcribe', attachmentId),
+  cloudVoiceTranscribe: (attachmentId: string, force?: boolean) =>
+    invoke('cloud:voice:transcribe', attachmentId, force),
   cloudVoiceTts: (input: { text: string; roleId?: string; voiceId?: string; speed?: number }) =>
     invoke('cloud:voice:tts', input),
   cloudAttachmentsAudioUrl: (id: string) => invoke('cloud:attachments:audioUrl', id),

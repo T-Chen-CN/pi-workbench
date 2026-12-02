@@ -214,6 +214,7 @@ export function classifyAttentionPath(filePath: string): string | undefined {
   if (LOCKFILE_NAMES.has(base)) return 'lockfile'
   if (
     lower.startsWith('.github/workflows/') ||
+    lower.startsWith('.github/actions/') ||
     lower.startsWith('.circleci/') ||
     lower.startsWith('.buildkite/') ||
     lower === '.gitlab-ci.yml' ||
@@ -226,6 +227,7 @@ export function classifyAttentionPath(filePath: string): string | undefined {
     lower.startsWith('.husky/') ||
     lower.startsWith('.githooks/') ||
     lower.startsWith('.git/hooks/') ||
+    base === '.gitmodules' ||
     GIT_HOOK_CONFIG_NAMES.has(base)
   ) {
     return 'git-hook'
@@ -234,6 +236,11 @@ export function classifyAttentionPath(filePath: string): string | undefined {
     RELEASE_CONFIG_NAMES.has(base) ||
     base.startsWith('dockerfile.') ||
     base.startsWith('docker-compose.') ||
+    base === 'docker-compose.yml' ||
+    base === 'docker-compose.yaml' ||
+    base === 'wrangler.toml' ||
+    base === 'wrangler.jsonc' ||
+    base === 'vercel.json' ||
     lower.startsWith('build/installer.') ||
     lower.startsWith('scripts/release')
   ) {
@@ -242,12 +249,18 @@ export function classifyAttentionPath(filePath: string): string | undefined {
   return undefined
 }
 
-/** 给改动清单逐条补上 `attention`（已有原因时保留） */
-export function annotateChangedFiles(files: CloudChangedFile[]): CloudChangedFile[] {
-  return files.map((file) => {
+/** 给改动清单逐条补上 `attention`（已有原因时保留）；超过上限时优先保留带 attention 标记的敏感改动 */
+export function annotateChangedFiles(files: CloudChangedFile[], limit?: number): CloudChangedFile[] {
+  const annotated: CloudChangedFile[] = files.map((file) => {
     const attention = file.attention ?? classifyAttentionPath(file.path)
     return attention ? { ...file, attention } : { path: file.path, kind: file.kind }
   })
+  if (typeof limit === 'number' && limit > 0 && annotated.length > limit) {
+    const important = annotated.filter((f) => Boolean(f.attention))
+    const normal = annotated.filter((f) => !f.attention)
+    return [...important, ...normal].slice(0, limit)
+  }
+  return annotated
 }
 
 interface SecretRule {
@@ -268,6 +281,9 @@ const SECRET_RULES: readonly SecretRule[] = [
   { kind: 'pi-cloud-token', pattern: /\bpk_[A-Za-z0-9_-]{32,}\b/ },
   { kind: 'github-token', pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b/ },
   { kind: 'github-token', pattern: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
+  { kind: 'gitlab-token', pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/ },
+  { kind: 'huggingface-token', pattern: /\bhf_[A-Za-z0-9]{30,}\b/ },
+  { kind: 'sendgrid-key', pattern: /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/ },
   { kind: 'slack-token', pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
   { kind: 'google-api-key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { kind: 'stripe-key', pattern: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/ },
@@ -529,12 +545,16 @@ function streamGitLines(
         pending += decoder.write(slice)
       }
 
-      let nlIdx = pending.indexOf('\n')
+      let start = 0
+      let nlIdx = pending.indexOf('\n', start)
       while (nlIdx !== -1) {
-        const line = pending.slice(0, nlIdx)
-        pending = pending.slice(nlIdx + 1)
+        const line = pending.slice(start, nlIdx)
+        start = nlIdx + 1
         if (!emitLine(line)) return
-        nlIdx = pending.indexOf('\n')
+        nlIdx = pending.indexOf('\n', start)
+      }
+      if (start > 0) {
+        pending = pending.slice(start)
       }
 
       while (pending.length > MAX_STREAM_LINE_CHARS) {
@@ -574,6 +594,88 @@ function streamGitLines(
         return
       }
       finish(stoppedEarly || code === 0)
+    })
+  })
+}
+
+/** 运行 git 子进程收集原始字节流（用于 `-z` NUL 分隔输出或短字符串查询） */
+function runGitBuffer(
+  cwd: string,
+  args: string[],
+  maxBytes = 4 * 1024 * 1024,
+  timeoutMs = GIT_TIMEOUT_MS
+): Promise<{ ok: boolean; stdout: Buffer }> {
+  return new Promise((resolve) => {
+    let settled = false
+    let timedOut = false
+    let overflowed = false
+    let bytesRead = 0
+    const chunks: Buffer[] = []
+
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ ok, stdout: ok ? Buffer.concat(chunks) : Buffer.alloc(0) })
+    }
+
+    let child
+    try {
+      child = spawn('git', ['-C', cwd, ...args], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: sanitizeTerminalEnv(process.env),
+      })
+    } catch {
+      resolve({ ok: false, stdout: Buffer.alloc(0) })
+      return
+    }
+
+    const stopChild = () => {
+      try {
+        child.stdout?.destroy()
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy()
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      stopChild()
+      finish(false)
+    }, timeoutMs)
+    timer.unref?.()
+
+    child.stderr?.resume()
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled || overflowed) return
+      bytesRead += chunk.length
+      if (bytesRead > maxBytes) {
+        overflowed = true
+        stopChild()
+        finish(false)
+        return
+      }
+      chunks.push(chunk)
+    })
+
+    child.on('error', () => finish(false))
+    child.on('close', (code) => {
+      if (timedOut || overflowed) {
+        finish(false)
+        return
+      }
+      finish(code === 0)
     })
   })
 }
@@ -723,6 +825,15 @@ export function scanDiffForSecrets(diffText: string): CloudSecretHit[] {
   return hits
 }
 
+const SAFE_DIFF_BASE_FLAGS = [
+  'diff',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+] as const
+
 /**
  * 扫描工单工作树里的全部新增改动（已提交 + 已暂存 + 未暂存 + 未跟踪新文件）。
  * 流式读取 git diff 并在达到字节上限或命中上限时主动终止子进程，绝不因超大 diff 静默丢失命中。
@@ -756,34 +867,19 @@ export async function scanWorktreeSecrets(
   }
 
   // 1. 相对 base 的全部 diff（含已提交 + 工作区修改）；禁用外部 diff/textconv 防止仓库配置执行任意命令；
+  // 强制 --src-prefix=a/ --dst-prefix=b/ 防止用户 diff.noprefix=true 破坏头解析；
   // 没有 base 时退回 HEAD（已含暂存与未暂存），仅当 HEAD 不可用（unborn 分支）时再退回暂存/工作区 diff
   let diffResolved = false
   if (isSafeGitRef(base)) {
-    diffResolved = await scanGitDiff([
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '-U0',
-      base.trim(),
-      '--',
-    ])
+    diffResolved = await scanGitDiff([...SAFE_DIFF_BASE_FLAGS, '-U0', base.trim(), '--'])
   }
   if (!diffResolved) {
-    diffResolved = await scanGitDiff([
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '-U0',
-      'HEAD',
-      '--',
-    ])
+    diffResolved = await scanGitDiff([...SAFE_DIFF_BASE_FLAGS, '-U0', 'HEAD', '--'])
   }
   if (!diffResolved) {
     for (const args of [
-      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', '--cached', '--'],
-      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', '--'],
+      [...SAFE_DIFF_BASE_FLAGS, '-U0', '--cached', '--'],
+      [...SAFE_DIFF_BASE_FLAGS, '-U0', '--'],
     ]) {
       if (hits.length >= MAX_SECRET_HITS) break
       await scanGitDiff(args)
@@ -1014,6 +1110,11 @@ function createDiffSanitizer(limitBytes?: number) {
       return
     }
     if (skippingFile) return
+    if (keptBytes >= keepWindowBytes) {
+      // 超出展示窗口后不再执行逐行正则脱敏，仅统计剩余字节规模以控制超大 diff CPU 消耗
+      appendSanitized(line)
+      return
+    }
     if (!redactState.inHunk && (line.startsWith('Binary files ') || line === 'GIT binary patch')) {
       appendSanitized(line)
       skippingFile = true
@@ -1116,32 +1217,16 @@ export async function collectTaskDiff(
 
   let diffResolved = false
   if (isSafeGitRef(base)) {
-    diffResolved = await streamDiff([
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '-U3',
-      base.trim(),
-      '--',
-    ])
+    diffResolved = await streamDiff([...SAFE_DIFF_BASE_FLAGS, '-U3', base.trim(), '--'])
   }
   if (!diffResolved) {
     // `git diff HEAD` 已包含相对 HEAD 的已暂存 + 未暂存改动，成功后绝不能再追加 `git diff` 否则重复
-    diffResolved = await streamDiff([
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      '-U3',
-      'HEAD',
-      '--',
-    ])
+    diffResolved = await streamDiff([...SAFE_DIFF_BASE_FLAGS, '-U3', 'HEAD', '--'])
   }
   if (!diffResolved) {
     for (const args of [
-      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--cached', '--'],
-      ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--'],
+      [...SAFE_DIFF_BASE_FLAGS, '-U3', '--cached', '--'],
+      [...SAFE_DIFF_BASE_FLAGS, '-U3', '--'],
     ]) {
       await streamDiff(args)
     }
@@ -1196,4 +1281,213 @@ export async function collectTaskDiff(
   }
 
   return sanitizer.finalize(streamTruncated)
+}
+
+/** 解析 `git status --porcelain=v1 -z -uall` NUL 分隔输出 */
+function parsePorcelainZ(buf: Buffer): {
+  changed: CloudChangedFile[]
+  untracked: string[]
+} {
+  const changed: CloudChangedFile[] = []
+  const untracked: string[] = []
+  if (buf.length === 0) return { changed, untracked }
+  const parts = buf.toString('utf8').split('\0')
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i]
+    if (!entry || entry.length < 4) continue
+    const status = entry.slice(0, 2)
+    const filePath = normalizePosix(entry.slice(3))
+    // porcelain -z 中 R/C 条目后面紧跟一条原路径，必须跳过以免被当成下一条记录
+    if (status.includes('R') || status.includes('C')) {
+      i += 1
+    }
+    if (!filePath) continue
+    const trimmedStatus = status.trim()
+    const kind: CloudChangedFile['kind'] =
+      trimmedStatus === '??' || status.includes('A')
+        ? 'added'
+        : status.includes('D')
+          ? 'deleted'
+          : status.includes('R')
+            ? 'renamed'
+            : 'modified'
+    changed.push({ path: filePath, kind })
+    if (trimmedStatus === '??' && untracked.length < MAX_UNTRACKED_FILES) {
+      untracked.push(filePath)
+    }
+  }
+  return { changed, untracked }
+}
+
+/** 解析 `git diff --name-status -z <base>...HEAD` NUL 分隔输出 */
+function parseDiffNameStatusZ(buf: Buffer): CloudChangedFile[] {
+  if (buf.length === 0) return []
+  const parts = buf.toString('utf8').split('\0')
+  const result: CloudChangedFile[] = []
+  for (let i = 0; i < parts.length; i += 1) {
+    const code = parts[i]
+    if (!code) continue
+    const isRenameOrCopy = code.startsWith('R') || code.startsWith('C')
+    const rawPath = isRenameOrCopy ? parts[i + 2] : parts[i + 1]
+    i += isRenameOrCopy ? 2 : 1
+    if (!rawPath) continue
+    const filePath = normalizePosix(rawPath)
+    if (!filePath) continue
+    const kind: CloudChangedFile['kind'] =
+      code.startsWith('A') || code.startsWith('C')
+        ? 'added'
+        : code.startsWith('D')
+          ? 'deleted'
+          : code.startsWith('R')
+            ? 'renamed'
+            : 'modified'
+    result.push({ path: filePath, kind })
+  }
+  return result
+}
+
+export interface TaskCompletionReport {
+  changedFiles: CloudChangedFile[]
+  worktreeClean: boolean
+  secretHits: CloudSecretHit[]
+  diff: NonNullable<CloudTaskResult['diff']> | undefined
+  commit: string
+  branch: string
+}
+
+/**
+ * 合并采集工单完成态所需的所有 git 元数据：
+ * 单次并行 status(-z) + rev-parse + committed name-status + 单次流式 git diff（同流送入密钥扫描器与脱敏摘要器）
+ * + 单次未跟踪文件扫描，避免完成态串行起 8 个 git 子进程并确保按风险优先级裁剪改动清单。
+ */
+export async function collectTaskCompletionReport(
+  base: string | undefined,
+  worktreePath: string,
+  knownChanged: readonly CloudChangedFile[],
+  diffLimitBytes?: number,
+  options?: { maxRawBytes?: number }
+): Promise<TaskCompletionReport> {
+  const maxRawBytes = options?.maxRawBytes ?? DEFAULT_GIT_STREAM_MAX_BYTES
+  const hits: CloudSecretHit[] = []
+  const seenHits = new Set<string>()
+  const sanitizer = createDiffSanitizer(diffLimitBytes)
+  let streamTruncated = false
+
+  const pushHits = (incoming: CloudSecretHit[]) => {
+    for (const hit of incoming) {
+      if (hits.length >= MAX_SECRET_HITS) return
+      const key = `${hit.path}:${hit.line}:${hit.kind}`
+      if (seenHits.has(key)) continue
+      seenHits.add(key)
+      hits.push(hit)
+    }
+  }
+
+  const streamDiffCombined = async (args: string[]): Promise<boolean> => {
+    sanitizer.resetFileState()
+    const scanner = createDiffSecretScanner(hits, seenHits)
+    let scannerActive = hits.length < MAX_SECRET_HITS
+    const res = await streamGitLines(worktreePath, args, {
+      maxBytes: maxRawBytes,
+      onLine: (line) => {
+        if (scannerActive) {
+          scannerActive = scanner.feedLine(line)
+        }
+        sanitizer.pushRawLine(line)
+      },
+    })
+    if (res.truncated) streamTruncated = true
+    return res.ok
+  }
+
+  const [statusRes, revRes, branchRes, committedRes] = await Promise.all([
+    runGitBuffer(worktreePath, ['status', '--porcelain=v1', '-z', '-uall']),
+    runGitBuffer(worktreePath, ['rev-parse', '--short', 'HEAD'], 64 * 1024),
+    runGitBuffer(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD'], 64 * 1024),
+    isSafeGitRef(base)
+      ? runGitBuffer(worktreePath, ['diff', '--name-status', '-z', `${base.trim()}...HEAD`])
+      : Promise.resolve({ ok: false, stdout: Buffer.alloc(0) }),
+    (async () => {
+      let resolved = false
+      if (isSafeGitRef(base)) {
+        resolved = await streamDiffCombined([...SAFE_DIFF_BASE_FLAGS, '-U3', base.trim(), '--'])
+      }
+      if (!resolved) {
+        resolved = await streamDiffCombined([...SAFE_DIFF_BASE_FLAGS, '-U3', 'HEAD', '--'])
+      }
+      if (!resolved) {
+        for (const args of [
+          [...SAFE_DIFF_BASE_FLAGS, '-U3', '--cached', '--'],
+          [...SAFE_DIFF_BASE_FLAGS, '-U3', '--'],
+        ]) {
+          await streamDiffCombined(args)
+        }
+      }
+    })(),
+  ])
+
+  const parsedStatus = statusRes.ok
+    ? parsePorcelainZ(statusRes.stdout)
+    : { changed: [] as CloudChangedFile[], untracked: [] as string[] }
+  // git status 失败时按脏处理（fail-closed），绝不误删工作树
+  const worktreeClean = statusRes.ok ? statusRes.stdout.length === 0 : false
+
+  const files = new Map<string, CloudChangedFile>()
+  for (const file of knownChanged) {
+    const key = normalizePosix(file.path)
+    if (key) files.set(key, { ...file, path: key })
+  }
+  for (const item of parsedStatus.changed) {
+    files.set(item.path, item)
+  }
+  if (committedRes.ok) {
+    for (const item of parseDiffNameStatusZ(committedRes.stdout)) {
+      if (!files.has(item.path)) files.set(item.path, item)
+    }
+  }
+
+  // 未跟踪新文件：单次遍历同时供给密钥扫描与脱敏 diff
+  const canonicalRoot = canonicalizePath(worktreePath)
+  if (canonicalRoot && parsedStatus.untracked.length > 0) {
+    for (const relPath of parsedStatus.untracked) {
+      sanitizer.resetFileState()
+      const skipDiff = shouldSkipDiffPath(relPath)
+      if (skipDiff) {
+        sanitizer.pushRawLine(`diff --git a/${relPath} b/${relPath}`)
+      }
+      const fullPath = path.join(worktreePath, relPath)
+      try {
+        const stat = await fs.lstat(fullPath)
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_UNTRACKED_BYTES) continue
+        const canonicalFull = canonicalizePath(fullPath)
+        if (!canonicalFull || !isPathInsideRoot(canonicalRoot, canonicalFull)) continue
+        const content = await fs.readFile(canonicalFull, 'utf-8')
+        if (hits.length < MAX_SECRET_HITS) {
+          pushHits(scanTextForSecrets(relPath, content))
+        }
+        if (!skipDiff && stat.size <= MAX_UNTRACKED_DIFF_BYTES && !content.includes('\0')) {
+          const lines = content.split(/\r?\n/)
+          sanitizer.pushRawLine(`diff --git a/${relPath} b/${relPath}`)
+          sanitizer.pushRawLine('new file')
+          sanitizer.pushRawLine('--- /dev/null')
+          sanitizer.pushRawLine(`+++ b/${relPath}`)
+          sanitizer.pushRawLine(`@@ -0,0 +1,${lines.length} @@`)
+          for (const line of lines) {
+            sanitizer.pushRawLine(`+${line}`)
+          }
+        }
+      } catch {
+        // 跳过不可读或已删文件
+      }
+    }
+  }
+
+  return {
+    changedFiles: annotateChangedFiles([...files.values()], 200),
+    worktreeClean,
+    secretHits: hits,
+    diff: sanitizer.finalize(streamTruncated),
+    commit: revRes.ok ? revRes.stdout.toString('utf8').trim() : '',
+    branch: branchRes.ok ? branchRes.stdout.toString('utf8').trim() : '',
+  }
 }

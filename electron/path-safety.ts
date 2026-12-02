@@ -3,8 +3,20 @@
 import * as path from 'path'
 import { lstatSync, readlinkSync, realpathSync } from 'fs'
 
+/** 剥离 Windows 扩展长路径前缀（`\\?\C:\...` 与 `\\?\UNC\...`），避免绕过同根路径比较 */
+export function stripWindowsLongPrefix(value: string): string {
+  if (/^\\\\\?\\unc\\/i.test(value)) {
+    return `\\\\${value.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-z]:/i.test(value) || (process.platform === 'win32' && value.startsWith('\\\\?\\'))) {
+    return value.slice(4)
+  }
+  return value
+}
+
 export function normalizeForComparison(value: string): string {
-  return process.platform === 'win32' ? value.toLowerCase() : value
+  const stripped = stripWindowsLongPrefix(value)
+  return process.platform === 'win32' ? stripped.toLowerCase() : stripped
 }
 
 /**
@@ -17,13 +29,13 @@ export function normalizeForComparison(value: string): string {
 export function canonicalizePath(targetPath: string): string | null {
   if (typeof targetPath !== 'string' || !targetPath) return null
 
-  let current = path.resolve(targetPath)
+  let current = path.resolve(stripWindowsLongPrefix(targetPath))
   const missingSegments: string[] = []
   let symlinkHops = 0
 
   for (let depth = 0; depth < 64; depth++) {
     try {
-      const resolved = realpathSync.native(current)
+      const resolved = stripWindowsLongPrefix(realpathSync.native(current))
       return missingSegments.length > 0
         ? path.join(resolved, ...missingSegments.reverse())
         : resolved

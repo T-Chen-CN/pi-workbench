@@ -19,7 +19,7 @@ const CONTENT_SECURITY_POLICY = [
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: pw-file:",
-  "media-src 'self' pw-file:",
+  "media-src 'self' pw-file: blob:",
   "frame-src 'self' pw-file:",
   "worker-src 'self' blob:",
   // pdf.js 通过 XHR 从只读协议取 PDF 字节（协议只允许 GET/HEAD 且限定在受信任根内）

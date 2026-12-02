@@ -6,6 +6,7 @@
  * `content-type: application/json`，防止反向代理重定向泄密或 HTML 200 误判成功。
  */
 
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { shell } from 'electron'
@@ -50,7 +51,12 @@ import {
 } from './schemas.js'
 import { getAppDir } from '../app-paths.js'
 import { getCoordinator } from '../worktree-coordinator.js'
-import { canonicalizePath, isTrustedWorkspacePath, normalizeForComparison } from '../workspace-trust.js'
+import {
+  canonicalizePath,
+  isPathInsideRoot,
+  isTrustedWorkspacePath,
+  normalizeForComparison,
+} from '../workspace-trust.js'
 import { activeProviderConfig } from '../providers-service.js'
 import { resolveEffectiveMcpServers } from '../mcp-store.js'
 import {
@@ -60,15 +66,22 @@ import {
 import {
   clearCloudLink,
   normalizeBaseUrl,
-  readCloudClientToken,
   readCloudLink,
   readCloudToken,
   saveCloudLink,
   toLinkView,
 } from '../cloud/link-store.js'
-import { describeWorkspaces } from '../cloud/inventory.js'
+import { clearWorkspaceInventoryCache, describeWorkspaces } from '../cloud/inventory.js'
 import { DeviceAgent, type DeviceLinkState } from '../cloud/device-agent.js'
 import { CloudClientBridge, type CloudClientState } from '../cloud/client-link.js'
+import {
+  MAX_ATTACHMENT_OPEN_BYTES,
+  MAX_ATTACHMENT_THUMB_BYTES,
+  createCloudHttpProxy,
+  detectHighRiskAttachmentExt,
+  extractInspectableTextPreview,
+  isJsonContentType,
+} from './cloud-http.js'
 
 export interface CloudIpcContext {
   logger: {
@@ -104,11 +117,6 @@ const CLIENT_FRAME_TYPES = new Set([
   'ack',
   'ping',
 ])
-
-function isJsonContentType(response: Response): boolean {
-  const ct = response.headers?.get?.('content-type') ?? ''
-  return ct.toLowerCase().includes('application/json')
-}
 
 function ensureClientBridge(context: CloudIpcContext): CloudClientBridge {
   if (clientBridge) return clientBridge
@@ -163,8 +171,13 @@ async function ensureAgent(context: CloudIpcContext): Promise<DeviceAgent> {
       const coordinator = await getCoordinator(repoPath)
       if (!coordinator) return null
       return {
-        bind: (sessionId: string, target: string, base?: string) =>
-          coordinator.bind(sessionId, target, base),
+        bind: (
+          sessionId: string,
+          target: string,
+          base?: string,
+          activeSessionId?: string | null,
+          options?: { skipDepsInstall?: boolean }
+        ) => coordinator.bind(sessionId, target, base, activeSessionId, options),
         getSessionBinding: (sessionId: string) => coordinator.getSessionBinding(sessionId),
         hasBinding: (sessionId: string) => coordinator.hasBinding(sessionId),
         release: (sessionId: string) => coordinator.release(sessionId),
@@ -213,55 +226,15 @@ export async function shutdownCloudDeviceAgent(): Promise<void> {
 }
 
 export function registerCloudIpc(context: CloudIpcContext): void {
-  const cloudRequest = async (
-    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
-    apiPath: string,
-    body?: unknown,
-    timeoutMs = 25_000
-  ): Promise<
-    { ok: true; data: Record<string, unknown> } | { ok: false; error: string; status?: number }
-  > => {
-    const link = readCloudLink()
-    if (!link) return { ok: false, error: 'This device is not paired' }
-    const baseUrl = normalizeBaseUrl(link.baseUrl)
-    if (!baseUrl) return { ok: false, error: 'Invalid cloud base URL; pair again.' }
-    const token = readCloudClientToken(link)
-    if (!token) return { ok: false, error: 'Saved token cannot be decrypted; pair again.' }
-    try {
-      const response = await fetch(`${baseUrl}${apiPath}`, {
-        method,
-        redirect: 'error',
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      if (!response.ok) {
-        const errPayload = isJsonContentType(response)
-          ? ((await response.json().catch(() => ({}))) as Record<string, unknown>)
-          : {}
-        return {
-          ok: false,
-          status: response.status,
-          error: String(errPayload.error ?? `HTTP ${response.status}`),
-        }
-      }
-      if (response.status === 204) return { ok: true, data: {} }
-      if (!isJsonContentType(response)) {
-        const ct = response.headers?.get?.('content-type') || 'unknown'
-        return { ok: false, error: `Unexpected cloud response content-type: ${ct}` }
-      }
-      const parsed = (await response.json().catch(() => null)) as unknown
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { ok: false, error: 'Invalid JSON response from cloud' }
-      }
-      return { ok: true, data: parsed as Record<string, unknown> }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
-  }
+  const {
+    cloudRequest,
+    cloudBinaryUpload,
+    fetchCloudAttachmentBinary,
+    getAttachmentThumb,
+    setAttachmentThumb,
+    deleteAttachmentThumb,
+    clearAttachmentThumbCache,
+  } = createCloudHttpProxy()
 
   handleTypedIpc('cloud:linkStatus', async () => {
     const link = readCloudLink()
@@ -375,6 +348,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
         token: payload.token,
         ...(payload.clientToken ? { clientToken: payload.clientToken } : {}),
       })
+      clearAttachmentThumbCache()
       // 重新配对时先停掉旧实例并清空句柄，避免旧 WS 泄漏或旧执行器向新云端继续回传事件
       if (deviceAgent) {
         const previous = deviceAgent
@@ -399,6 +373,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
   handleTypedIpc('cloud:unlink', async () => {
     clientBridge?.close()
     clientBridge = null
+    clearAttachmentThumbCache()
     const link = readCloudLink()
     const agent = deviceAgent
     // 必须置空并无条件停止 deviceAgent：即使磁盘凭据已损毁也不能留下仍在运行的旧执行器或 WS
@@ -440,6 +415,8 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   handleTypedIpc('cloud:refreshWorkspaces', async () => {
     if (!deviceAgent) return { success: false, error: 'Not linked' }
+    // 先清 10s 盘点缓存，refreshWorkspaces() 触发单次 git 扫描并回填缓存，随后 describeWorkspaces() 直接命中缓存不再重复起 git
+    clearWorkspaceInventoryCache()
     await deviceAgent.refreshWorkspaces()
     return { success: true, workspaces: await describeWorkspaces(context.listWorkspacePaths()) }
   })
@@ -592,6 +569,9 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     if (input.tags !== undefined) payload.tags = input.tags
     if (input.pinned !== undefined) payload.pinned = input.pinned
     if (input.roleId !== undefined) payload.roleId = input.roleId
+    if (input.eventAt !== undefined) payload.eventAt = input.eventAt
+    if (input.expiresAt !== undefined) payload.expiresAt = input.expiresAt
+    if (input.salience !== undefined) payload.salience = input.salience
     const res = await cloudRequest('PATCH', `/v1/memories/${encodeURIComponent(id)}`, payload)
     if (!res.ok) return { success: false, error: res.error }
     return { success: true, memory: res.data.memory as CloudMemoryItemContract | undefined }
@@ -799,14 +779,20 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       const parsedId = parseIpcInput(cloudSkillIdInputSchema, input.skillId)
       if (!parsedId.ok) return { success: false, error: parsedId.error }
     }
-    const res = await cloudRequest(
-      'POST',
-      '/v1/skills/import',
-      {
-        base64: typeof input?.base64 === 'string' ? input.base64 : '',
-        ...(input?.skillId ? { skillId: input.skillId.trim() } : {}),
-        overwrite: input?.overwrite === true,
-      },
+    const rawBase64 = typeof input?.base64 === 'string' ? input.base64.trim() : ''
+    const cleanedBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '')
+    const zipBytes = Buffer.from(cleanedBase64, 'base64')
+    if (zipBytes.length === 0) {
+      return { success: false, conflict: false, error: 'ZIP payload is empty' }
+    }
+    const params = new URLSearchParams()
+    if (input?.skillId?.trim()) params.set('skillId', input.skillId.trim())
+    if (input?.overwrite === true) params.set('overwrite', '1')
+    const qs = params.toString()
+    const res = await cloudBinaryUpload(
+      `/v1/skills/import${qs ? `?${qs}` : ''}`,
+      zipBytes,
+      { 'content-type': 'application/zip' },
       30_000
     )
     if (!res.ok) {
@@ -974,56 +960,20 @@ export function registerCloudIpc(context: CloudIpcContext): void {
 
   // ------------------------------ 多模态附件与个人知识库代理（Personal Agent M3） ------------------------------
 
-  const attachmentThumbCache = new Map<string, string>()
-  const MAX_ATTACHMENT_OPEN_BYTES = 16 * 1024 * 1024
-  const MAX_ATTACHMENT_THUMB_BYTES = 5 * 1024 * 1024
-
-  const fetchCloudAttachmentBinary = async (
-    id: string,
-    maxBytes: number
-  ): Promise<{ ok: true; bytes: Buffer; contentType: string } | { ok: false; error: string }> => {
-    const link = readCloudLink()
-    if (!link) return { ok: false, error: 'This device is not paired' }
-    const baseUrl = normalizeBaseUrl(link.baseUrl)
-    if (!baseUrl) return { ok: false, error: 'Invalid cloud base URL' }
-    const token = readCloudClientToken(link)
-    if (!token) {
-      return {
-        ok: false,
-        error: 'Cloud control credential missing or outdated; unpair and pair again.',
-      }
-    }
-    try {
-      const response = await fetch(`${baseUrl}/v1/attachments/${encodeURIComponent(id)}`, {
-        method: 'GET',
-        redirect: 'error',
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(20_000),
-      })
-      if (!response.ok) {
-        return { ok: false, error: `HTTP ${response.status}` }
-      }
-      const contentLength = Number(response.headers?.get?.('content-length') ?? 0)
-      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-        return { ok: false, error: 'Attachment exceeds maximum allowed download size' }
-      }
-      const bytes = Buffer.from(await response.arrayBuffer())
-      if (bytes.length === 0) return { ok: false, error: 'Attachment file is empty' }
-      if (bytes.length > maxBytes) {
-        return { ok: false, error: 'Attachment exceeds maximum allowed download size' }
-      }
-      const contentType = String(response.headers?.get?.('content-type') ?? '')
-        .split(';')[0]
-        .trim()
-        .toLowerCase()
-      return { ok: true, bytes, contentType }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
-  }
-
   handleTypedIpc('cloud:attachments:upload', async (_event, input) => {
-    const res = await cloudRequest('POST', '/v1/attachments', input ?? {}, 30_000)
+    const rawBase64 = typeof input?.contentBase64 === 'string' ? input.contentBase64.trim() : ''
+    const bytes = Buffer.from(rawBase64, 'base64')
+    if (bytes.length === 0) return { success: false, error: 'Attachment payload is empty' }
+    const headers: Record<string, string> = {
+      'x-filename': encodeURIComponent(String(input?.filename ?? 'attachment')),
+    }
+    if (typeof input?.mimeType === 'string' && input.mimeType.trim()) {
+      headers['x-mime-type'] = encodeURIComponent(input.mimeType.trim())
+    }
+    if (typeof input?.roleId === 'string' && input.roleId.trim()) {
+      headers['x-role-id'] = encodeURIComponent(input.roleId.trim())
+    }
+    const res = await cloudBinaryUpload('/v1/attachments', bytes, headers, 30_000)
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
@@ -1034,13 +984,13 @@ export function registerCloudIpc(context: CloudIpcContext): void {
   handleTypedIpc('cloud:attachments:delete', async (_event, id) => {
     const clean = String(id ?? '').trim()
     if (!clean) return { success: false, error: 'id is required' }
-    attachmentThumbCache.delete(clean)
+    deleteAttachmentThumb(clean)
     const res = await cloudRequest('DELETE', `/v1/attachments/${encodeURIComponent(clean)}`)
     if (!res.ok) return { success: false, error: res.error }
     return { success: true }
   })
 
-  /** 带 clientToken 代理下载附件至 `{appDir}/cache/cloud-attachments/` 并用系统默认应用打开（避免系统浏览器 401） */
+  /** 带 clientToken 代理下载附件至 `{appDir}/cache/cloud-attachments/`；高危可执行/脚本默认拦截并交由用户/Agent 复核 */
   handleTypedIpc('cloud:attachments:open', async (_event, input) => {
     const cleanId = String(input?.id ?? '').trim()
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
@@ -1054,9 +1004,35 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     await fs.mkdir(cacheDir, { recursive: true })
     const filePath = path.join(cacheDir, `${cleanId}-${safeName}`)
     await fs.writeFile(filePath, fetched.bytes)
+    const riskExt = detectHighRiskAttachmentExt(safeName)
+    if (riskExt && input?.allowDangerous !== true) {
+      const sha256 = createHash('sha256').update(fetched.bytes).digest('hex')
+      const inspectableText = extractInspectableTextPreview(fetched.bytes)
+      return {
+        success: true,
+        blocked: true,
+        riskReason: `Executable or script file (${riskExt})`,
+        path: filePath,
+        filename: safeName,
+        sizeBytes: fetched.bytes.length,
+        sha256,
+        ...(inspectableText !== undefined ? { inspectableText } : {}),
+      }
+    }
     const openError = await shell.openPath(filePath)
     if (openError) return { success: false, error: openError }
     return { success: true, path: filePath }
+  })
+
+  /** 仅允许在 `{appDir}/cache/cloud-attachments/` 内定位文件，防止渲染层探测系统任意路径 */
+  handleTypedIpc('cloud:attachments:reveal', async (_event, targetPath) => {
+    const cacheRoot = canonicalizePath(path.join(getAppDir(), 'cache', 'cloud-attachments'))
+    const canonicalTarget = canonicalizePath(String(targetPath ?? '').trim())
+    if (!cacheRoot || !canonicalTarget || !isPathInsideRoot(cacheRoot, canonicalTarget)) {
+      return { success: false, error: 'File path is outside the cloud attachments cache' }
+    }
+    shell.showItemInFolder(canonicalTarget)
+    return { success: true }
   })
 
   /** 仅限图片附件的轻量缩略图代理（带 clientToken，返回受控 DataURL 供桌面聊天气泡/输入框预览） */
@@ -1065,7 +1041,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
       return { success: false, error: 'Invalid attachment id' }
     }
-    const cached = attachmentThumbCache.get(cleanId)
+    const cached = getAttachmentThumb(cleanId)
     if (cached) return { success: true, dataUrl: cached }
     const fetched = await fetchCloudAttachmentBinary(cleanId, MAX_ATTACHMENT_THUMB_BYTES)
     if (!fetched.ok) return { success: false, error: fetched.error }
@@ -1073,11 +1049,7 @@ export function registerCloudIpc(context: CloudIpcContext): void {
       return { success: false, error: 'Attachment is not a previewable image' }
     }
     const dataUrl = `data:${fetched.contentType};base64,${fetched.bytes.toString('base64')}`
-    attachmentThumbCache.set(cleanId, dataUrl)
-    if (attachmentThumbCache.size > 40) {
-      const oldestKey = attachmentThumbCache.keys().next().value
-      if (oldestKey) attachmentThumbCache.delete(oldestKey)
-    }
+    setAttachmentThumb(cleanId, dataUrl)
     return { success: true, dataUrl }
   })
 
@@ -1144,7 +1116,22 @@ export function registerCloudIpc(context: CloudIpcContext): void {
   })
 
   handleTypedIpc('cloud:knowledge:upload', async (_event, input) => {
-    const res = await cloudRequest('POST', '/v1/knowledge', input ?? {}, 45_000)
+    const rawBase64 = typeof input?.contentBase64 === 'string' ? input.contentBase64.trim() : ''
+    const bytes = Buffer.from(rawBase64, 'base64')
+    if (bytes.length === 0) return { success: false, error: 'Knowledge file payload is empty' }
+    const headers: Record<string, string> = {
+      'x-filename': encodeURIComponent(String(input?.filename ?? 'document.txt')),
+    }
+    if (typeof input?.mimeType === 'string' && input.mimeType.trim()) {
+      headers['x-mime-type'] = encodeURIComponent(input.mimeType.trim())
+    }
+    if (typeof input?.title === 'string' && input.title.trim()) {
+      headers['x-title'] = encodeURIComponent(input.title.trim())
+    }
+    if (Array.isArray(input?.tags) && input.tags.length > 0) {
+      headers['x-tags'] = encodeURIComponent(input.tags.join(','))
+    }
+    const res = await cloudBinaryUpload('/v1/knowledge', bytes, headers, 45_000)
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,
@@ -1501,6 +1488,19 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     }
   })
 
+  handleTypedIpc('cloud:roles:proactiveCheck', async (_event, roleId) => {
+    const id = String(roleId ?? '').trim()
+    if (!id) return { success: false, error: 'roleId is required' }
+    const res = await cloudRequest(
+      'POST',
+      `/v1/roles/${encodeURIComponent(id)}/proactive-check`,
+      {},
+      60_000
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return { success: true, result: res.data.result }
+  })
+
   handleTypedIpc('cloud:embedding:get', async () => {
     const res = await cloudRequest('GET', '/v1/embedding-config')
     if (!res.ok) return { success: false, error: res.error }
@@ -1542,10 +1542,15 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     return { success: true, config: res.data.config as CloudVoiceConfigViewContract | undefined }
   })
 
-  handleTypedIpc('cloud:voice:transcribe', async (_event, attachmentId) => {
+  handleTypedIpc('cloud:voice:transcribe', async (_event, attachmentId, force) => {
     const clean = String(attachmentId ?? '').trim()
     if (!clean) return { success: false, error: 'attachmentId is required' }
-    const res = await cloudRequest('POST', '/v1/voice/transcribe', { attachmentId: clean }, 45_000)
+    const res = await cloudRequest(
+      'POST',
+      '/v1/voice/transcribe',
+      { attachmentId: clean, ...(force === true ? { force: true } : {}) },
+      45_000
+    )
     if (!res.ok) return { success: false, error: res.error }
     return {
       success: true,

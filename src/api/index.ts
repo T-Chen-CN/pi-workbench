@@ -656,6 +656,10 @@ const mockAPI = {
     success: false,
     error: 'Cloud attachments are only available in the Electron app',
   }),
+  cloudAttachmentsReveal: async () => ({
+    success: false,
+    error: 'Cloud attachments are only available in the Electron app',
+  }),
   cloudAttachmentsThumbnail: async () => ({
     success: false,
     error: 'Cloud attachments are only available in the Electron app',
@@ -809,6 +813,10 @@ const mockAPI = {
   cloudRolesProactiveLogs: async () => ({
     success: false,
     logs: [],
+    error: 'Cloud roles are only available in the Electron app',
+  }),
+  cloudRolesProactiveCheck: async () => ({
+    success: false,
     error: 'Cloud roles are only available in the Electron app',
   }),
   cloudEmbeddingGet: async () => ({
@@ -1363,6 +1371,7 @@ export const api = {
   cloudAttachmentsUpload: createContractApiCall(getBridge, 'cloudAttachmentsUpload'),
   cloudAttachmentsDelete: createContractApiCall(getBridge, 'cloudAttachmentsDelete'),
   cloudAttachmentsOpen: createContractApiCall(getBridge, 'cloudAttachmentsOpen'),
+  cloudAttachmentsReveal: createContractApiCall(getBridge, 'cloudAttachmentsReveal'),
   cloudAttachmentsThumbnail: createContractApiCall(getBridge, 'cloudAttachmentsThumbnail'),
   cloudKnowledgeList: createContractApiCall(getBridge, 'cloudKnowledgeList', {
     fallback: () => ({ success: false, docs: [], error: 'Electron bridge unavailable' }),
@@ -1430,6 +1439,7 @@ export const api = {
     fallback: () => ({ success: false, logs: [], error: 'Electron bridge unavailable' }),
     onError: (error) => ({ success: false, logs: [], error }),
   }),
+  cloudRolesProactiveCheck: createContractApiCall(getBridge, 'cloudRolesProactiveCheck'),
   cloudEmbeddingGet: createContractApiCall(getBridge, 'cloudEmbeddingGet'),
   cloudEmbeddingSave: createContractApiCall(getBridge, 'cloudEmbeddingSave'),
   cloudEmbeddingWarmup: createContractApiCall(getBridge, 'cloudEmbeddingWarmup'),

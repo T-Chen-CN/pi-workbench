@@ -526,6 +526,7 @@ export interface CloudAttachmentUploadInputContract {
   filename: string
   mimeType?: string
   contentBase64: string
+  roleId?: string
 }
 
 export interface CloudKnowledgeDocItemContract {
@@ -982,7 +983,14 @@ export type CloudClientState =
 
 /** 渲染层能发的客户端帧（不再新增类型：帧格式由 pi-bridge 冻结） */
 export type CloudClientOutgoingFrame =
-  | { type: 'say'; text: string; clientMessageId: string; attachmentIds?: string[]; roleId?: string }
+  | {
+      type: 'say'
+      text: string
+      clientMessageId: string
+      attachmentIds?: string[]
+      roleId?: string
+      replyTo?: { messageId: string; role: 'user' | 'assistant' | 'system'; excerpt: string }
+    }
   | { type: 'retry'; clientMessageId?: string; roleId?: string }
   | { type: 'edit_resend'; text: string; clientMessageId?: string; roleId?: string }
   | {
@@ -2357,6 +2365,7 @@ export const IPC_INVOKE_CHANNELS = {
   cloudAttachmentsUpload: 'cloud:attachments:upload',
   cloudAttachmentsDelete: 'cloud:attachments:delete',
   cloudAttachmentsOpen: 'cloud:attachments:open',
+  cloudAttachmentsReveal: 'cloud:attachments:reveal',
   cloudAttachmentsThumbnail: 'cloud:attachments:thumbnail',
   cloudKnowledgeList: 'cloud:knowledge:list',
   cloudKnowledgeRead: 'cloud:knowledge:read',
@@ -2393,6 +2402,7 @@ export const IPC_INVOKE_CHANNELS = {
   cloudRolesDiarySave: 'cloud:roles:diary:save',
   cloudRolesDiaryDelete: 'cloud:roles:diary:delete',
   cloudRolesProactiveLogs: 'cloud:roles:proactiveLogs',
+  cloudRolesProactiveCheck: 'cloud:roles:proactiveCheck',
   cloudEmbeddingGet: 'cloud:embedding:get',
   cloudEmbeddingSave: 'cloud:embedding:save',
   cloudEmbeddingWarmup: 'cloud:embedding:warmup',
@@ -2908,6 +2918,9 @@ export interface IpcInvokeContract {
         tags?: string[]
         pinned?: boolean
         roleId?: string | null
+        eventAt?: number | null
+        expiresAt?: number | null
+        salience?: number
       },
     ]
     result: { success: boolean; memory?: CloudMemoryItemContract; error?: string }
@@ -2921,6 +2934,9 @@ export interface IpcInvokeContract {
         tags?: string[]
         pinned?: boolean
         roleId?: string | null
+        eventAt?: number | null
+        expiresAt?: number | null
+        salience?: number
       },
     ]
     result: { success: boolean; memory?: CloudMemoryItemContract; error?: string }
@@ -2996,8 +3012,22 @@ export interface IpcInvokeContract {
     result: { success: boolean; error?: string }
   }
   'cloud:attachments:open': {
-    args: [input: { id: string; filename?: string }]
-    result: { success: boolean; path?: string; error?: string }
+    args: [input: { id: string; filename?: string; allowDangerous?: boolean }]
+    result: {
+      success: boolean
+      path?: string
+      blocked?: boolean
+      riskReason?: string
+      filename?: string
+      sizeBytes?: number
+      sha256?: string
+      inspectableText?: string
+      error?: string
+    }
+  }
+  'cloud:attachments:reveal': {
+    args: [filePath: string]
+    result: { success: boolean; error?: string }
   }
   'cloud:attachments:thumbnail': {
     args: [id: string]
@@ -3183,6 +3213,10 @@ export interface IpcInvokeContract {
     args: [roleId: string, limit?: number]
     result: { success: boolean; logs: CloudProactiveLogContract[]; error?: string }
   }
+  'cloud:roles:proactiveCheck': {
+    args: [roleId: string]
+    result: { success: boolean; result?: unknown; error?: string }
+  }
   'cloud:embedding:get': {
     args: []
     result: { success: boolean; config?: CloudEmbeddingStatusContract; error?: string }
@@ -3213,7 +3247,7 @@ export interface IpcInvokeContract {
     result: { success: boolean; config?: CloudVoiceConfigViewContract; error?: string }
   }
   'cloud:voice:transcribe': {
-    args: [attachmentId: string]
+    args: [attachmentId: string, force?: boolean]
     result: { success: boolean; transcript?: string; error?: string }
   }
   'cloud:voice:tts': {
@@ -3638,29 +3672,100 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:clientSend': z.tuple([
-      z
-        .object({
-          type: z.enum([
-            'say',
-            'stop_reply',
-            'retry',
-            'edit_resend',
-            'confirm_plan',
-            'stop_task',
-            'task_message',
-            'close_unit',
-            'mark_read',
-            'approval_response',
-            'cancel_subtask',
-          ]),
-        })
-        .passthrough(),
+      z.discriminatedUnion('type', [
+        z.object({
+          type: z.literal('say'),
+          roleId: z.string().min(1).max(64).optional(),
+          text: z.string().max(200_000),
+          clientMessageId: z.string().max(256),
+          attachmentIds: z.array(z.string().min(1).max(64)).max(6).optional(),
+          replyTo: z
+            .object({
+              messageId: z.string().min(1).max(256),
+              role: z.enum(['user', 'assistant', 'system']),
+              excerpt: z.string().max(400),
+            })
+            .optional(),
+        }),
+        z.object({
+          type: z.literal('retry'),
+          roleId: z.string().min(1).max(64).optional(),
+          clientMessageId: z.string().max(256).optional(),
+        }),
+        z.object({
+          type: z.literal('edit_resend'),
+          roleId: z.string().min(1).max(64).optional(),
+          text: z.string().min(1).max(200_000),
+          clientMessageId: z.string().max(256).optional(),
+        }),
+        z.object({
+          type: z.literal('confirm_plan'),
+          roleId: z.string().min(1).max(64).optional(),
+          planText: z.string().max(200_000),
+          items: z
+            .array(
+              z.object({
+                deviceId: z.string().min(1).max(128),
+                workspacePath: z.string().min(1).max(1024),
+              })
+            )
+            .max(100),
+          quota: z.number().int().min(1).max(10_000),
+        }),
+        z.object({
+          type: z.literal('stop_reply'),
+          roleId: z.string().min(1).max(64).optional(),
+        }),
+        z.object({
+          type: z.literal('stop_task'),
+          taskId: z.string().min(1).max(128),
+        }),
+        z.object({
+          type: z.literal('task_message'),
+          taskId: z.string().min(1).max(128),
+          text: z.string().max(200_000),
+          at: z.number().finite().optional(),
+        }),
+        z.object({
+          type: z.literal('close_unit'),
+          unitId: z.string().min(1).max(128),
+        }),
+        z.object({
+          type: z.literal('mark_read'),
+          roleId: z.string().min(1).max(64).optional(),
+          seq: z.number().int().min(0).optional(),
+          at: z.number().finite().optional(),
+        }),
+        z.object({
+          type: z.literal('approval_response'),
+          requestId: z.string().min(1).max(128),
+          action: z.enum(['allow-once', 'allow-tool', 'deny']),
+          reason: z.string().max(1000).optional(),
+        }),
+        z.object({
+          type: z.literal('cancel_subtask'),
+          runId: z.string().min(1).max(128),
+        }),
+        z.object({
+          type: z.literal('ack'),
+          seq: z.number().int().min(0),
+        }),
+        z.object({
+          type: z.literal('ping'),
+          at: z.number().finite(),
+        }),
+      ]),
     ]),
     'cloud:saveConfig': z.tuple([
       z.object({
         providerId: z.string().min(1).max(64),
         model: z.string().min(1).max(256),
         apiKey: z.string().max(4096).optional(),
+      }),
+    ]),
+    'cloud:fetchModels': z.tuple([
+      z.object({
+        providerId: z.string().trim().min(1).max(64),
       }),
     ]),
     'cloud:authorizations:revoke': z.tuple([z.string().trim().min(1).max(64)]),
@@ -3672,6 +3777,9 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         tags: z.array(z.string().max(32)).max(20).optional(),
         pinned: z.boolean().optional(),
         roleId: z.string().min(1).max(64).nullable().optional(),
+        eventAt: z.number().finite().nullable().optional(),
+        expiresAt: z.number().finite().nullable().optional(),
+        salience: z.number().finite().min(0).max(10).optional(),
       }),
     ]),
     'cloud:updateMemory': z.tuple([
@@ -3682,6 +3790,9 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         tags: z.array(z.string().max(32)).max(20).optional(),
         pinned: z.boolean().optional(),
         roleId: z.string().min(1).max(64).nullable().optional(),
+        eventAt: z.number().finite().nullable().optional(),
+        expiresAt: z.number().finite().nullable().optional(),
+        salience: z.number().finite().min(0).max(10).optional(),
       }),
     ]),
     'cloud:deleteMemory': z.tuple([z.string().trim().min(1).max(64)]),
@@ -3783,11 +3894,13 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     ]),
     'cloud:schedules:delete': z.tuple([z.string().min(1).max(64)]),
     'cloud:schedules:runNow': z.tuple([z.string().min(1).max(64)]),
+    'cloud:schedules:runs': z.tuple([z.string().max(64).optional()]),
     'cloud:attachments:upload': z.tuple([
       z.object({
         filename: z.string().min(1).max(256),
         mimeType: z.string().max(128).optional(),
         contentBase64: z.string().min(1).max(22 * 1024 * 1024),
+        roleId: z.string().min(1).max(64).optional(),
       }),
     ]),
     'cloud:attachments:delete': z.tuple([z.string().trim().min(1).max(64)]),
@@ -3795,8 +3908,10 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       z.object({
         id: z.string().trim().min(1).max(64),
         filename: z.string().max(256).optional(),
+        allowDangerous: z.boolean().optional(),
       }),
     ]),
+    'cloud:attachments:reveal': z.tuple([safePath]),
     'cloud:attachments:thumbnail': z.tuple([z.string().trim().min(1).max(64)]),
     'cloud:knowledge:addNote': z.tuple([
       z.object({
@@ -3824,6 +3939,13 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:knowledge:delete': z.tuple([z.string().min(1).max(64)]),
+    'cloud:knowledge:search': z.tuple([
+      z.object({
+        query: z.string().max(500),
+        tag: z.string().max(64).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+    ]),
     'cloud:approvals:respond': z.tuple([
       z.object({
         requestId: z.string().min(1).max(128),
@@ -3838,6 +3960,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:approvals:deletePolicy': z.tuple([z.string().min(1).max(256)]),
+    'cloud:subtasks:list': z.tuple([z.number().int().min(1).max(100).optional()]),
     'cloud:subtasks:get': z.tuple([z.string().min(1).max(64)]),
     'cloud:subtasks:cancel': z.tuple([z.string().min(1).max(64)]),
     'cloud:session:status': z.tuple([z.string().min(1).max(64).optional()]),
@@ -3876,6 +3999,14 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       }),
     ]),
     'cloud:notifications:deleteSub': z.tuple([z.string().min(1).max(64)]),
+    'cloud:notifications:test': z.tuple([z.string().max(64).optional()]),
+    'cloud:roles:list': z.tuple([
+      z
+        .object({
+          includeArchived: z.boolean().optional(),
+        })
+        .optional(),
+    ]),
     'cloud:roles:create': z.tuple([
       z.object({
         id: z.string().min(1).max(64).optional(),
@@ -4087,6 +4218,7 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
       z.string().min(1).max(64),
       z.number().int().min(1).max(100).optional(),
     ]),
+    'cloud:roles:proactiveCheck': z.tuple([z.string().min(1).max(64)]),
     'cloud:embedding:get': z.tuple([]),
     'cloud:embedding:save': z.tuple([
       z.object({
@@ -4114,7 +4246,10 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
         reuseCloudKey: z.boolean().optional(),
       }),
     ]),
-    'cloud:voice:transcribe': z.tuple([z.string().min(1).max(64)]),
+    'cloud:voice:transcribe': z.tuple([
+      z.string().min(1).max(64),
+      z.boolean().optional(),
+    ]),
     'cloud:voice:tts': z.tuple([
       z.object({
         text: z.string().min(1).max(4000),

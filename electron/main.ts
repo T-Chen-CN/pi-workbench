@@ -1091,12 +1091,50 @@ app.whenReady().then(async () => {
   }
 
   await initAppDirectories()
-  // 默认拒绝所有 Chromium Web 权限请求与权限检查（fail-closed；剪贴板与桌面通知均走主进程受控 API）
+  // 默认拒绝所有 Chromium Web 权限请求与权限检查（fail-closed）；
+  // 仅向可信应用源（pw-app://bundle 或开发服同源）放行纯麦克风（audio-only）媒体权限供云端语音消息录制
   if (session?.defaultSession) {
-    session.defaultSession.setPermissionRequestHandler?.((_wc, _permission, callback) => {
+    const isTrustedMediaOrigin = (rawUrl: string): boolean => {
+      if (!rawUrl) return false
+      if (isAppUrl(rawUrl)) return true
+      const devServerUrl = process.env.VITE_DEV_SERVER_URL
+      if (devServerUrl) {
+        try {
+          return new URL(rawUrl).origin === new URL(devServerUrl).origin
+        } catch {
+          return false
+        }
+      }
+      return false
+    }
+    session.defaultSession.setPermissionRequestHandler?.((wc, permission, callback, details) => {
+      if (permission === 'media') {
+        const originUrl =
+          (details as { requestingUrl?: string } | undefined)?.requestingUrl || wc?.getURL?.() || ''
+        const mediaTypes = (details as { mediaTypes?: unknown } | undefined)?.mediaTypes
+        const isAudioOnly =
+          Array.isArray(mediaTypes) &&
+          mediaTypes.length > 0 &&
+          mediaTypes.every((kind) => kind === 'audio')
+        if (isTrustedMediaOrigin(originUrl) && isAudioOnly) {
+          callback(true)
+          return
+        }
+      }
       callback(false)
     })
-    session.defaultSession.setPermissionCheckHandler?.(() => false)
+    session.defaultSession.setPermissionCheckHandler?.((_wc, permission, requestingOrigin, details) => {
+      if (permission === 'media') {
+        const mediaType = (details as { mediaType?: string } | undefined)?.mediaType
+        if (
+          isTrustedMediaOrigin(requestingOrigin) &&
+          (mediaType === 'audio' || mediaType === undefined)
+        ) {
+          return true
+        }
+      }
+      return false
+    })
   }
   // 外壳协议必须在任何 loadURL 之前注册；辅助窗口依赖它拿到同源文档
   registerAppProtocol(path.join(__dirname, '../dist'))

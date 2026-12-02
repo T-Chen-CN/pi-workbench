@@ -91,12 +91,50 @@ export async function describeWorkspace(workspacePath: string): Promise<Workspac
   }
 }
 
-export async function describeWorkspaces(paths: string[]): Promise<WorkspaceInventoryItem[]> {
+const INVENTORY_CACHE_TTL_MS = 10_000
+const INVENTORY_CONCURRENCY = 4
+const workspaceDescribeCache = new Map<string, { item: WorkspaceInventoryItem; at: number }>()
+
+/** 清除工作区描述缓存（工作区列表变更或测试调用） */
+export function clearWorkspaceInventoryCache(): void {
+  workspaceDescribeCache.clear()
+}
+
+export async function describeWorkspaces(
+  paths: string[],
+  options?: { force?: boolean }
+): Promise<WorkspaceInventoryItem[]> {
   const unique = [...new Set(paths.filter((item) => typeof item === 'string' && item.trim()))]
-  const items = await Promise.all(unique.map((item) => describeWorkspace(item)))
+  const now = Date.now()
+  const items: WorkspaceInventoryItem[] = new Array(unique.length)
+  let nextIdx = 0
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = nextIdx
+      nextIdx += 1
+      if (idx >= unique.length) return
+      const target = unique[idx]!
+      const cacheKey = normalizeForComparison(target)
+      const cached = !options?.force ? workspaceDescribeCache.get(cacheKey) : undefined
+      if (cached && now - cached.at < INVENTORY_CACHE_TTL_MS) {
+        items[idx] = cached.item
+        continue
+      }
+      const described = await describeWorkspace(target)
+      if (workspaceDescribeCache.size > 128) workspaceDescribeCache.clear()
+      workspaceDescribeCache.set(cacheKey, { item: described, at: Date.now() })
+      items[idx] = described
+    }
+  }
+
+  const workerCount = Math.min(INVENTORY_CONCURRENCY, unique.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+
   // 按 rev-parse --show-toplevel 解析后的规范仓库根去重，避免同一 Monorepo 的多个子目录重复上报
   const deduped = new Map<string, WorkspaceInventoryItem>()
   for (const item of items) {
+    if (!item) continue
     const canonical = canonicalizePath(item.path) ?? path.resolve(item.path)
     const key = normalizeForComparison(canonical)
     if (!deduped.has(key)) deduped.set(key, item)

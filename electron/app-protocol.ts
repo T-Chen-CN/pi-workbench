@@ -144,7 +144,7 @@ export const APP_CONTENT_SECURITY_POLICY = [
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: pw-file:",
-  "media-src 'self' pw-file:",
+  "media-src 'self' pw-file: blob:",
   "frame-src 'self' pw-file:",
   "worker-src 'self' blob:",
   "connect-src 'self' pw-file:",

@@ -585,7 +585,8 @@ export class WorktreeCoordinator {
     sessionId: string,
     target: string,
     base?: string,
-    activeSessionId?: string | null
+    activeSessionId?: string | null,
+    options?: { skipDepsInstall?: boolean }
   ): Promise<BindResult> {
     const state = this.state
     return serialize(state, async () => {
@@ -596,10 +597,10 @@ export class WorktreeCoordinator {
       const key = resolved.key
       state.data.sessions[sessionId] = { worktree: key }
       await persist(state)
-      // 新建 / 首次复用绑定工作树：这里才是「该装依赖」的时刻。
+      // 新建 / 首次复用绑定工作树：这里才是「该装依赖」的时刻；仅为回收前重挂时跳过安装，避免删除前误装依赖。
       // 枚举（toView → statusFor）只读，不会触发安装。
       const boundPath = key === MAIN_WORKTREE_KEY ? null : worktreePathFromKey(state, key)
-      if (boundPath && existsSync(boundPath)) {
+      if (!options?.skipDepsInstall && boundPath && existsSync(boundPath)) {
         await state.deps.ensureInstalled(
           boundPath,
           state.data.worktrees[key]?.installedLockfileHash ?? null
