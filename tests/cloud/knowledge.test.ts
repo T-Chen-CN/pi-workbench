@@ -5,7 +5,10 @@ import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { strToU8, zipSync } from 'fflate'
 import { CloudStore } from '../../apps/cloud/src/store/store.js'
-import { chunkDocumentText } from '../../apps/cloud/src/knowledge/chunker.js'
+import {
+  DEFAULT_HARD_MAX_CHUNK_CHARS,
+  chunkDocumentText,
+} from '../../apps/cloud/src/knowledge/chunker.js'
 import { CloudKnowledgeService } from '../../apps/cloud/src/knowledge/knowledge-service.js'
 import { createCloudKnowledgeToolsExtension } from '../../apps/cloud/src/agent/tools.js'
 import { createCloudServer } from '../../apps/cloud/src/main.js'
@@ -49,6 +52,41 @@ describe('Cloud Personal Knowledge Base (SQLite FTS5, M3)', () => {
     expect(chunks.length).toBeGreaterThanOrEqual(2)
     expect(chunks[0].heading).toBe('第一章 差旅报销')
     expect(chunks[1].heading).toBe('发票要求')
+  })
+
+  it('chunks by estimated tokens for English/Chinese parity, aligns English overlap on word boundaries, and caps pathological ASCII runs', () => {
+    // ~2,000 ASCII chars ≈ 500 tokens: stays in 1 coherent chunk under default 600-token mode
+    // (old 1,000-char limit would have fragmented this into 2-3 tiny chunks)
+    const englishParagraph =
+      'Distributed consensus protocols balance availability and consistency across failure domains. '.repeat(22)
+    expect(englishParagraph.length).toBeGreaterThan(1_800)
+    const enSingle = chunkDocumentText(englishParagraph)
+    expect(enSingle).toHaveLength(1)
+
+    // Longer English paragraph (> 600 tokens) splits cleanly and keeps overlap on word boundaries
+    const longEnglish = Array.from(
+      { length: 45 },
+      (_, idx) =>
+        `Sentence${idx} explains architecture reliability and observability patterns across production clusters.`
+    ).join(' ')
+    const enMulti = chunkDocumentText(longEnglish)
+    expect(enMulti.length).toBeGreaterThanOrEqual(2)
+    // Overlap start must begin with a whole word (never sliced mid-word like "tecture" or "ence12")
+    for (let i = 1; i < enMulti.length; i += 1) {
+      const firstWord = enMulti[i].content.split(/\s+/)[0] ?? ''
+      expect(longEnglish.includes(` ${firstWord}`) || longEnglish.startsWith(firstWord)).toBe(true)
+    }
+
+    // ~1,500 Chinese chars ≈ 1,500 tokens: splits into 3 balanced chunks
+    const longChinese = '系统架构设计需要在性能、可靠性与可维护性之间做出清晰务实的权衡。'.repeat(50)
+    const zhMulti = chunkDocumentText(longChinese)
+    expect(zhMulti.length).toBeGreaterThanOrEqual(3)
+
+    // Pathological no-space ASCII string still respects hard char safety cap
+    const giantToken = 'A'.repeat(DEFAULT_HARD_MAX_CHUNK_CHARS * 2 + 500)
+    const capped = chunkDocumentText(giantToken)
+    expect(capped.length).toBeGreaterThanOrEqual(3)
+    expect(capped.every((c) => c.charCount <= DEFAULT_HARD_MAX_CHUNK_CHARS)).toBe(true)
   })
 
   it('indexes Chinese/English docs with FTS5 trigram, falls back to LIKE for <3-char queries, deduplicates, and powers Agent tools', async () => {

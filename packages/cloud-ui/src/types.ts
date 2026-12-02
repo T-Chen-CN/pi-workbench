@@ -1,36 +1,108 @@
 /**
  * 云端前端共享数据形状与常量（桌面端 CloudView 与云端 Web 共用，零 Electron / zustand 依赖）。
+ *
+ * 协议层类型、常量与气泡切分工具直接从 `pi-bridge/protocol` 单一真相源复导出，
+ * 避免前后端手工双份镜像导致字段漂移；本文件仅保留 UI 视图状态与 REST 表单专用类型。
  */
 
-/** 与 `pi-bridge/src/cloud-protocol.ts` 保持一致，由 `tests/cloud-protocol.test.ts` 交叉校验 */
-export const CLOUD_PROTOCOL_VERSION = 1
+import {
+  CLOUD_COMPANION_BUBBLE_SPLIT_MARKER,
+  CLOUD_DEFAULT_ROLE_ID,
+  CLOUD_PROTOCOL_VERSION,
+  CLOUD_ROLE_AVATARS,
+  DEFAULT_CLOUD_ROLE_COMPANION_CONFIG,
+  DEFAULT_COMPANION_MODE_CONFIG,
+  isCompanionModeConfig,
+  splitCompanionReplyBubbles,
+  type CloudAgentStatus,
+  type CloudAttachmentMeta,
+  type CloudAuthorizationView,
+  type CloudChatTraceItem,
+  type CloudDocBudgetKey,
+  type CloudPendingApproval,
+  type CloudRoleAvatar,
+  type CloudRoleCapabilities,
+  type CloudRoleCompanionConfig,
+  type CloudRoleMcpMode,
+  type CloudRoleMemoryPolicy,
+  type CloudRoleMode,
+  type CloudRoleProactiveLevel,
+  type CloudRoleReplyLength,
+  type CloudRoleSummary,
+  type CloudSecretHit,
+  type CloudSubagentRunSnapshot,
+  type CloudSubagentStatus,
+  type CloudSubagentStepSnapshot,
+  type CloudSubagentStepStatus,
+  type CloudTaskStatus,
+  type CloudToolApprovalAction,
+  type CloudToolApprovalPolicy,
+  type CloudUnitView,
+  type CloudWorkspaceInfo,
+} from 'pi-bridge/protocol'
 
-export interface CloudWorkspaceEntry {
-  path: string
-  name: string
-  remote?: string
-  defaultBranch?: string
-  isGit: boolean
+// ------------------------------ 协议单一真相源复导出 ------------------------------
+
+export {
+  CLOUD_DEFAULT_ROLE_ID,
+  CLOUD_PROTOCOL_VERSION,
+  CLOUD_ROLE_AVATARS as CLOUD_ROLE_AVATAR_KEYS,
+  CLOUD_COMPANION_BUBBLE_SPLIT_MARKER as CLOUD_COMPANION_SPLIT_MARKER,
+  DEFAULT_CLOUD_ROLE_COMPANION_CONFIG as DEFAULT_ASSISTANT_COMPANION_CONFIG,
+  DEFAULT_COMPANION_MODE_CONFIG as DEFAULT_COMPANION_CONFIG,
 }
 
-export interface CloudTraceRow {
-  id: string
-  toolName: string
-  summary: string
-  status: 'running' | 'ok' | 'error'
-  durationMs?: number
-  resultPreview?: string
+export type {
+  CloudAgentStatus as CloudAgentStatusName,
+  CloudAttachmentMeta as CloudAttachmentRow,
+  CloudAuthorizationView as CloudAuthorizationRow,
+  CloudChatTraceItem as CloudTraceRow,
+  CloudDocBudgetKey as CloudEditableDocName,
+  CloudPendingApproval as CloudPendingApprovalRow,
+  CloudRoleAvatar as CloudRoleAvatarName,
+  CloudRoleCapabilities as CloudRoleCapabilitiesRow,
+  CloudRoleCompanionConfig as CloudRoleCompanionConfigRow,
+  CloudRoleMcpMode as CloudRoleMcpModeName,
+  CloudRoleMemoryPolicy as CloudRoleMemoryPolicyName,
+  CloudRoleMode as CloudRoleModeName,
+  CloudRoleProactiveLevel as CloudRoleProactiveLevelName,
+  CloudRoleReplyLength as CloudRoleReplyLengthName,
+  CloudRoleSummary as CloudRoleSummaryRow,
+  CloudSecretHit as CloudSecretHitRow,
+  CloudSubagentRunSnapshot as CloudSubagentRunRow,
+  CloudSubagentStatus as CloudSubagentStatusName,
+  CloudSubagentStepSnapshot as CloudSubagentStepRow,
+  CloudSubagentStepStatus as CloudSubagentStepStatusName,
+  CloudTaskStatus as CloudTaskStatusName,
+  CloudToolApprovalAction,
+  CloudToolApprovalPolicy,
+  CloudUnitView as CloudUnitRow,
+  CloudWorkspaceInfo as CloudWorkspaceEntry,
 }
 
-export interface CloudAttachmentRow {
-  id: string
-  filename: string
-  mimeType: string
-  kind: 'image' | 'document' | 'audio'
-  sizeBytes: number
-  durationSec?: number
-  transcript?: string
+// ------------------------------ 陪伴模式 UI 辅助（委托协议实现） ------------------------------
+
+export function isCompanionRoleRow(
+  role?: { companionConfig?: CloudRoleCompanionConfig | null } | null
+): boolean {
+  return isCompanionModeConfig(role?.companionConfig)
 }
+
+/** 按 `<<SPLIT>>` 将陪伴角色回复拆分为连续短气泡；流式输出时抑制末尾未闭合标记前缀 */
+export function splitCompanionBubbles(rawText: string, streaming = false): string[] {
+  return splitCompanionReplyBubbles(rawText, { streaming })
+}
+
+/** 清理文本中的 `<<SPLIT>>` 气泡分隔标记（预览摘要、引用回复与非分气泡回退渲染共用） */
+export function stripCompanionSplitMarkers(
+  rawText: string,
+  streaming = false,
+  replacement = ' '
+): string {
+  return splitCompanionReplyBubbles(rawText, { streaming }).join(replacement)
+}
+
+// ------------------------------ UI 视图与状态类型 ------------------------------
 
 export interface CloudChatRow {
   id: string
@@ -46,24 +118,12 @@ export interface CloudChatRow {
   thinkingRedacted?: boolean
   thinkingStartedAt?: number
   thinkingDurationMs?: number
-  traces: CloudTraceRow[]
-  attachments?: CloudAttachmentRow[]
+  traces: CloudChatTraceItem[]
+  attachments?: CloudAttachmentMeta[]
   error?: string
 }
 
-export type CloudTaskStatusName =
-  | 'queued'
-  | 'assigned'
-  | 'running'
-  | 'waiting_human'
-  | 'done'
-  | 'failed'
-  | 'cancelled'
-  | 'interrupted'
-  | 'expired'
-  | 'rejected'
-
-export const CLOUD_ACTIVE_TASK_STATUSES: readonly CloudTaskStatusName[] = [
+export const CLOUD_ACTIVE_TASK_STATUSES: readonly CloudTaskStatus[] = [
   'queued',
   'assigned',
   'running',
@@ -80,12 +140,6 @@ export interface CloudChangedFileRow {
   attention?: string
 }
 
-export interface CloudSecretHitRow {
-  path: string
-  line: number
-  kind: string
-}
-
 export interface CloudAwaySummaryRow {
   since: number
   until: number
@@ -93,7 +147,7 @@ export interface CloudAwaySummaryRow {
   items: Array<{
     taskId: string
     title: string
-    status: CloudTaskStatusName
+    status: CloudTaskStatus
     terminalReason?: string
     at: number
   }>
@@ -106,7 +160,7 @@ export interface CloudTaskRow {
   title: string
   deviceId: string
   workspacePath: string
-  status: CloudTaskStatusName
+  status: CloudTaskStatus
   createdAt: number
   updatedAt: number
   startedAt?: number
@@ -116,8 +170,8 @@ export interface CloudTaskRow {
   lastMilestone?: string
   question?: { id: string; text: string; at: number }
   changedFiles?: CloudChangedFileRow[]
-  secretHits?: CloudSecretHitRow[]
-  result?: { summary: string; changedFiles: CloudChangedFileRow[]; secretHits?: CloudSecretHitRow[] }
+  secretHits?: CloudSecretHit[]
+  result?: { summary: string; changedFiles: CloudChangedFileRow[]; secretHits?: CloudSecretHit[] }
   error?: string
   worktreePath?: string
   branch?: string
@@ -130,32 +184,8 @@ export interface CloudDeviceRow {
   name: string
   platform: string
   online: boolean
-  workspaces: CloudWorkspaceEntry[]
+  workspaces: CloudWorkspaceInfo[]
   lastSeenAt?: number
-}
-
-export interface CloudAuthorizationRow {
-  id: string
-  /** 授予该派活方案的角色 ID */
-  roleId?: string
-  items: Array<{ deviceId: string; workspacePath: string }>
-  quota: number
-  used: number
-  confirmedAt: number
-  expiresAt: number
-  confirmedSummary: string
-}
-
-export interface CloudUnitRow {
-  unitId: string
-  deviceId: string
-  workspacePath: string
-  worktreePath?: string
-  branch?: string
-  createdAt: number
-  closedAt: number | null
-  closeRequestedAt?: number
-  dirtyAt?: number
 }
 
 export interface CloudNotice {
@@ -164,6 +194,8 @@ export interface CloudNotice {
   at: number
   key?: string
 }
+
+// ------------------------------ REST 控制面数据视图 ------------------------------
 
 export type CloudMemoryKind =
   | 'fact'
@@ -192,7 +224,7 @@ export interface CloudMemoryItem {
 }
 
 export interface CloudDocItem {
-  name: CloudEditableDocName
+  name: CloudDocBudgetKey
   content: string
   exists: boolean
   updatedAt: number | null
@@ -267,67 +299,10 @@ export interface CloudScheduleUpdateInput {
   enabled?: boolean
 }
 
-export type CloudToolApprovalPolicy = 'allow' | 'ask' | 'deny'
-export type CloudToolApprovalAction = 'allow-once' | 'allow-tool' | 'deny'
-
-export interface CloudPendingApprovalRow {
-  requestId: string
-  roleId?: string
-  toolCallId: string
-  toolName: string
-  serverId?: string
-  serverName?: string
-  rawToolName?: string
-  destructive?: boolean
-  onceOnly?: boolean
-  summary: string
-  argsPreview?: string
-  createdAt: number
-  expiresAt: number
-}
-
 export interface CloudToolApprovalPolicyRow {
   toolName: string
   policy: CloudToolApprovalPolicy
   updatedAt: number
-}
-
-export type CloudSubagentStatusName =
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | 'interrupted'
-
-export type CloudSubagentStepStatusName = 'running' | 'done' | 'error' | 'blocked'
-
-export interface CloudSubagentStepRow {
-  toolName: string
-  argsPreview?: string
-  status: CloudSubagentStepStatusName
-  durationMs?: number
-  startedAt: number
-}
-
-export interface CloudSubagentRunRow {
-  id: string
-  title: string
-  callerRoleId?: string
-  targetRoleId?: string
-  targetRoleName?: string
-  status: CloudSubagentStatusName
-  currentTool?: string
-  turnsCount?: number
-  toolCallsCount: number
-  steps?: CloudSubagentStepRow[]
-  summary?: string
-  report?: string
-  error?: string
-  knowledgeDocId?: string
-  scheduleId?: string
-  createdAt: number
-  startedAt?: number
-  finishedAt?: number
 }
 
 export interface CloudKnowledgeDocItem {
@@ -369,7 +344,7 @@ export interface CloudSessionStatusView {
   ready: boolean
   sessionId: string | null
   busy: boolean
-  status: CloudAgentStatusName
+  status: CloudAgentStatus
   providerId?: string
   model?: string
   thinkingLevel?: string
@@ -454,166 +429,7 @@ export interface CloudCatalogModel {
   vision?: boolean
 }
 
-export type CloudAgentStatusName = 'idle' | 'thinking' | 'replying' | 'error'
-
-export const CLOUD_DEFAULT_ROLE_ID = 'default'
-
-export const CLOUD_ROLE_AVATAR_KEYS = [
-  'sparkles',
-  'code',
-  'book-open',
-  'calendar',
-  'pen-tool',
-  'compass',
-  'briefcase',
-  'heart',
-  'cpu',
-  'shield',
-  'globe',
-  'layers',
-] as const
-
-export type CloudRoleAvatarName = (typeof CLOUD_ROLE_AVATAR_KEYS)[number]
-export type CloudRoleMemoryPolicyName = 'global_plus_role' | 'role_only' | 'global_only'
-export type CloudRoleMcpModeName = 'all' | 'selected' | 'none'
-export type CloudRoleModeName = 'assistant' | 'companion'
-export type CloudRoleReplyLengthName = 'short' | 'balanced' | 'detailed'
-export type CloudRoleProactiveLevelName = 'off' | 'events_only' | 'gentle'
-
-export interface CloudRoleCompanionConfigRow {
-  mode: CloudRoleModeName
-  userNickname?: string
-  relationship?: string
-  antiSlop: boolean
-  replyLength: CloudRoleReplyLengthName
-  burstCoalesceMs: number
-  splitReplies: boolean
-  showTechnicalDetails?: boolean
-  proactive: {
-    level: CloudRoleProactiveLevelName
-    maxPerDay: number
-    minGapHours: number
-  }
-  voice?: {
-    enabled: boolean
-    voiceId?: string
-    speed?: number
-    autoPlay?: boolean
-  }
-}
-
-export const DEFAULT_ASSISTANT_COMPANION_CONFIG: CloudRoleCompanionConfigRow = {
-  mode: 'assistant',
-  antiSlop: true,
-  replyLength: 'balanced',
-  burstCoalesceMs: 0,
-  splitReplies: false,
-  showTechnicalDetails: false,
-  proactive: { level: 'off', maxPerDay: 1, minGapHours: 6 },
-}
-
-export const DEFAULT_COMPANION_CONFIG: CloudRoleCompanionConfigRow = {
-  mode: 'companion',
-  antiSlop: true,
-  replyLength: 'short',
-  burstCoalesceMs: 2000,
-  splitReplies: true,
-  showTechnicalDetails: false,
-  proactive: { level: 'events_only', maxPerDay: 1, minGapHours: 6 },
-}
-
-export const CLOUD_COMPANION_SPLIT_MARKER = '<<SPLIT>>'
-
-export function isCompanionRoleRow(
-  role?: { companionConfig?: CloudRoleCompanionConfigRow | null } | null
-): boolean {
-  return role?.companionConfig?.mode === 'companion'
-}
-
-/** 按 `<<SPLIT>>` 将陪伴角色回复拆分为连续短气泡；流式输出时抑制末尾未闭合标记前缀 */
-export function splitCompanionBubbles(rawText: string, streaming = false): string[] {
-  let text = rawText
-  if (streaming && text.length > 0) {
-    const marker = CLOUD_COMPANION_SPLIT_MARKER
-    const upper = text.toUpperCase()
-    for (let len = marker.length - 1; len >= 1; len -= 1) {
-      if (upper.endsWith(marker.slice(0, len))) {
-        text = text.slice(0, -len)
-        break
-      }
-    }
-  }
-  const parts = text
-    .split(/\s*<<SPLIT>>\s*/gi)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0)
-  if (parts.length > 0) return parts
-  const fallback = text.trim()
-  return fallback ? [fallback] : []
-}
-
-/** 清理文本中的 `<<SPLIT>>` 气泡分隔标记（预览摘要、引用回复与非分气泡回退渲染共用） */
-export function stripCompanionSplitMarkers(
-  rawText: string,
-  streaming = false,
-  replacement = ' '
-): string {
-  let text = rawText
-  if (streaming && text.length > 0) {
-    const marker = CLOUD_COMPANION_SPLIT_MARKER
-    const upper = text.toUpperCase()
-    for (let len = marker.length - 1; len >= 1; len -= 1) {
-      if (upper.endsWith(marker.slice(0, len))) {
-        text = text.slice(0, -len)
-        break
-      }
-    }
-  }
-  return text.replace(/\s*<<SPLIT>>\s*/gi, replacement).trim()
-}
-
-export interface CloudRoleCapabilitiesRow {
-  webSearch: boolean
-  knowledgeRead: boolean
-  knowledgeWrite: boolean
-  memoryReadWrite: boolean
-  schedules: boolean
-  desktopDispatch: boolean
-  subagents: boolean
-  mcpMode: CloudRoleMcpModeName
-  mcpServerIds?: string[]
-  allowAsSubagent: boolean
-}
-
-export type CloudEditableDocName = 'AGENTS.md' | 'SOUL.md' | 'USER.md' | 'ROLE_USER.md' | 'EXAMPLES.md'
-
-export interface CloudRoleSummaryRow {
-  id: string
-  slug: string
-  name: string
-  avatar: CloudRoleAvatarName
-  description: string
-  isDefault: boolean
-  archived: boolean
-  sortOrder: number
-  modelId: string | null
-  thinkingLevel: string | null
-  capabilities: CloudRoleCapabilitiesRow
-  memoryPolicy: CloudRoleMemoryPolicyName
-  knowledgeTags: string[]
-  /** 是否读取全局用户档案 memory/USER.md（缺省按 true 处理） */
-  useGlobalUserProfile?: boolean
-  companionConfig?: CloudRoleCompanionConfigRow
-  status: CloudAgentStatusName
-  canStopReply: boolean
-  unreadCount: number
-  lastMessagePreview?: string
-  lastMessageAt?: number
-  createdAt: number
-  updatedAt: number
-}
-
-export interface CloudRoleDetailRow extends CloudRoleSummaryRow {
+export interface CloudRoleDetailRow extends CloudRoleSummary {
   systemPrompt: string
   userProfile?: string
   examples?: string
@@ -624,34 +440,34 @@ export interface CloudRoleTemplateRow {
   key: string
   slug: string
   name: string
-  avatar: CloudRoleAvatarName
+  avatar: CloudRoleAvatar
   description: string
   systemPrompt: string
   userProfile?: string
   examples?: string
   thinkingLevel?: string | null
-  memoryPolicy: CloudRoleMemoryPolicyName
+  memoryPolicy: CloudRoleMemoryPolicy
   knowledgeTags: string[]
-  capabilities: CloudRoleCapabilitiesRow
+  capabilities: CloudRoleCapabilities
   useGlobalUserProfile?: boolean
-  companionConfig?: CloudRoleCompanionConfigRow
+  companionConfig?: CloudRoleCompanionConfig
 }
 
 export interface CloudRoleSaveInput {
   name: string
   slug?: string
-  avatar?: CloudRoleAvatarName
+  avatar?: CloudRoleAvatar
   description?: string
   systemPrompt?: string
   userProfile?: string
   examples?: string
   modelId?: string | null
   thinkingLevel?: string | null
-  capabilities?: Partial<CloudRoleCapabilitiesRow>
-  memoryPolicy?: CloudRoleMemoryPolicyName
+  capabilities?: Partial<CloudRoleCapabilities>
+  memoryPolicy?: CloudRoleMemoryPolicy
   knowledgeTags?: string[]
   useGlobalUserProfile?: boolean
-  companionConfig?: Partial<CloudRoleCompanionConfigRow>
+  companionConfig?: Partial<CloudRoleCompanionConfig>
   archived?: boolean
   sortOrder?: number
 }
@@ -759,28 +575,28 @@ export interface CloudMessageReactionRow {
 export interface CloudRoleChatSlice {
   messages: CloudChatRow[]
   loadedHistory: boolean
-  agentStatus: CloudAgentStatusName
+  agentStatus: CloudAgentStatus
   canStopReply: boolean
 }
 
 export interface CloudSessionState {
   messages: CloudChatRow[]
-  roles: CloudRoleSummaryRow[]
+  roles: CloudRoleSummary[]
   activeRoleId: string
   roleChats: Record<string, CloudRoleChatSlice>
   tasks: CloudTaskRow[]
   devices: CloudDeviceRow[]
-  units: CloudUnitRow[]
-  authorizations: CloudAuthorizationRow[]
-  pendingApprovals: CloudPendingApprovalRow[]
-  subagentRuns: CloudSubagentRunRow[]
+  units: CloudUnitView[]
+  authorizations: CloudAuthorizationView[]
+  pendingApprovals: CloudPendingApproval[]
+  subagentRuns: CloudSubagentRunSnapshot[]
   notices: CloudNotice[]
   awaySummary: CloudAwaySummaryRow | null
   bootId?: string | null
   lastSeq: number
   lastReadSeq: number
   unreadCount: number
-  agentStatus: CloudAgentStatusName
+  agentStatus: CloudAgentStatus
   canStopReply: boolean
   stoppingTaskIds: Record<string, true>
   /** 按 roleId -> messageId 存储的消息轻量反应列表 */

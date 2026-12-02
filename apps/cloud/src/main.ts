@@ -1973,6 +1973,10 @@ export async function createCloudServer(
               const lastUserMessageAt =
                 loadedSession?.getPreviousInteractionAt() ?? role?.lastMessageAt ?? null
               const livingState = store.getRoleLivingState(roleId)
+              const recentDiaries =
+                role && isCompanionModeConfig(role.companionConfig)
+                  ? store.listRoleDiaryEntries(roleId, 4)
+                  : undefined
               return {
                 role,
                 roleSoulText,
@@ -1980,6 +1984,7 @@ export async function createCloudServer(
                 roleExamplesText,
                 delegatableRoles,
                 livingState,
+                ...(recentDiaries && recentDiaries.length > 0 ? { recentDiaries } : {}),
                 semanticScores,
                 ...(contextWindowTokens ? { contextWindowTokens } : {}),
                 docPathIndex: {

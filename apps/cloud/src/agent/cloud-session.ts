@@ -170,6 +170,10 @@ export class CloudSession {
     images: ChatImageInput[]
     startedAt: number
     timer: NodeJS.Timeout | null
+    /** 进入连发防抖前的消息预览与时间戳快照，供 stopReply 取消连发时精确回滚 UI 与元数据 */
+    prevPreview: string | undefined
+    prevMessageAt: number | undefined
+    prevLastUserMessageAt: number | null
   } | null = null
   private streamingMessageId: string | null = null
   private streamingText = ''
@@ -247,7 +251,7 @@ export class CloudSession {
     const role = this.deps.getRole?.()
     return {
       status: this.status,
-      canStopReply: busy,
+      canStopReply: busy || this.burstBuffer !== null,
       error: this.error,
       model: config
         ? { provider: config.providerId, id: role?.modelId || config.model }
@@ -420,6 +424,7 @@ export class CloudSession {
 
   /** 卸载内存会话控制器（LRU 回收或运行时重启前使用；JSONL 完整保留在磁盘上） */
   async close(): Promise<void> {
+    this.cancelBurstBuffer()
     this.traceCoalescer.flush()
     this.traceCoalescer.dispose()
     this.unsubscribeTrace?.()
@@ -440,6 +445,7 @@ export class CloudSession {
 
   /** 标记底层 AgentManager 已销毁（无需再调 closeSession，仅清空本地运行态句柄） */
   detachAfterAgentDispose(): void {
+    this.cancelBurstBuffer()
     this.traceCoalescer.dispose()
     this.unsubscribeTrace?.()
     this.unsubscribeTrace = null
@@ -715,12 +721,19 @@ export class CloudSession {
     // await resolveForChat 期间可能发生重载或回收，必须复检 sessionId
     if (!this.sessionId) return { success: false, error: 'Cloud session is not ready.' }
 
-    // 在 echoUserMessage 改写 role.lastMessageAt 之前记录上一次交互时间，避免 <temporal-context> 误算为「刚刚」
+    // 在 echoUserMessage 改写 role.lastMessageAt / lastPreview 之前记录快照，
+    // 既保证 <temporal-context> 精确计算间隔，也支持连发缓冲期 stopReply 精确回滚元数据
     const prevAt =
       this.lastUserMessageAt ??
       this.lastMessageAt ??
       this.deps.getRole?.()?.lastMessageAt ??
       null
+    const prevPreviewSnapshot =
+      this.lastPreview ?? this.deps.getRole?.()?.lastMessagePreview ?? undefined
+    const rawRoleMsgAt = this.deps.getRole?.()?.lastMessageAt
+    const prevMessageAtSnapshot =
+      this.lastMessageAt ?? (typeof rawRoleMsgAt === 'number' ? rawRoleMsgAt : undefined)
+    const prevLastUserMsgSnapshot = this.lastUserMessageAt
     if (this.burstBuffer === null) {
       this.previousInteractionAt = prevAt
     }
@@ -782,6 +795,9 @@ export class CloudSession {
           images: [...images],
           startedAt: now,
           timer,
+          prevPreview: prevPreviewSnapshot,
+          prevMessageAt: prevMessageAtSnapshot,
+          prevLastUserMessageAt: prevLastUserMsgSnapshot,
         }
       }
       return { success: true }
@@ -864,7 +880,7 @@ export class CloudSession {
       if (!this.sessionId) {
         return { success: false, code: 'server-error', error: 'Cloud session is not ready.' }
       }
-      if (this.deps.agent.isSessionBusy(this.sessionId)) {
+      if (this.deps.agent.isSessionBusy(this.sessionId) || this.burstBuffer !== null) {
         return {
           success: false,
           code: 'conflict',
@@ -994,10 +1010,47 @@ export class CloudSession {
     }
   }
 
-  /** 「停止云端回复」：只中断这一轮，不影响终端工单（F-30a）；若处于连发防抖缓冲期则取消待发批次 */
+  /** 「停止云端回复」：只中断这一轮，不影响终端工单（F-30a）；若处于连发防抖缓冲期则取消待发批次并广播 role_rewound 对齐 JSONL */
   async stopReply(): Promise<{ ok: boolean }> {
     if (this.burstBuffer) {
+      const cancelled = this.burstBuffer
       this.cancelBurstBuffer()
+      this.lastPreview = cancelled.prevPreview
+      this.lastMessageAt = cancelled.prevMessageAt
+      this.lastUserMessageAt = cancelled.prevLastUserMessageAt
+      if (cancelled.prevPreview !== undefined && cancelled.prevMessageAt !== undefined) {
+        try {
+          this.deps.store.updateRoleLastMessage?.(
+            this.roleId,
+            cancelled.prevPreview,
+            cancelled.prevMessageAt
+          )
+        } catch {
+          // ignore preview rollback error
+        }
+      }
+      if (cancelled.prevLastUserMessageAt !== null) {
+        try {
+          this.deps.store.setRoleLastUserMessageAt?.(this.roleId, cancelled.prevLastUserMessageAt)
+        } catch {
+          // ignore lastUserMessageAt rollback error
+        }
+      }
+      const now = this.now()
+      const persistedMessages = await this.history().catch(() => [])
+      this.deps.hub.publish({
+        type: 'role_rewound',
+        roleId: this.roleId,
+        messages: persistedMessages,
+        at: now,
+      })
+      this.deps.hub.publish({
+        type: 'notice',
+        level: 'info',
+        text: '已取消待发送的连发消息',
+        at: now,
+        key: `burst-cancel-${this.roleId}-${now}`,
+      })
       return { ok: true }
     }
     if (!this.sessionId || !this.deps.agent.isSessionBusy(this.sessionId)) {
@@ -1242,7 +1295,7 @@ export class CloudSession {
       `trigger: ${escapeUntrustedXmlTags(input.trigger)}`,
       `hint: ${escapeUntrustedXmlTags(input.hint)}`,
       `</proactive-context-${nonce}>`,
-      '请完全保持你的角色口吻，自然、克制地给用户发一条简短的问候或跟进（1-3 句，像熟人平时发微信那样轻松，绝不要说「系统提醒我」或过度热情）。',
+      'Stay completely in character and send a brief, natural, understated check-in or follow-up (1–3 short sentences, matching your role persona and the primary language you use with the user — like a casual message from someone close, never mentioning a reminder/system note or being overly pushy).',
     ].join('\n')
 
     try {

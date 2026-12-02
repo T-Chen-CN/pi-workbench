@@ -332,12 +332,24 @@ describe('Phase 1 · Burst Coalescing & Split Bubble Helpers', () => {
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]).toBe('在吗\n刚下班\n累死了')
 
-    // stopReply during burst window cancels pending dispatch cleanly
+    // stopReply during burst window cancels pending dispatch cleanly AND broadcasts role_rewound
+    // so echoed unsent bubbles stay reconciled with persisted JSONL history (zero UI/JSONL desync)
+    const beforeStopEvents = published.length
     await session.say('等下先别回', 'm-4')
+    expect(session.runtimeState().canStopReply).toBe(true)
+    const rewindWhileBurst = await session.retry('retry-during-burst')
+    expect(rewindWhileBurst.success).toBe(false)
+    expect(rewindWhileBurst.code).toBe('conflict')
+
     const stopped = await session.stopReply()
     expect(stopped.ok).toBe(true)
     await new Promise((r) => setTimeout(r, 100))
     expect(chatCalls).toHaveLength(1)
+    const afterStopEvents = published.slice(beforeStopEvents)
+    expect(afterStopEvents.some((ev) => ev.type === 'role_rewound' && ev.roleId === 'buddy')).toBe(
+      true
+    )
+    expect(session.runtimeState().canStopReply).toBe(false)
 
     session.dispose()
   })
