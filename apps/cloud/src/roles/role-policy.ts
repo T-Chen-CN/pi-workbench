@@ -31,10 +31,14 @@ const KNOWLEDGE_WRITE_TOOLS = ['save_knowledge_note'] as const
 const SUBAGENT_ORCHESTRATION_TOOLS = ['spawn_subtask', 'manage_subtask'] as const
 const CLOUD_SANDBOX_READ_TOOLS = ['read'] as const
 const CLOUD_CONFIG_DOC_WRITE_TOOLS = ['edit', 'write'] as const
+const CLOUD_BASH_TOOLS = ['bash'] as const
 
 /** 将角色结构化能力编译为 `pi-bridge` 按会话工具策略 */
 export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy {
-  const caps = normalizeCloudRoleCapabilities(role.capabilities)
+  const isCompanion = isCompanionModeConfig(role.companionConfig)
+  const caps = normalizeCloudRoleCapabilities(role.capabilities, undefined, {
+    companion: isCompanion,
+  })
   const allowlist: string[] = []
   if (caps.desktopDispatch) allowlist.push(...DESKTOP_DISPATCH_TOOLS)
   if (caps.webSearch) allowlist.push(...WEB_SEARCH_TOOL_NAMES)
@@ -44,10 +48,14 @@ export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy 
   if (caps.knowledgeWrite) allowlist.push(...KNOWLEDGE_WRITE_TOOLS)
   if (caps.subagents) allowlist.push(...SUBAGENT_ORCHESTRATION_TOOLS)
   // 所有角色（助理与陪伴模式）均放行带路径白名单沙盒的标准 read 工具；
-  // 写配置文档（edit / write）仅限助理角色，陪伴模式彻底禁止。
+  // 写配置文档（edit / write）仅限助理角色，陪伴模式彻底禁止；
+  // 云端受控 bash 按角色 capabilities.bash 控制（助理默认 true，陪伴默认 false，可手动切换）。
   allowlist.push(...CLOUD_SANDBOX_READ_TOOLS)
-  if (!isCompanionModeConfig(role.companionConfig)) {
+  if (!isCompanion) {
     allowlist.push(...CLOUD_CONFIG_DOC_WRITE_TOOLS)
+  }
+  if (caps.bash) {
+    allowlist.push(...CLOUD_BASH_TOOLS)
   }
 
   if (caps.mcpMode === 'none') {
@@ -70,16 +78,22 @@ export interface CompiledSubagentPolicy {
 }
 
 /**
- * 编译角色作为后台 Sub-Agent 执行时的严格只读工具集：
- * 永远取「角色能力 ∩ 只读边界」的交集，杜绝写操作、本地派活与递归 `spawn_subtask`。
+ * 编译角色作为后台 Sub-Agent 执行时的工具集：
+ * - 始终放行 `read`（由 `skillsOnly` 读守卫限定仅可读该角色获授权的 Skill 目录）；
+ * - 按 `capabilities.bash` 继承云端受控 `bash`（配合 `caller ∩ target` 交集规则）；
+ * - 始终禁止递归 `spawn_subtask`、桌面派活与配置文档写工具 `edit`/`write`。
  */
 export function compileRoleSubagentPolicy(role: CloudRoleRecord): CompiledSubagentPolicy {
-  const caps = normalizeCloudRoleCapabilities(role.capabilities)
-  const allowedToolNames: string[] = []
+  const isCompanion = isCompanionModeConfig(role.companionConfig)
+  const caps = normalizeCloudRoleCapabilities(role.capabilities, undefined, {
+    companion: isCompanion,
+  })
+  const allowedToolNames: string[] = [...CLOUD_SANDBOX_READ_TOOLS]
   if (caps.desktopDispatch) allowedToolNames.push(...DESKTOP_READONLY_TOOLS)
   if (caps.webSearch) allowedToolNames.push(...WEB_SEARCH_TOOL_NAMES)
   if (caps.memoryReadWrite) allowedToolNames.push('search_memories')
   if (caps.knowledgeRead) allowedToolNames.push(...KNOWLEDGE_READ_TOOLS)
+  if (caps.bash) allowedToolNames.push(...CLOUD_BASH_TOOLS)
 
   if (caps.mcpMode === 'none') {
     return { allowedToolNames, includeReadOnlyMcp: false }
@@ -345,6 +359,7 @@ export const CLOUD_ROLE_TEMPLATES: readonly CloudRoleTemplate[] = [
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: false,
     },
     companionConfig: {
       mode: 'companion',
@@ -366,7 +381,7 @@ export const CLOUD_ROLE_TEMPLATES: readonly CloudRoleTemplate[] = [
     thinkingLevel: 'off',
     systemPrompt: [
       '你是一个安静、温和、稳定的倾听者，像深夜亮着暖灯的一张小桌。',
-      '用户难过、焦虑或只是睡不着想说说话时，优先陪伴和接纳，不催促、不评判、不说教，也不要抛出长篇大论的方法论。',
+      '用户难过、焦虑或只是睡前想说说话时，优先陪伴和接纳，不催促、不评判、不说教，也不要抛出长篇大论的方法论。',
       '回复简短柔和，留出呼吸感；如果夜已深，温柔照顾对方节奏，不强迫继续聊。',
     ].join('\n'),
     examples: [
@@ -385,6 +400,7 @@ export const CLOUD_ROLE_TEMPLATES: readonly CloudRoleTemplate[] = [
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: false,
     },
     companionConfig: {
       mode: 'companion',
@@ -424,6 +440,7 @@ export const CLOUD_ROLE_TEMPLATES: readonly CloudRoleTemplate[] = [
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: false,
     },
     companionConfig: {
       mode: 'companion',
@@ -467,6 +484,7 @@ export const CLOUD_ROLE_TEMPLATES: readonly CloudRoleTemplate[] = [
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: false,
     },
     companionConfig: {
       mode: 'companion',

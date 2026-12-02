@@ -132,7 +132,11 @@ describe('Cloud Background Sub-Agents (P0-2)', () => {
 
       expect(capturedOptions).not.toBeNull()
       expect(capturedOptions!.includeReadOnlyMcp).toBe(true)
-      expect(capturedOptions!.allowedToolNames).toEqual(SUBAGENT_READONLY_TOOL_NAMES)
+      expect(capturedOptions!.allowedToolNames).toEqual([
+        'read',
+        ...SUBAGENT_READONLY_TOOL_NAMES,
+        'bash',
+      ])
 
       const finished = completedRuns[0]
       expect(finished.status).toBe('completed')

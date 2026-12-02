@@ -278,6 +278,55 @@ export function stripCompanionSplitMarkers(rawText: string): string {
   return rawText.replace(/\s*<<SPLIT>>\s*/gi, '\n\n').trim()
 }
 
+/** 标准 Skill 目录/标识符校验（对齐 agentskills.io：小写字母/数字/连字符，≤64 字符，不以连字符起止） */
+export const CLOUD_SKILL_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
+
+export function isValidCloudSkillId(id: string): boolean {
+  return CLOUD_SKILL_ID_RE.test(id)
+}
+
+export type CloudSkillSource = 'bundled' | 'user' | 'agent'
+
+export interface CloudSkillDiagnostic {
+  type: 'warning' | 'collision'
+  message: string
+}
+
+export interface CloudSkillFileEntry {
+  /** 相对于技能根目录的 POSIX 路径（如 `SKILL.md`、`references/guide.md`、`scripts/run.py`） */
+  path: string
+  sizeBytes: number
+  editable: boolean
+}
+
+export interface CloudSkillSummary {
+  id: string
+  name: string
+  description: string
+  source: CloudSkillSource
+  editable: boolean
+  fileCount: number
+  totalBytes: number
+  assignedRoleCount: number
+  totalRoleCount: number
+  diagnostics?: CloudSkillDiagnostic[]
+  updatedAt: number | null
+}
+
+export interface CloudSkillDetail extends CloudSkillSummary {
+  content: string
+  files: CloudSkillFileEntry[]
+}
+
+export interface CloudSkillRuntimeStatus {
+  agentReady: boolean
+  busy: boolean
+  activeSubagents: number
+  skillsDirty: boolean
+  skillsRevision: number
+  appliedSkillsRevision: number
+}
+
 export interface CloudRoleCapabilities {
   webSearch: boolean
   knowledgeRead: boolean
@@ -289,6 +338,10 @@ export interface CloudRoleCapabilities {
   mcpMode: CloudRoleMcpMode
   mcpServerIds?: string[]
   allowAsSubagent: boolean
+  /** 云端受控 Bash 执行权限（缺省：助理角色默认 true，陪伴角色默认 false） */
+  bash?: boolean
+  /** 按角色排除的 Skill ID 列表（默认全选，列入此表的 Skill 对本角色不可见且不可读） */
+  disabledSkillIds?: string[]
 }
 
 export const DEFAULT_CLOUD_ROLE_CAPABILITIES: CloudRoleCapabilities = {
@@ -301,6 +354,8 @@ export const DEFAULT_CLOUD_ROLE_CAPABILITIES: CloudRoleCapabilities = {
   subagents: true,
   mcpMode: 'all',
   allowAsSubagent: false,
+  bash: true,
+  disabledSkillIds: [],
 }
 
 export function isValidCloudRoleId(id: string): boolean {
@@ -313,7 +368,8 @@ export function isCloudRoleAvatar(value: unknown): value is CloudRoleAvatar {
 
 export function normalizeCloudRoleCapabilities(
   raw: unknown,
-  fallback: CloudRoleCapabilities = DEFAULT_CLOUD_ROLE_CAPABILITIES
+  fallback: CloudRoleCapabilities = DEFAULT_CLOUD_ROLE_CAPABILITIES,
+  options?: { companion?: boolean }
 ): CloudRoleCapabilities {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
   const mcpMode: CloudRoleMcpMode =
@@ -326,6 +382,21 @@ export function normalizeCloudRoleCapabilities(
         .map((item) => item.trim().slice(0, 128))
         .slice(0, 64)
     : fallback.mcpServerIds
+  const rawDisabledSkills = Array.isArray(obj.disabledSkillIds)
+    ? obj.disabledSkillIds
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => isValidCloudSkillId(item))
+        .slice(0, 128)
+    : (fallback.disabledSkillIds ?? [])
+  const disabledSkillIds = Array.from(new Set(rawDisabledSkills))
+  const defaultBash =
+    options?.companion === true
+      ? false
+      : typeof fallback.bash === 'boolean'
+        ? fallback.bash
+        : true
+  const bash = typeof obj.bash === 'boolean' ? obj.bash : defaultBash
   return {
     webSearch: typeof obj.webSearch === 'boolean' ? obj.webSearch : fallback.webSearch,
     knowledgeRead:
@@ -342,6 +413,8 @@ export function normalizeCloudRoleCapabilities(
     ...(mcpMode === 'selected' ? { mcpServerIds: Array.from(new Set(rawServerIds ?? [])) } : {}),
     allowAsSubagent:
       typeof obj.allowAsSubagent === 'boolean' ? obj.allowAsSubagent : fallback.allowAsSubagent,
+    bash,
+    ...(disabledSkillIds.length > 0 ? { disabledSkillIds } : {}),
   }
 }
 
@@ -932,6 +1005,8 @@ export const cloudRoleCapabilitiesSchema = z
     mcpMode: z.enum(['all', 'selected', 'none']),
     mcpServerIds: z.array(idStr).max(64).optional(),
     allowAsSubagent: z.boolean(),
+    bash: z.boolean().optional(),
+    disabledSkillIds: z.array(idStr).max(128).optional(),
   })
   .loose()
 

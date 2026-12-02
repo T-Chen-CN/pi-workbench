@@ -19,6 +19,7 @@ import {
   CLOUD_DEFAULT_ROLE_ID,
   DEFAULT_CLOUD_ROLE_CAPABILITIES,
   isCloudRoleAvatar,
+  isCompanionModeConfig,
   normalizeCloudRoleCapabilities,
   normalizeCloudRoleCompanionConfig,
   type CloudRoleAvatar,
@@ -630,7 +631,11 @@ function rowToRoleRecord(row: RoleDbRow): CloudRoleRecord {
     sessionId: row.session_id ?? null,
     modelId: row.model_id ?? null,
     thinkingLevel: row.thinking_level ?? null,
-    capabilities: normalizeCloudRoleCapabilities(parseJsonSafe<unknown>(row.capabilities_json, {})),
+    capabilities: normalizeCloudRoleCapabilities(
+      parseJsonSafe<unknown>(row.capabilities_json, {}),
+      undefined,
+      { companion: isCompanionModeConfig(parsedCompanion) }
+    ),
     memoryPolicy,
     knowledgeTags,
     useGlobalUserProfile: row.use_global_user_profile !== 0,
@@ -4341,7 +4346,11 @@ export class CloudStore {
         role.sessionId ?? null,
         role.modelId ?? null,
         role.thinkingLevel ?? null,
-        JSON.stringify(normalizeCloudRoleCapabilities(role.capabilities)),
+        JSON.stringify(
+          normalizeCloudRoleCapabilities(role.capabilities, undefined, {
+            companion: isCompanionModeConfig(role.companionConfig),
+          })
+        ),
         role.memoryPolicy,
         JSON.stringify(role.knowledgeTags),
         role.useGlobalUserProfile === false ? 0 : 1,

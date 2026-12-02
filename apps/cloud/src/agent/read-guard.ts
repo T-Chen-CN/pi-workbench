@@ -24,6 +24,10 @@ import {
   isCompanionModeConfig,
   isValidCloudRoleId,
 } from 'pi-bridge'
+import {
+  CLOUD_SKILL_ALLOWED_EXTENSIONS,
+  isSkillAllowedForRole,
+} from '../skills/skill-service.js'
 import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 
 const MAX_CLOUD_READ_BYTES = 256 * 1024
@@ -33,13 +37,6 @@ const ROLE_TOP_LEVEL_READABLE_DOCS: ReadonlySet<string> = new Set([
   'EXAMPLES.md',
 ])
 const ROLE_READABLE_SUBDIRS: ReadonlySet<string> = new Set(['memory', 'notes'])
-const SKILL_READABLE_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.md',
-  '.txt',
-  '.json',
-  '.yaml',
-  '.yml',
-])
 
 export interface CloudReadGuardDeps {
   store: CloudStore
@@ -147,15 +144,23 @@ export async function resolveTargetSafely(
   return { ok: false, reason: 'Target path is outside the allowed cloud read sandbox.' }
 }
 
-function isReadableSkillFile(dirReal: string, canonicalPath: string): boolean {
+function resolveSkillFileId(dirReal: string, canonicalPath: string): string | null {
   const rel = relativeInsideDir(dirReal, canonicalPath)
-  if (!rel) return false
+  if (!rel) return null
   const parts = rel.split(path.sep).filter(Boolean)
-  if (parts.length === 0) return false
+  if (parts.length === 0) return null
   // 拒绝隐藏文件/目录（如 .env、.git）
-  if (parts.some((seg) => seg.startsWith('.'))) return false
-  const ext = path.extname(parts[parts.length - 1] ?? '').toLowerCase()
-  return SKILL_READABLE_EXTENSIONS.has(ext)
+  if (parts.some((seg) => seg.startsWith('.'))) return null
+  const leaf = parts[parts.length - 1] ?? ''
+  const ext = path.extname(leaf).toLowerCase()
+  if (!CLOUD_SKILL_ALLOWED_EXTENSIONS.has(ext)) return null
+  if (parts.length >= 2) {
+    return parts[0]!.trim().toLowerCase()
+  }
+  if (ext === '.md') {
+    return path.basename(leaf, ext).trim().toLowerCase()
+  }
+  return null
 }
 
 function resolveRoleSubpathAllowed(
@@ -213,7 +218,8 @@ export async function resolveCloudReadAccess(
   deps: CloudReadGuardDeps,
   rawPath: unknown,
   roleId?: string,
-  cwdOverride?: string
+  cwdOverride?: string,
+  options?: { skillsOnly?: boolean }
 ): Promise<CloudReadAccessDecision> {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     return { allowed: false, reason: 'read requires a non-empty file path.' }
@@ -248,68 +254,76 @@ export async function resolveCloudReadAccess(
   const memoryDirReal = path.join(realDataDir, 'memory')
   const rolesRootReal = path.join(realDataDir, 'roles')
 
-  // 1. 全局配置类 MD 文档（严格限定白名单文件名，绝不放行 memories.json / dreams.json / *.bak）
-  if (samePath(canonicalPath, path.join(memoryDirReal, 'USER.md'))) {
-    if (caller.isDefault || caller.useGlobalUserProfile !== false) {
-      return { allowed: true, canonicalPath }
+  if (!options?.skillsOnly) {
+    // 1. 全局配置类 MD 文档（严格限定白名单文件名，绝不放行 memories.json / dreams.json / *.bak）
+    if (samePath(canonicalPath, path.join(memoryDirReal, 'USER.md'))) {
+      if (caller.isDefault || caller.useGlobalUserProfile !== false) {
+        return { allowed: true, canonicalPath }
+      }
+      return {
+        allowed: false,
+        reason: 'Global USER.md is disabled for this role (useGlobalUserProfile=false).',
+      }
     }
-    return {
-      allowed: false,
-      reason: 'Global USER.md is disabled for this role (useGlobalUserProfile=false).',
+    if (samePath(canonicalPath, path.join(memoryDirReal, 'AGENTS.md'))) {
+      if (isCompanion) {
+        return { allowed: false, reason: 'Global AGENTS.md is not accessible in companion mode.' }
+      }
+      if (caller.isDefault || caller.memoryPolicy !== 'role_only') {
+        return { allowed: true, canonicalPath }
+      }
+      return {
+        allowed: false,
+        reason: 'Global AGENTS.md is outside this role memory policy (role_only).',
+      }
     }
-  }
-  if (samePath(canonicalPath, path.join(memoryDirReal, 'AGENTS.md'))) {
-    if (isCompanion) {
-      return { allowed: false, reason: 'Global AGENTS.md is not accessible in companion mode.' }
+    if (samePath(canonicalPath, path.join(memoryDirReal, 'SOUL.md'))) {
+      if (caller.isDefault) {
+        return { allowed: true, canonicalPath }
+      }
+      return { allowed: false, reason: 'Only the default chief role can read legacy memory/SOUL.md.' }
     }
-    if (caller.isDefault || caller.memoryPolicy !== 'role_only') {
-      return { allowed: true, canonicalPath }
+
+    // 2. 角色目录白名单 MD（roles/<id>/{SOUL,USER,EXAMPLES}.md 及预留 memory/notes/*.md）
+    const roleMatch = resolveRoleSubpathAllowed(rolesRootReal, canonicalPath, caller)
+    if (roleMatch.matched) {
+      return roleMatch.allowed
+        ? { allowed: true, canonicalPath }
+        : { allowed: false, reason: roleMatch.reason ?? 'Path is outside the allowed cloud read sandbox.' }
     }
-    return {
-      allowed: false,
-      reason: 'Global AGENTS.md is outside this role memory policy (role_only).',
-    }
-  }
-  if (samePath(canonicalPath, path.join(memoryDirReal, 'SOUL.md'))) {
-    if (caller.isDefault) {
-      return { allowed: true, canonicalPath }
-    }
-    return { allowed: false, reason: 'Only the default chief role can read legacy memory/SOUL.md.' }
   }
 
-  // 2. 角色目录白名单 MD（roles/<id>/{SOUL,USER,EXAMPLES}.md 及预留 memory/notes/*.md）
-  const roleMatch = resolveRoleSubpathAllowed(rolesRootReal, canonicalPath, caller)
-  if (roleMatch.matched) {
-    return roleMatch.allowed
-      ? { allowed: true, canonicalPath }
-      : { allowed: false, reason: roleMatch.reason ?? 'Path is outside the allowed cloud read sandbox.' }
-  }
-
-  // 3. 技能目录：用户自定义 skills/ 全角色可读；内置工程技能与 agentDir/skills 仅助理角色可读
-  if (isReadableSkillFile(realUserSkills, canonicalPath)) {
-    return { allowed: true, canonicalPath }
-  }
-  if (!isCompanion) {
-    if (realBundledSkills && isReadableSkillFile(realBundledSkills, canonicalPath)) {
-      return { allowed: true, canonicalPath }
-    }
-    const agentSkillsReal = path.join(realAgentDir, 'skills')
-    if (isReadableSkillFile(agentSkillsReal, canonicalPath)) {
-      return { allowed: true, canonicalPath }
+  // 3. 技能目录：所有角色（助理、陪伴、后台子任务）均统一按角色 `disabledSkillIds` 排除表放行
+  const skillRoots = [
+    realUserSkills,
+    realBundledSkills,
+    path.join(realAgentDir, 'skills'),
+  ].filter((dir): dir is string => Boolean(dir))
+  for (const rootDir of skillRoots) {
+    const skillId = resolveSkillFileId(rootDir, canonicalPath)
+    if (skillId) {
+      if (isSkillAllowedForRole(caller, skillId)) {
+        return { allowed: true, canonicalPath }
+      }
+      return {
+        allowed: false,
+        reason: `Skill "${skillId}" is disabled for role "${caller.name}".`,
+      }
     }
   }
 
   return {
     allowed: false,
-    reason:
-      'Path is outside the allowed cloud read sandbox. Only whitelisted config Markdown docs and cloud skill files may be read.',
+    reason: options?.skillsOnly
+      ? 'Path is outside the allowed skill directory sandbox for this background subtask.'
+      : 'Path is outside the allowed cloud read sandbox. Only whitelisted config Markdown docs and authorized cloud skill files may be read.',
   }
 }
 
 /** 构造挂在云端会话上的 Pi SDK `tool_call` 拦截扩展，对所有 `read` 调用实施强路径沙盒 */
 export function createCloudReadGuardExtension(
   deps: CloudReadGuardDeps,
-  options: { roleId?: string } = {}
+  options: { roleId?: string; skillsOnly?: boolean } = {}
 ): ExtensionFactory {
   const roleId = options.roleId?.trim() || CLOUD_DEFAULT_ROLE_ID
   return (pi) => {
@@ -324,7 +338,9 @@ export function createCloudReadGuardExtension(
         return { block: true, reason: 'Tool call was aborted.' }
       }
       const params = ev.input ?? ev.args ?? {}
-      const decision = await resolveCloudReadAccess(deps, params.path, roleId, ctx?.cwd)
+      const decision = await resolveCloudReadAccess(deps, params.path, roleId, ctx?.cwd, {
+        skillsOnly: options.skillsOnly,
+      })
       if (decision.allowed) return undefined
       return { block: true, reason: decision.reason }
     })

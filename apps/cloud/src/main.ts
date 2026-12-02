@@ -6,7 +6,7 @@
  */
 
 import { createServer, type IncomingMessage, type Server } from 'http'
-import { existsSync, promises as fs, realpathSync } from 'fs'
+import { existsSync, promises as fs } from 'fs'
 import * as path from 'path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
@@ -21,6 +21,7 @@ import {
   type CloudAwaySummary,
   type CloudAwaySummaryItem,
   type CloudEvent,
+  type CloudSkillRuntimeStatus,
   type CloudSnapshot,
   type CloudTaskSnapshot,
   type CloudWorkspaceInfo,
@@ -67,7 +68,9 @@ import {
   isCloudFileWriteToolName,
   prepareCloudFileWriteApproval,
 } from './agent/doc-tools.js'
+import { CloudBashRuntime, createCloudBashToolExtension } from './agent/bash-tool.js'
 import { createCloudReadGuardExtension } from './agent/read-guard.js'
+import { CloudSkillService } from './skills/skill-service.js'
 import {
   createCloudKnowledgeToolsExtension,
   createCloudMemoryToolsExtension,
@@ -129,6 +132,11 @@ export interface CloudServer {
   proactiveEngine: CloudProactiveEngine
   voiceService: CloudVoiceService
   roleWizard: CloudRoleWizardService
+  skillService: CloudSkillService
+  restartRuntime: () => Promise<
+    | { ok: true; reloaded: boolean; message: string; runtime: CloudSkillRuntimeStatus }
+    | { ok: false; busy?: boolean; error: string; runtime: CloudSkillRuntimeStatus }
+  >
   hub: Hub
   dispatcher: TaskDispatcher
   session: CloudSession
@@ -247,6 +255,31 @@ export async function createCloudServer(
     encryptionKey: config.encryptionKey,
     ...(hooks.voiceFetch ? { fetchImpl: hooks.voiceFetch } : {}),
     logger,
+  })
+  const userSkillsDir = config.userSkillsDir || path.join(config.dataDir, 'skills')
+  await fs.mkdir(userSkillsDir, { recursive: true }).catch(() => undefined)
+  const skillService = new CloudSkillService({
+    store,
+    userSkillsDir,
+    ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
+    agentDir: config.agentDir,
+  })
+  let bashRuntime = new CloudBashRuntime({
+    workspaceDir: config.workspaceDir,
+    userSkillsDir,
+    ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
+  })
+  const resolveSkillPaths = (): string[] =>
+    [config.bundledSkillsDir, userSkillsDir].filter((dir): dir is string =>
+      Boolean(dir && existsSync(dir))
+    )
+  const buildReadGuardDeps = () => ({
+    store,
+    dataDir: config.dataDir,
+    agentDir: config.agentDir,
+    workspaceDir: config.workspaceDir,
+    ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
+    userSkillsDir,
   })
 
   // D9：生产环境若尚无管理员账号且未显式提供 PI_CLOUD_SETUP_TOKEN，
@@ -706,19 +739,25 @@ export async function createCloudServer(
             }
           },
         })),
-    buildExtensionFactories: (targetRole, callerRole) => {
+    getSkillPaths: resolveSkillPaths,
+    buildExtensionFactories: (targetRole, callerRole, opts) => {
       const effectiveMemoryCtx = resolveEffectiveSubagentMemoryContext(
         callerRole ?? null,
         targetRole ?? null
       )
-      const effectiveKnowledgeRole = targetRole ?? callerRole ?? null
-      return [
+      const effectiveRole = targetRole ?? callerRole ?? null
+      const effectiveRoleId = effectiveRole?.id ?? CLOUD_DEFAULT_ROLE_ID
+      const factories = [
         createCloudWebGuardExtension(logger),
+        createCloudReadGuardExtension(buildReadGuardDeps(), {
+          roleId: effectiveRoleId,
+          skillsOnly: true,
+        }),
         createCloudToolsExtension({
           store,
           hub,
           dispatcher,
-          roleId: targetRole?.id ?? callerRole?.id,
+          roleId: effectiveRoleId,
         }),
         createCloudMemoryToolsExtension(
           memoryStore,
@@ -733,11 +772,20 @@ export async function createCloudServer(
         ),
         createCloudKnowledgeToolsExtension(knowledge, {
           allowWrite: false,
-          ...(effectiveKnowledgeRole?.knowledgeTags?.length
-            ? { getPreferredTags: () => effectiveKnowledgeRole.knowledgeTags }
+          ...(effectiveRole?.knowledgeTags?.length
+            ? { getPreferredTags: () => effectiveRole.knowledgeTags }
             : {}),
         }),
       ]
+      if (opts?.allowBash) {
+        factories.push(
+          createCloudBashToolExtension(
+            { store, runtime: bashRuntime },
+            { roleId: effectiveRoleId, allowOverride: true }
+          )
+        )
+      }
+      return factories
     },
     readRoleSoul: (role) => readRoleSoulFromDisk(config.dataDir, role.id, role.systemPrompt),
     onCompleted: async (run) => {
@@ -1000,6 +1048,12 @@ export async function createCloudServer(
     proactiveEngine,
     voiceService,
     roleWizard,
+    skillService,
+    onSkillsChanged: () => {
+      skillsRevision += 1
+    },
+    getSkillRuntimeStatus: () => getSkillRuntimeStatus(),
+    onRestartRuntime: () => restartRuntime(),
     onReactionUpdated: (roleId, messageId, reactions) => {
       hub.publish({ type: 'reaction_updated', roleId, messageId, reactions, at: Date.now() })
     },
@@ -1595,6 +1649,100 @@ export async function createCloudServer(
   let appliedMcpRevision = 0
   let webSearchRevision = 0
   let appliedWebSearchRevision = 0
+  /** 云端 Skills 文件变更版本号；与已应用版本不一致时在 UI 提示用户显性重启云端 Agent 运行时 */
+  let skillsRevision = 0
+  let appliedSkillsRevision = 0
+
+  function getSkillRuntimeStatus(): CloudSkillRuntimeStatus {
+    return {
+      agentReady,
+      busy: sessionPool.hasAnyBusy(),
+      activeSubagents: subagents.activeCount,
+      skillsDirty: skillsRevision !== appliedSkillsRevision,
+      skillsRevision,
+      appliedSkillsRevision,
+    }
+  }
+
+  /** 显性重启云端 Agent 运行时：忙碌态安全拒绝，空闲态清理残留 bash 子进程并平滑重扫全部 Skills */
+  async function restartRuntime(): Promise<
+    | { ok: true; reloaded: boolean; message: string; runtime: CloudSkillRuntimeStatus }
+    | { ok: false; busy?: boolean; error: string; runtime: CloudSkillRuntimeStatus }
+  > {
+    if (closing) {
+      return {
+        ok: false,
+        error: 'Cloud service is shutting down.',
+        runtime: getSkillRuntimeStatus(),
+      }
+    }
+    if (sessionPool.hasAnyBusy() || subagents.activeCount > 0) {
+      return {
+        ok: false,
+        busy: true,
+        error:
+          'Cannot restart runtime while a role is replying or a background subtask is running. Wait for completion or stop active turns first.',
+        runtime: getSkillRuntimeStatus(),
+      }
+    }
+    if (applyingConfig) {
+      await applyingConfig
+    }
+    const resolved = resolveConfig() ?? lastGoodConfig
+    if (!resolved) {
+      appliedSkillsRevision = skillsRevision
+      return {
+        ok: true,
+        reloaded: false,
+        message: 'Cloud model is not configured yet; updated skills will load automatically once ready.',
+        runtime: getSkillRuntimeStatus(),
+      }
+    }
+    let restarted = false
+    applyingConfig = (async () => {
+      approvalBroker.dispose('Cloud agent runtime is restarting.')
+      bashRuntime.dispose()
+      bashRuntime = new CloudBashRuntime({
+        workspaceDir: config.workspaceDir,
+        userSkillsDir,
+        ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
+      })
+      agentReady = false
+      runningConfigStamp = null
+      sessionPool.detachAllAfterAgentDispose()
+      await agent.dispose().catch((error) => {
+        logger.warn('[cloud] agent dispose failed during explicit runtime restart:', error)
+      })
+      restarted = await startAgent(resolved)
+    })()
+    try {
+      await applyingConfig
+    } finally {
+      applyingConfig = null
+    }
+    if (!restarted) {
+      return {
+        ok: false,
+        error: 'Failed to restart cloud agent runtime.',
+        runtime: getSkillRuntimeStatus(),
+      }
+    }
+    const skillCount = (await skillService.listSkills()).length
+    hub.publish({
+      type: 'notice',
+      level: 'info',
+      text: `云端 Agent 运行时已重启，已加载 ${skillCount} 个技能`,
+      at: Date.now(),
+      key: `runtime-restart-${appliedSkillsRevision}-${Date.now()}`,
+    })
+    logger.info(`[cloud] cloud agent runtime explicitly restarted (${skillCount} skill(s))`)
+    return {
+      ok: true,
+      reloaded: true,
+      message: `Cloud agent runtime restarted (${skillCount} skill(s) loaded).`,
+      runtime: getSkillRuntimeStatus(),
+    }
+  }
 
   interface ResolvedCloudConfig {
     stamp: number
@@ -1827,6 +1975,7 @@ export async function createCloudServer(
   async function startAgent(resolved: ResolvedCloudConfig): Promise<boolean> {
     const targetMcpRevision = mcpRevision
     const targetWebSearchRevision = webSearchRevision
+    const targetSkillsRevision = skillsRevision
     // 必须在 AgentManager 加载 pi-web-access 扩展之前固定 PI_CODING_AGENT_DIR 并落盘 web-search.json
     await applyCloudWebSearchRuntime(
       config.agentDir,
@@ -1838,33 +1987,9 @@ export async function createCloudServer(
     const enabledMcpServers = loadCloudMcpServers(store, config.encryptionKey, logger).filter(
       (server) => server.enabled
     )
-    const userSkillsDir = config.userSkillsDir || path.join(config.dataDir, 'skills')
     await fs.mkdir(userSkillsDir, { recursive: true }).catch(() => undefined)
-    const additionalSkillPaths = [config.bundledSkillsDir, userSkillsDir].filter(
-      (dir): dir is string => Boolean(dir && existsSync(dir))
-    )
-    const normPath = (p: string) => {
-      let resolved = path.resolve(p)
-      try {
-        resolved = realpathSync(resolved)
-      } catch {
-        // 尚不存在时保持 path.resolve
-      }
-      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-    }
-    const userSkillsNorm = normPath(userSkillsDir)
-    const isInsideUserSkillsDir = (filePath: string): boolean => {
-      const rel = path.relative(userSkillsNorm, normPath(filePath))
-      return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
-    }
-    const readGuardDeps = {
-      store,
-      dataDir: config.dataDir,
-      agentDir: config.agentDir,
-      workspaceDir: config.workspaceDir,
-      ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
-      userSkillsDir,
-    }
+    const additionalSkillPaths = resolveSkillPaths()
+    const readGuardDeps = buildReadGuardDeps()
     const result = await agent.initialize({
       workspaceDir: config.workspaceDir,
       agentDir: config.agentDir,
@@ -1873,19 +1998,10 @@ export async function createCloudServer(
       modelsStore,
       allowModelNetwork: hooks.allowModelNetwork ?? true,
       logger,
-      // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；按角色动态裁剪工具与 MCP 白名单
+      // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；按角色动态裁剪工具、Skills 排除表与 MCP 白名单
       builtinExtensions: { approval: false, plan: false, worktree: false },
       webAccessExtensionPaths,
       additionalSkillPaths: additionalSkillPaths.length > 0 ? additionalSkillPaths : undefined,
-      resolveSessionSkillsFilter: (sessionId) => {
-        const roleId = sessionPool.resolveRoleIdForSession(sessionId)
-        const role = store.getRole(roleId)
-        if (role && isCompanionModeConfig(role.companionConfig)) {
-          // 陪伴模式不加载内置工程配置类技能，仅放行用户放入 dataDir/skills 的自定义技能
-          return (skill) => isInsideUserSkillsDir(skill.filePath)
-        }
-        return undefined
-      },
       toolAllowlist: [...CLOUD_TOOL_NAMES],
       allowMcpTools: true,
       mcpServers: enabledMcpServers,
@@ -1903,6 +2019,7 @@ export async function createCloudServer(
         return [
           approvalBroker.createExtension(roleId),
           createCloudReadGuardExtension(readGuardDeps, { roleId }),
+          createCloudBashToolExtension({ store, runtime: bashRuntime }, { roleId }),
           createCloudToolsExtension({ store, hub, dispatcher, roleId }),
           createCloudMemoryToolsExtension(memoryStore, {
             scoreQuery: (query) => embeddingService.scoreMemoriesForQuery(query),
@@ -2035,6 +2152,7 @@ export async function createCloudServer(
     runningConfigStamp = resolved.stamp
     appliedMcpRevision = targetMcpRevision
     appliedWebSearchRevision = targetWebSearchRevision
+    appliedSkillsRevision = targetSkillsRevision
     lastGoodConfig = resolved
     hub.publish({ type: 'cloud_status', roleId: CLOUD_DEFAULT_ROLE_ID, status: 'idle' })
     logger.info(`[cloud] cloud agent ready (${resolved.providerId} / ${resolved.model})`)
@@ -2281,6 +2399,8 @@ export async function createCloudServer(
     proactiveEngine,
     voiceService,
     roleWizard,
+    skillService,
+    restartRuntime,
     hub,
     dispatcher,
     session,
@@ -2343,6 +2463,7 @@ export async function createCloudServer(
         proactiveEngine.stop()
         roleWizard.dispose()
         approvalBroker.dispose('Cloud service is shutting down.')
+        bashRuntime.dispose()
         subagents.dispose()
         hub.stop()
         wsServer.close()

@@ -17,6 +17,14 @@ import type {
   McpToolInfo,
   McpTransportType,
 } from 'pi-bridge/mcp'
+import type {
+  CloudSkillDetail,
+  CloudSkillDiagnostic,
+  CloudSkillFileEntry,
+  CloudSkillRuntimeStatus,
+  CloudSkillSource,
+  CloudSkillSummary,
+} from 'pi-bridge/protocol'
 
 export type {
   McpServerInput,
@@ -26,6 +34,12 @@ export type {
   McpTestResult,
   McpToolInfo,
   McpTransportType,
+  CloudSkillDetail,
+  CloudSkillDiagnostic,
+  CloudSkillFileEntry,
+  CloudSkillRuntimeStatus,
+  CloudSkillSource,
+  CloudSkillSummary,
 }
 
 // ============================================================================
@@ -622,8 +636,10 @@ export interface CloudRoleCapabilitiesContract {
   schedules: boolean
   desktopDispatch: boolean
   subagents: boolean
+  bash?: boolean
   mcpMode: CloudRoleMcpModeContract
   mcpServerIds?: string[]
+  disabledSkillIds?: string[]
   allowAsSubagent: boolean
 }
 
@@ -1392,6 +1408,104 @@ export interface CloudMcpTestInput {
 export interface CloudMcpTestResult {
   success: boolean
   result?: McpTestResult
+  error?: string
+}
+
+// 云端 Skills 管理与显式运行时重启代理（桌面端转发云端 /v1/skills* 与 /v1/runtime/restart）
+export interface CloudSkillsListResult {
+  success: boolean
+  skills: CloudSkillSummary[]
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudSkillsGetResult {
+  success: boolean
+  skill?: CloudSkillDetail
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudSkillsSaveInput {
+  id: string
+  content: string
+}
+
+export interface CloudSkillsSaveResult {
+  success: boolean
+  skill?: CloudSkillDetail
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudSkillsReadFileInput {
+  id: string
+  path: string
+}
+
+export interface CloudSkillsReadFileResult {
+  success: boolean
+  path?: string
+  content?: string
+  editable?: boolean
+  error?: string
+}
+
+export interface CloudSkillsSaveFileInput {
+  id: string
+  path: string
+  content: string
+}
+
+export interface CloudSkillsSaveFileResult {
+  success: boolean
+  skill?: CloudSkillDetail
+  path?: string
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudSkillsDeleteFileInput {
+  id: string
+  path: string
+}
+
+export interface CloudSkillsDeleteFileResult {
+  success: boolean
+  skill?: CloudSkillDetail
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudSkillsImportZipInput {
+  base64: string
+  skillId?: string
+  overwrite?: boolean
+}
+
+export interface CloudSkillsImportZipResult {
+  success: boolean
+  skill?: CloudSkillDetail
+  importedFiles?: string[]
+  skippedFiles?: string[]
+  overwritten?: boolean
+  runtime?: CloudSkillRuntimeStatus
+  conflict?: boolean
+  error?: string
+}
+
+export interface CloudSkillsDeleteResult {
+  success: boolean
+  runtime?: CloudSkillRuntimeStatus
+  error?: string
+}
+
+export interface CloudRuntimeRestartResult {
+  success: boolean
+  reloaded?: boolean
+  message?: string
+  runtime?: CloudSkillRuntimeStatus
+  busy?: boolean
   error?: string
 }
 
@@ -2223,6 +2337,15 @@ export const IPC_INVOKE_CHANNELS = {
   cloudMcpSave: 'cloud:mcp:save',
   cloudMcpDelete: 'cloud:mcp:delete',
   cloudMcpTest: 'cloud:mcp:test',
+  cloudSkillsList: 'cloud:skills:list',
+  cloudSkillsGet: 'cloud:skills:get',
+  cloudSkillsSave: 'cloud:skills:save',
+  cloudSkillsReadFile: 'cloud:skills:readFile',
+  cloudSkillsSaveFile: 'cloud:skills:saveFile',
+  cloudSkillsDeleteFile: 'cloud:skills:deleteFile',
+  cloudSkillsImportZip: 'cloud:skills:importZip',
+  cloudSkillsDelete: 'cloud:skills:delete',
+  cloudRuntimeRestart: 'cloud:runtime:restart',
   cloudWebSearchGet: 'cloud:webSearch:get',
   cloudWebSearchSave: 'cloud:webSearch:save',
   cloudSchedulesList: 'cloud:schedules:list',
@@ -2815,6 +2938,27 @@ export interface IpcInvokeContract {
   'cloud:mcp:save': { args: [input: McpServerSaveInput]; result: CloudMcpSaveResult }
   'cloud:mcp:delete': { args: [id: string]; result: CloudMcpDeleteResult }
   'cloud:mcp:test': { args: [payload: CloudMcpTestInput]; result: CloudMcpTestResult }
+  'cloud:skills:list': { args: []; result: CloudSkillsListResult }
+  'cloud:skills:get': { args: [id: string]; result: CloudSkillsGetResult }
+  'cloud:skills:save': { args: [input: CloudSkillsSaveInput]; result: CloudSkillsSaveResult }
+  'cloud:skills:readFile': {
+    args: [input: CloudSkillsReadFileInput]
+    result: CloudSkillsReadFileResult
+  }
+  'cloud:skills:saveFile': {
+    args: [input: CloudSkillsSaveFileInput]
+    result: CloudSkillsSaveFileResult
+  }
+  'cloud:skills:deleteFile': {
+    args: [input: CloudSkillsDeleteFileInput]
+    result: CloudSkillsDeleteFileResult
+  }
+  'cloud:skills:importZip': {
+    args: [input: CloudSkillsImportZipInput]
+    result: CloudSkillsImportZipResult
+  }
+  'cloud:skills:delete': { args: [id: string]; result: CloudSkillsDeleteResult }
+  'cloud:runtime:restart': { args: []; result: CloudRuntimeRestartResult }
   'cloud:webSearch:get': { args: []; result: CloudWebSearchGetResult }
   'cloud:webSearch:save': { args: [input: CloudWebSearchSaveInput]; result: CloudWebSearchSaveResult }
   'cloud:schedules:list': {
@@ -3398,6 +3542,22 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
     }),
   ])
 
+  const cloudSkillId = z
+    .string()
+    .trim()
+    .min(1, 'Skill id is required.')
+    .max(64, 'Skill id must be at most 64 characters.')
+    .regex(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/, 'Invalid skill id')
+  const cloudSkillRelPath = z
+    .string()
+    .trim()
+    .min(1, 'File path is required.')
+    .max(256, 'File path is too long.')
+    .refine(
+      (v) => !v.includes('\0') && !v.includes('..') && !v.startsWith('/') && !v.startsWith('\\'),
+      'Invalid skill relative path'
+    )
+
   return {
     'fs:createFile': z.tuple([safePath]),
     'fs:writeFile': z.tuple([
@@ -3550,6 +3710,42 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
           message: 'Either id or config is required.',
         }),
     ]),
+    'cloud:skills:list': z.tuple([]),
+    'cloud:skills:get': z.tuple([cloudSkillId]),
+    'cloud:skills:save': z.tuple([
+      z.object({
+        id: cloudSkillId,
+        content: z.string().max(256 * 1024),
+      }),
+    ]),
+    'cloud:skills:readFile': z.tuple([
+      z.object({
+        id: cloudSkillId,
+        path: cloudSkillRelPath,
+      }),
+    ]),
+    'cloud:skills:saveFile': z.tuple([
+      z.object({
+        id: cloudSkillId,
+        path: cloudSkillRelPath,
+        content: z.string().max(256 * 1024),
+      }),
+    ]),
+    'cloud:skills:deleteFile': z.tuple([
+      z.object({
+        id: cloudSkillId,
+        path: cloudSkillRelPath,
+      }),
+    ]),
+    'cloud:skills:importZip': z.tuple([
+      z.object({
+        base64: z.string().min(1).max(2 * 1024 * 1024),
+        skillId: cloudSkillId.optional(),
+        overwrite: z.boolean().optional(),
+      }),
+    ]),
+    'cloud:skills:delete': z.tuple([cloudSkillId]),
+    'cloud:runtime:restart': z.tuple([]),
     'cloud:webSearch:save': z.tuple([
       z.object({
         provider: z.string().min(1).max(64).nullable(),
@@ -3746,8 +3942,10 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
             schedules: z.boolean().optional(),
             desktopDispatch: z.boolean().optional(),
             subagents: z.boolean().optional(),
+            bash: z.boolean().optional(),
             mcpMode: z.enum(['all', 'selected', 'none']).optional(),
             mcpServerIds: z.array(z.string().max(64)).max(64).optional(),
+            disabledSkillIds: z.array(z.string().max(64)).max(256).optional(),
             allowAsSubagent: z.boolean().optional(),
           })
           .optional(),
@@ -3821,8 +4019,10 @@ function buildIpcInvokeSchemas(): Partial<Record<IpcInvokeChannel, z.ZodType<rea
             schedules: z.boolean().optional(),
             desktopDispatch: z.boolean().optional(),
             subagents: z.boolean().optional(),
+            bash: z.boolean().optional(),
             mcpMode: z.enum(['all', 'selected', 'none']).optional(),
             mcpServerIds: z.array(z.string().max(64)).max(64).optional(),
+            disabledSkillIds: z.array(z.string().max(64)).max(256).optional(),
             allowAsSubagent: z.boolean().optional(),
           })
           .optional(),

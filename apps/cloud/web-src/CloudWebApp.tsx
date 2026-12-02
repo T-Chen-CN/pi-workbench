@@ -35,6 +35,7 @@ import {
   CloudRoleSidebar,
   CloudScheduleManager,
   CloudSessionControls,
+  CloudSkillsManager,
   CloudSubtaskManager,
   CloudSubtaskStrip,
   CloudVoiceSettings,
@@ -75,6 +76,9 @@ import {
   type CloudScheduleRunItem,
   type CloudSessionHistoryPage,
   type CloudSessionStatusView,
+  type CloudSkillDetail,
+  type CloudSkillRuntimeStatus,
+  type CloudSkillSummary,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
   type CloudVoiceConfigView,
@@ -749,6 +753,10 @@ export const CloudWebApp: React.FC = () => {
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpMutatingId, setMcpMutatingId] = useState<string | null>(null)
   const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
+  const [skills, setSkills] = useState<CloudSkillSummary[]>([])
+  const [skillsRuntime, setSkillsRuntime] = useState<CloudSkillRuntimeStatus | null>(null)
+  const [skillsBusy, setSkillsBusy] = useState(false)
+  const [skillsLoaded, setSkillsLoaded] = useState(false)
   const [subtasksBusy, setSubtasksBusy] = useState(false)
 
   const [sessionStatus, setSessionStatus] = useState<CloudSessionStatusView | null>(null)
@@ -1188,6 +1196,27 @@ export const CloudWebApp: React.FC = () => {
     }
   }, [request])
 
+  const loadSkills = useCallback(async () => {
+    setSkillsBusy(true)
+    try {
+      const res = await request<{
+        skills?: CloudSkillSummary[]
+        runtime?: CloudSkillRuntimeStatus
+      }>('GET', '/v1/skills')
+      if (res.ok && res.payload) {
+        if (Array.isArray(res.payload.skills)) {
+          setSkills(res.payload.skills)
+        }
+        if (res.payload.runtime) {
+          setSkillsRuntime(res.payload.runtime)
+        }
+      }
+      setSkillsLoaded(true)
+    } finally {
+      setSkillsBusy(false)
+    }
+  }, [request])
+
   const loadSubtasks = useCallback(async () => {
     setSubtasksBusy(true)
     try {
@@ -1268,6 +1297,9 @@ export const CloudWebApp: React.FC = () => {
       if (!mcpLoaded && !mcpBusy) {
         void loadMcpServers()
       }
+      if (!skillsBusy) {
+        void loadSkills()
+      }
       const providerId = config?.providerId
       if (providerId) {
         const catRes = await request<{ models?: WebCatalogModel[] }>(
@@ -1279,7 +1311,7 @@ export const CloudWebApp: React.FC = () => {
         }
       }
     },
-    [loadRoles, mcpLoaded, mcpBusy, loadMcpServers, config?.providerId, request]
+    [loadRoles, mcpLoaded, mcpBusy, loadMcpServers, skillsBusy, loadSkills, config?.providerId, request]
   )
 
   const earliestHistoryIndex = useMemo(
@@ -1793,6 +1825,12 @@ export const CloudWebApp: React.FC = () => {
       void loadMcpServers()
     }
   }, [view, tab, mcpLoaded, mcpBusy, loadMcpServers])
+
+  useEffect(() => {
+    if (view === 'app' && tab === 'settings' && !skillsLoaded && !skillsBusy) {
+      void loadSkills()
+    }
+  }, [view, tab, skillsLoaded, skillsBusy, loadSkills])
 
   useEffect(() => {
     if (view === 'app' && tab === 'settings' && !notifyLoaded && !notifyBusy) {
@@ -3224,6 +3262,152 @@ export const CloudWebApp: React.FC = () => {
                       }
                     }}
                   />
+                  <CloudSkillsManager
+                    language={language}
+                    skills={skills}
+                    runtime={skillsRuntime}
+                    loading={skillsBusy}
+                    onRefresh={loadSkills}
+                    onGetSkill={async (id) => {
+                      const res = await request<{
+                        skill?: CloudSkillDetail
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('GET', `/v1/skills/${encodeURIComponent(id)}`)
+                      if (!res.ok || !res.payload?.skill) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload.runtime) setSkillsRuntime(res.payload.runtime)
+                      return { ok: true, skill: res.payload.skill }
+                    }}
+                    onSaveSkill={async (id, content) => {
+                      const res = await request<{
+                        ok?: boolean
+                        skill?: CloudSkillDetail
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('PUT', `/v1/skills/${encodeURIComponent(id)}`, { content })
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return { ok: true, skill: res.payload?.skill, runtime: res.payload?.runtime }
+                    }}
+                    onDeleteSkill={async (id) => {
+                      const res = await request<{
+                        ok?: boolean
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('DELETE', `/v1/skills/${encodeURIComponent(id)}`)
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return { ok: true, runtime: res.payload?.runtime }
+                    }}
+                    onReadFile={async (id, filePath) => {
+                      const res = await request<{
+                        path?: string
+                        content?: string
+                        editable?: boolean
+                        error?: string
+                      }>(
+                        'GET',
+                        `/v1/skills/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`
+                      )
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      return {
+                        ok: true,
+                        path: res.payload?.path ?? filePath,
+                        content: res.payload?.content ?? '',
+                        editable: Boolean(res.payload?.editable),
+                      }
+                    }}
+                    onSaveFile={async (id, filePath, content) => {
+                      const res = await request<{
+                        ok?: boolean
+                        skill?: CloudSkillDetail
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('PUT', `/v1/skills/${encodeURIComponent(id)}/file`, {
+                        path: filePath,
+                        content,
+                      })
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return { ok: true, skill: res.payload?.skill, runtime: res.payload?.runtime }
+                    }}
+                    onDeleteFile={async (id, filePath) => {
+                      const res = await request<{
+                        ok?: boolean
+                        skill?: CloudSkillDetail
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>(
+                        'DELETE',
+                        `/v1/skills/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`
+                      )
+                      if (!res.ok) {
+                        return { ok: false, error: res.payload?.error || `HTTP ${res.status}` }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return { ok: true, skill: res.payload?.skill, runtime: res.payload?.runtime }
+                    }}
+                    onImportZip={async (input) => {
+                      const res = await request<{
+                        ok?: boolean
+                        skill?: CloudSkillDetail
+                        importedFiles?: string[]
+                        skippedFiles?: string[]
+                        overwritten?: boolean
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('POST', '/v1/skills/import', input)
+                      if (!res.ok) {
+                        return {
+                          ok: false,
+                          conflict: res.status === 409,
+                          error: res.payload?.error || `HTTP ${res.status}`,
+                        }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return {
+                        ok: true,
+                        skill: res.payload?.skill,
+                        importedFiles: res.payload?.importedFiles ?? [],
+                        skippedFiles: res.payload?.skippedFiles ?? [],
+                        overwritten: Boolean(res.payload?.overwritten),
+                        runtime: res.payload?.runtime,
+                      }
+                    }}
+                    onRestartRuntime={async () => {
+                      const res = await request<{
+                        ok?: boolean
+                        reloaded?: boolean
+                        message?: string
+                        runtime?: CloudSkillRuntimeStatus
+                        error?: string
+                      }>('POST', '/v1/runtime/restart', {})
+                      if (!res.ok) {
+                        return {
+                          ok: false,
+                          busy: res.status === 409,
+                          error: res.payload?.error || `HTTP ${res.status}`,
+                        }
+                      }
+                      if (res.payload?.runtime) setSkillsRuntime(res.payload.runtime)
+                      return {
+                        ok: true,
+                        reloaded: Boolean(res.payload?.reloaded),
+                        message: res.payload?.message,
+                        runtime: res.payload?.runtime,
+                      }
+                    }}
+                  />
                 </>
               )}
             </div>
@@ -3269,6 +3453,7 @@ export const CloudWebApp: React.FC = () => {
         templates={roleTemplates}
         catalogModels={roleEditorModels}
         mcpServers={mcpServers.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled }))}
+        skills={skills}
         language={language}
         onClose={() => setRoleEditorOpen(false)}
         onSave={async (input: CloudRoleSaveInput, existingId?: string) => {

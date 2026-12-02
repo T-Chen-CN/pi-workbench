@@ -118,15 +118,19 @@ describe('Cloud Tool Approval Gate (P0-1)', () => {
 
       const onToolCall = attachExtension(broker)
 
-      // 1. Built-in cloud tools and read-only MCP tools auto-allow
+      // 1. Built-in cloud tools (including controlled cloud bash) and read-only MCP tools auto-allow
       expect(await onToolCall({ toolName: 'web_search', toolCallId: 'tc-1' })).toBeUndefined()
       expect(await onToolCall({ toolName: 'spawn_subtask', toolCallId: 'tc-2' })).toBeUndefined()
+      expect(await onToolCall({ toolName: 'bash', toolCallId: 'tc-2b' })).toBeUndefined()
       expect(
         await onToolCall({ toolName: 'mcp__gcal__list_events', toolCallId: 'tc-3' })
       ).toBeUndefined()
 
       // 2. Unknown non-MCP tool fails closed immediately
-      const unknownRes = await onToolCall({ toolName: 'bash', toolCallId: 'tc-4' })
+      const unknownRes = await onToolCall({
+        toolName: 'unknown_dangerous_tool',
+        toolCallId: 'tc-4',
+      })
       expect(unknownRes?.block).toBe(true)
 
       // 3. Non-interactive turn (e.g. unattended cron) blocks write MCP without hanging or requesting approval

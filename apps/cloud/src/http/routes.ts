@@ -12,6 +12,7 @@ import {
   CLOUD_MAX_ACTIVE_ROLES,
   cloudToolApprovalPolicySchema,
   isCloudRoleAvatar,
+  isCompanionModeConfig,
   isMcpToolName,
   isValidCloudRoleId,
   normalizeCloudRoleCapabilities,
@@ -19,6 +20,7 @@ import {
   type CloudRoleAvatar,
   type CloudRoleMemoryPolicy,
   type CloudRoleSummary,
+  type CloudSkillRuntimeStatus,
   type CloudSnapshot,
   type CloudWorkspaceInfo,
   type McpServerConfig,
@@ -145,6 +147,11 @@ import type {
   RegisterPushSubscriptionInput,
   SaveNotificationPrefsInput,
 } from '../notifications/push-service.js'
+import {
+  CLOUD_SKILL_MAX_FILE_BYTES,
+  CLOUD_SKILL_MAX_ZIP_BYTES,
+  type CloudSkillService,
+} from '../skills/skill-service.js'
 import type { TaskDispatcher } from '../tasks/dispatcher.js'
 
 export interface RouteDeps {
@@ -216,6 +223,17 @@ export interface RouteDeps {
   voiceService?: CloudVoiceService
   /** 对话式新建角色临时会话向导（方案 B：纯内存隔离，不污染任何角色） */
   roleWizard?: CloudRoleWizardService
+  /** 云端 Agent Skills 文件管理服务 */
+  skillService?: CloudSkillService
+  /** Skill 增删改导入后标记需要显性重启云端 Agent 运行时 */
+  onSkillsChanged?: () => void
+  /** 查询当前云端 Agent 运行时与 Skills 重载状态 */
+  getSkillRuntimeStatus?: () => CloudSkillRuntimeStatus
+  /** 显性重启云端 Agent 运行时以重新扫描加载全部 Skills */
+  onRestartRuntime?: () => Promise<
+    | { ok: true; reloaded: boolean; message: string; runtime: CloudSkillRuntimeStatus }
+    | { ok: false; busy?: boolean; error: string; runtime: CloudSkillRuntimeStatus }
+  >
   /** 消息轻量反应变更后广播 `reaction_updated` 事件 */
   onReactionUpdated?: (roleId: string, messageId: string, reactions: string[]) => void
   /** 远端模型目录缓存（与 AgentManager 共用同一份 `models-store.json`） */
@@ -1718,6 +1736,10 @@ export function buildRouter(deps: RouteDeps): Router {
         ? Math.floor(body.sortOrder)
         : maxSort + 10
     const now = Date.now()
+    const companionConfig =
+      body?.companionConfig !== undefined
+        ? normalizeCloudRoleCompanionConfig(body.companionConfig)
+        : undefined
     const record: CloudRoleRecord = {
       id,
       slug,
@@ -1728,14 +1750,14 @@ export function buildRouter(deps: RouteDeps): Router {
       sessionId: null,
       modelId,
       thinkingLevel: rawThinking,
-      capabilities: normalizeCloudRoleCapabilities(body?.capabilities),
+      capabilities: normalizeCloudRoleCapabilities(body?.capabilities, undefined, {
+        companion: isCompanionModeConfig(companionConfig),
+      }),
       memoryPolicy: normalizeRoleMemoryPolicy(body?.memoryPolicy),
       knowledgeTags: normalizeKnowledgeTags(body?.knowledgeTags),
       useGlobalUserProfile:
         typeof body?.useGlobalUserProfile === 'boolean' ? body.useGlobalUserProfile : true,
-      ...(body?.companionConfig !== undefined
-        ? { companionConfig: normalizeCloudRoleCompanionConfig(body.companionConfig) }
-        : {}),
+      ...(companionConfig ? { companionConfig } : {}),
       isDefault: false,
       archived: false,
       sortOrder,
@@ -1857,6 +1879,10 @@ export function buildRouter(deps: RouteDeps): Router {
       }
     }
 
+    const nextCompanionConfig =
+      body?.companionConfig !== undefined
+        ? normalizeCloudRoleCompanionConfig(body.companionConfig, existing.companionConfig)
+        : existing.companionConfig
     const updated: CloudRoleRecord = {
       ...existing,
       slug: nextSlug,
@@ -1877,7 +1903,9 @@ export function buildRouter(deps: RouteDeps): Router {
       thinkingLevel: rawThinking,
       capabilities:
         body?.capabilities !== undefined
-          ? normalizeCloudRoleCapabilities(body.capabilities, existing.capabilities)
+          ? normalizeCloudRoleCapabilities(body.capabilities, existing.capabilities, {
+              companion: isCompanionModeConfig(nextCompanionConfig),
+            })
           : existing.capabilities,
       memoryPolicy:
         body?.memoryPolicy !== undefined
@@ -1891,16 +1919,7 @@ export function buildRouter(deps: RouteDeps): Router {
         typeof body?.useGlobalUserProfile === 'boolean'
           ? body.useGlobalUserProfile
           : existing.useGlobalUserProfile !== false,
-      ...(body?.companionConfig !== undefined
-        ? {
-            companionConfig: normalizeCloudRoleCompanionConfig(
-              body.companionConfig,
-              existing.companionConfig
-            ),
-          }
-        : existing.companionConfig
-          ? { companionConfig: existing.companionConfig }
-          : {}),
+      ...(nextCompanionConfig !== undefined ? { companionConfig: nextCompanionConfig } : {}),
       archived: nextArchived,
       sortOrder:
         typeof body?.sortOrder === 'number' && Number.isFinite(body.sortOrder)
@@ -2631,6 +2650,177 @@ export function buildRouter(deps: RouteDeps): Router {
     const reactions = deps.store.removeMessageReaction(id, messageId, reactionKey)
     deps.onReactionUpdated?.(id, messageId, reactions)
     return { ok: true, messageId, reactions }
+  })
+
+  // ------------------------------ 云端 Agent Skills 管理与显性重启运行时 ------------------------------
+
+  const requireSkillService = (): CloudSkillService => {
+    if (!deps.skillService) throw new HttpError(503, 'Skill service not initialized')
+    return deps.skillService
+  }
+
+  const readRuntimeStatus = (): CloudSkillRuntimeStatus =>
+    deps.getSkillRuntimeStatus?.() ?? {
+      agentReady: Boolean(deps.isAgentReady?.()),
+      busy: false,
+      activeSubagents: 0,
+      skillsDirty: false,
+      skillsRevision: 0,
+      appliedSkillsRevision: 0,
+    }
+
+  const toSkillHttpError = (err: { code: string; error: string }): HttpError => {
+    const status =
+      err.code === 'not_found'
+        ? 404
+        : err.code === 'conflict'
+          ? 409
+          : err.code === 'readonly'
+            ? 403
+            : err.code === 'too_large'
+              ? 413
+              : 400
+    return new HttpError(status, err.error)
+  }
+
+  router.get('/v1/skills', async (ctx) => {
+    requireUser(ctx)
+    const skills = await requireSkillService().listSkills()
+    return { skills, runtime: readRuntimeStatus() }
+  })
+
+  router.post('/v1/skills/import', async (ctx) => {
+    requireUser(ctx)
+    const svc = requireSkillService()
+    const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
+    let zipBuffer: Buffer
+    let skillId: string | undefined
+    let overwrite = false
+
+    if (contentType.includes('application/json')) {
+      const body = await ctx.json<{
+        base64?: unknown
+        skillId?: unknown
+        overwrite?: unknown
+      }>(Math.ceil(CLOUD_SKILL_MAX_ZIP_BYTES * 1.45) + 16 * 1024)
+      if (typeof body?.base64 !== 'string' || !body.base64.trim()) {
+        throw new HttpError(400, 'base64 ZIP payload is required')
+      }
+      const cleaned = body.base64.trim().replace(/^data:[^;]+;base64,/i, '')
+      zipBuffer = Buffer.from(cleaned, 'base64')
+      skillId = typeof body.skillId === 'string' && body.skillId.trim() ? body.skillId.trim() : undefined
+      overwrite = body.overwrite === true
+    } else {
+      zipBuffer = await ctx.raw(CLOUD_SKILL_MAX_ZIP_BYTES + 1024)
+      skillId = ctx.url.searchParams.get('skillId')?.trim() || undefined
+      const rawOverwrite = ctx.url.searchParams.get('overwrite')?.trim().toLowerCase()
+      overwrite = rawOverwrite === '1' || rawOverwrite === 'true'
+    }
+
+    const res = await svc.importUserSkillZip(zipBuffer, {
+      ...(skillId ? { skillId } : {}),
+      overwrite,
+    })
+    if (!res.ok) throw toSkillHttpError(res)
+    deps.onSkillsChanged?.()
+    deps.logger.info(
+      `[cloud] skill imported: ${res.skill.id} (${res.importedFiles.length} files, skipped=${res.skippedFiles.length})`
+    )
+    return {
+      ok: true,
+      skill: res.skill,
+      importedFiles: res.importedFiles,
+      skippedFiles: res.skippedFiles,
+      overwritten: res.overwritten,
+      runtime: readRuntimeStatus(),
+    }
+  })
+
+  router.get('/v1/skills/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const skill = await requireSkillService().getSkill(id)
+    if (!skill) throw new HttpError(404, 'Skill not found')
+    return { skill, runtime: readRuntimeStatus() }
+  })
+
+  router.put('/v1/skills/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const body = await ctx.json<{ content?: unknown }>(CLOUD_SKILL_MAX_FILE_BYTES + 8 * 1024)
+    if (typeof body?.content !== 'string') {
+      throw new HttpError(400, 'content (string) is required')
+    }
+    const res = await requireSkillService().saveUserSkill(id, body.content)
+    if (!res.ok) throw toSkillHttpError(res)
+    deps.onSkillsChanged?.()
+    deps.logger.info(`[cloud] skill saved: ${res.skill.id}`)
+    return { ok: true, skill: res.skill, runtime: readRuntimeStatus() }
+  })
+
+  router.delete('/v1/skills/:id', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const res = await requireSkillService().deleteUserSkill(id)
+    if (!res.ok) throw toSkillHttpError(res)
+    deps.onSkillsChanged?.()
+    deps.logger.info(`[cloud] skill deleted: ${id}`)
+    return { ok: true, runtime: readRuntimeStatus() }
+  })
+
+  router.get('/v1/skills/:id/file', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const relPath = ctx.url.searchParams.get('path')?.trim() ?? ''
+    if (!relPath) throw new HttpError(400, 'path query parameter is required')
+    const res = await requireSkillService().readSkillFile(id, relPath)
+    if (!res.ok) throw toSkillHttpError(res)
+    return { path: res.path, content: res.content, editable: res.editable }
+  })
+
+  router.put('/v1/skills/:id/file', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const body = await ctx.json<{ path?: unknown; content?: unknown }>(
+      CLOUD_SKILL_MAX_FILE_BYTES + 8 * 1024
+    )
+    const relPath =
+      (typeof body?.path === 'string' && body.path.trim()) ||
+      ctx.url.searchParams.get('path')?.trim() ||
+      ''
+    if (!relPath) throw new HttpError(400, 'path is required')
+    if (typeof body?.content !== 'string') {
+      throw new HttpError(400, 'content (string) is required')
+    }
+    const res = await requireSkillService().saveUserSkillFile(id, relPath, body.content)
+    if (!res.ok) throw toSkillHttpError(res)
+    deps.onSkillsChanged?.()
+    deps.logger.info(`[cloud] skill file saved: ${res.skill.id}/${res.path}`)
+    return { ok: true, skill: res.skill, path: res.path, runtime: readRuntimeStatus() }
+  })
+
+  router.delete('/v1/skills/:id/file', async (ctx) => {
+    requireUser(ctx)
+    const id = (ctx.params.id ?? '').trim()
+    const relPath = ctx.url.searchParams.get('path')?.trim() ?? ''
+    if (!relPath) throw new HttpError(400, 'path query parameter is required')
+    const res = await requireSkillService().deleteUserSkillFile(id, relPath)
+    if (!res.ok) throw toSkillHttpError(res)
+    deps.onSkillsChanged?.()
+    deps.logger.info(`[cloud] skill file deleted: ${res.skill.id}/${relPath}`)
+    return { ok: true, skill: res.skill, runtime: readRuntimeStatus() }
+  })
+
+  router.post('/v1/runtime/restart', async (ctx) => {
+    requireUser(ctx)
+    if (!deps.onRestartRuntime) {
+      throw new HttpError(503, 'Runtime restart handler not initialized')
+    }
+    const res = await deps.onRestartRuntime()
+    if (!res.ok) {
+      throw new HttpError(res.busy ? 409 : 500, res.error)
+    }
+    return res
   })
 
   return router

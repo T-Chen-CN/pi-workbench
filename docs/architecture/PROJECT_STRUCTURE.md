@@ -152,7 +152,7 @@ pi-workbench/
 │   ├── i18n/                     # 类型安全 i18next 词条与错误目录（@pi-workbench/i18n，供桌面端渲染层、主进程与云端 Web 共用）
 │   │   └── src/                  # resources / errors / index
 │   └── cloud-ui/                 # 桌面端与云端 Web 共享云端业务 UI（@pi-workbench/cloud-ui，基于 @pi-workbench/ui & @pi-workbench/i18n）
-│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudRoleSidebar / CloudRoleEditorModal / CloudRoleWizardPanel / CloudRoleAvatarIcon / CloudMcpManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings / CloudEmbeddingSettings / CloudVoiceSettings / CloudMessageExtras）
+│       └── src/                  # types / format / frameReducer / primitives（再导出）/ cards / Cloud* 组件（含 CloudRoleSidebar / CloudRoleEditorModal / CloudRoleWizardPanel / CloudRoleAvatarIcon / CloudMcpManager / CloudSkillsManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings / CloudEmbeddingSettings / CloudVoiceSettings / CloudMessageExtras）
 │
 ├── apps/cloud/                   # 云端服务（npm workspace，不依赖 Electron）
 │   ├── src/
@@ -161,15 +161,16 @@ pi-workbench/
 │   │   ├── companion/            # 陪伴模式主动关心心跳（proactive-engine.ts，5 道硬护栏）与语音 STT/TTS 服务（voice-service.ts）
 │   │   ├── memory/               # 结构化记忆、陪伴空闲抽取、近期状态、角色日记、梦境整理与本地 ONNX 向量工作线程（embedding-service.ts / embedding-worker.ts）
 │   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/USER.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）及对话式新建角色临时会话向导（role-wizard.ts）
-│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、wizard/turn、user-profile/living-state/diary/proactive-logs/reactions、/v1/cloud-docs 含全局 USER.md 与角色 ROLE_USER.md、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
+│   │   ├── http/                 # Router、REST 控制面（含 /v1/roles、wizard/turn、user-profile/living-state/diary/proactive-logs/reactions、/v1/cloud-docs 含全局 USER.md 与角色 ROLE_USER.md、/v1/embedding-config、/v1/voice-config、/v1/voice/*、/v1/mcp、/v1/skills*、/v1/runtime/restart、/v1/web-search、/v1/schedules、/v1/reminders、/v1/attachments、/v1/knowledge、/v1/approvals、/v1/subtasks、/v1/session、/v1/notifications）、Web 客户端与 PWA 静态托管
 │   │   ├── mcp/                  # 云端 MCP 配置加密存储、脱敏、连接测试与输出脱敏
+│   │   ├── skills/               # 云端 Skills 文件系统真值服务（skill-service.ts：内置/自定义/Agent 扫描、SKILL.md 与附属文件 CRUD、.zip 技能包安全导入与 Zip Bomb/软链/越界防护）
 │   │   ├── notifications/        # 自有客户端主动通知与 Web Push 分发服务（@block65/webcrypto-web-push + 加密 ES256 VAPID + 免打扰与 404/410 清理）
 │   │   ├── scheduler/            # croner 持久化定时任务与提醒调度器（宽限补跑 + 5 分钟下限护栏 + main/subagent 模式 + 分角色路由）
-│   │   ├── subagent/             # 后台轻量 Sub-Agent 运行器（SessionManager.inMemory 隔离、多角色专家点名与只读交集、多轮 StallWatchdog、partialReport 降级、长报告自动入库、subagent-event 防抖聚合唤醒）
+│   │   ├── subagent/             # 后台轻量 Sub-Agent 运行器（SessionManager.inMemory 隔离、多角色专家点名、目标角色 Skill + skillsOnly read 继承与 caller ∩ target bash 交集、多轮 StallWatchdog、partialReport 降级、长报告自动入库、subagent-event 防抖聚合唤醒）
 │   │   ├── knowledge/            # 多模态附件存储（图片/文档/音频转写）与定期孤儿清理、文档分块、unpdf PDF 提取与 FTS5 知识库读写服务
 │   │   ├── ws/hub.ts             # 客户端与设备两条通道、seq/ack/resume、outbox、回退后快照广播
 │   │   ├── tasks/                # 工单状态机、授权强制点、派活器
-│   │   ├── agent/                # 多角色会话池（session-pool.ts LRU 6）与云端会话（内置工具 + 陪伴模式连发合并/分气泡/主动关心隐藏轮次 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批 + 会话控制与导出）及 trace 投影
+│   │   ├── agent/                # 多角色会话池（session-pool.ts LRU 6）与云端会话（18 个内置工具含受控脱敏 bash-tool.ts 与沙盒 read-guard.ts + 陪伴模式连发合并/分气泡/主动关心隐藏轮次 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批 + 会话控制与导出）及 trace 投影
 │   │   ├── auth/                 # scrypt 口令、token 哈希、限速熔断、cookie
 │   │   ├── secure/               # AES-256-GCM 配置加密
 │   │   └── store/                # Node 24 node:sqlite (WAL Schema v14：含 roles 含 use_global_user_profile / role_living_state / role_diary_entries / proactive_logs / message_reactions / role_read_state / task_diffs / mcp_servers / schedules / attachments / knowledge FTS5 / tool_approval_policies / subagent_runs / push_subscriptions + 自动迁移)
@@ -337,6 +338,7 @@ ChatPanel.handleSubmit
 | `cloud:linkStatus` / `testConnection` / `pair` / `unlink` / `reconnect` / `refreshWorkspaces` / `listWorkspaces` | invoke | 云端配对前连通性测试、配对与终端执行器状态 |
 | `cloud:getConfig` / `saveConfig` / `fetchModels` / `authorizations:revoke` | invoke | 云端模型配置（主进程代理，同供应商切模型免重填 Key）与撤销派活授权 |
 | `cloud:mcp:list` / `save` / `delete` / `test` | invoke | 云端 MCP 服务器管理与测试（主进程代理，凭据不进渲染层） |
+| `cloud:skills:list` / `get` / `save` / `readFile` / `saveFile` / `deleteFile` / `importZip` / `delete` · `cloud:runtime:restart` | invoke | 云端 Skills 与附属文件 CRUD、`.zip` 技能包导入及显式 Agent 运行时重启（主进程代理） |
 | `cloud:webSearch:get` / `save` | invoke | 云端联网搜索配置读写（主进程代理，Key 不进渲染层） |
 | `cloud:schedules:list` / `create` / `update` / `delete` / `runNow` / `runs` | invoke | 云端定时任务与提醒管理与运行日志查询 |
 | `cloud:attachments:upload` / `delete` / `open` / `thumbnail` / `audioUrl` | invoke | 云端对话附件上传（含音频）、取消清理、主进程鉴权下载至缓存打开与图片/音频 DataURL 代理 |

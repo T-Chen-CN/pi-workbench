@@ -35,11 +35,16 @@ import type {
   CloudScheduleItemContract,
   CloudScheduleRunItemContract,
   CloudSessionStatusContract,
+  CloudSkillDetail,
+  CloudSkillRuntimeStatus,
+  CloudSkillSummary,
   CloudSubagentRunItemContract,
   CloudToolApprovalPolicyItemContract,
   CloudVoiceConfigViewContract,
 } from './contract.js'
 import {
+  cloudSkillIdInputSchema,
+  cloudSkillRelPathInputSchema,
   mcpServerIdInputSchema,
   parseIpcInput,
 } from './schemas.js'
@@ -213,7 +218,9 @@ export function registerCloudIpc(context: CloudIpcContext): void {
     apiPath: string,
     body?: unknown,
     timeoutMs = 25_000
-  ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }> => {
+  ): Promise<
+    { ok: true; data: Record<string, unknown> } | { ok: false; error: string; status?: number }
+  > => {
     const link = readCloudLink()
     if (!link) return { ok: false, error: 'This device is not paired' }
     const baseUrl = normalizeBaseUrl(link.baseUrl)
@@ -235,7 +242,11 @@ export function registerCloudIpc(context: CloudIpcContext): void {
         const errPayload = isJsonContentType(response)
           ? ((await response.json().catch(() => ({}))) as Record<string, unknown>)
           : {}
-        return { ok: false, error: String(errPayload.error ?? `HTTP ${response.status}`) }
+        return {
+          ok: false,
+          status: response.status,
+          error: String(errPayload.error ?? `HTTP ${response.status}`),
+        }
       }
       if (response.status === 204) return { ok: true, data: {} }
       if (!isJsonContentType(response)) {
@@ -689,6 +700,159 @@ export function registerCloudIpc(context: CloudIpcContext): void {
         latencyMs: typeof res.data.latencyMs === 'number' ? res.data.latencyMs : 0,
         ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}),
       },
+    }
+  })
+
+  // ------------------------------ 云端 Skills 管理与显式运行时重启代理 ------------------------------
+
+  handleTypedIpc('cloud:skills:list', async () => {
+    const res = await cloudRequest('GET', '/v1/skills')
+    if (!res.ok) return { success: false, skills: [], error: res.error }
+    return {
+      success: true,
+      skills: Array.isArray(res.data.skills) ? (res.data.skills as CloudSkillSummary[]) : [],
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:get', async (_event, id) => {
+    const parsed = parseIpcInput(cloudSkillIdInputSchema, id)
+    if (!parsed.ok) return { success: false, error: parsed.error }
+    const res = await cloudRequest('GET', `/v1/skills/${encodeURIComponent(parsed.data)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      ...(res.data.skill ? { skill: res.data.skill as CloudSkillDetail } : {}),
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:save', async (_event, input) => {
+    const parsedId = parseIpcInput(cloudSkillIdInputSchema, input?.id)
+    if (!parsedId.ok) return { success: false, error: parsedId.error }
+    const res = await cloudRequest('PUT', `/v1/skills/${encodeURIComponent(parsedId.data)}`, {
+      content: typeof input?.content === 'string' ? input.content : '',
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      ...(res.data.skill ? { skill: res.data.skill as CloudSkillDetail } : {}),
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:readFile', async (_event, input) => {
+    const parsedId = parseIpcInput(cloudSkillIdInputSchema, input?.id)
+    if (!parsedId.ok) return { success: false, error: parsedId.error }
+    const parsedPath = parseIpcInput(cloudSkillRelPathInputSchema, input?.path)
+    if (!parsedPath.ok) return { success: false, error: parsedPath.error }
+    const res = await cloudRequest(
+      'GET',
+      `/v1/skills/${encodeURIComponent(parsedId.data)}/file?path=${encodeURIComponent(parsedPath.data)}`
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      path: typeof res.data.path === 'string' ? res.data.path : parsedPath.data,
+      content: typeof res.data.content === 'string' ? res.data.content : '',
+      editable: Boolean(res.data.editable),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:saveFile', async (_event, input) => {
+    const parsedId = parseIpcInput(cloudSkillIdInputSchema, input?.id)
+    if (!parsedId.ok) return { success: false, error: parsedId.error }
+    const parsedPath = parseIpcInput(cloudSkillRelPathInputSchema, input?.path)
+    if (!parsedPath.ok) return { success: false, error: parsedPath.error }
+    const res = await cloudRequest('PUT', `/v1/skills/${encodeURIComponent(parsedId.data)}/file`, {
+      path: parsedPath.data,
+      content: typeof input?.content === 'string' ? input.content : '',
+    })
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      ...(res.data.skill ? { skill: res.data.skill as CloudSkillDetail } : {}),
+      path: typeof res.data.path === 'string' ? res.data.path : parsedPath.data,
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:deleteFile', async (_event, input) => {
+    const parsedId = parseIpcInput(cloudSkillIdInputSchema, input?.id)
+    if (!parsedId.ok) return { success: false, error: parsedId.error }
+    const parsedPath = parseIpcInput(cloudSkillRelPathInputSchema, input?.path)
+    if (!parsedPath.ok) return { success: false, error: parsedPath.error }
+    const res = await cloudRequest(
+      'DELETE',
+      `/v1/skills/${encodeURIComponent(parsedId.data)}/file?path=${encodeURIComponent(parsedPath.data)}`
+    )
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      ...(res.data.skill ? { skill: res.data.skill as CloudSkillDetail } : {}),
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:importZip', async (_event, input) => {
+    if (input?.skillId !== undefined) {
+      const parsedId = parseIpcInput(cloudSkillIdInputSchema, input.skillId)
+      if (!parsedId.ok) return { success: false, error: parsedId.error }
+    }
+    const res = await cloudRequest(
+      'POST',
+      '/v1/skills/import',
+      {
+        base64: typeof input?.base64 === 'string' ? input.base64 : '',
+        ...(input?.skillId ? { skillId: input.skillId.trim() } : {}),
+        overwrite: input?.overwrite === true,
+      },
+      30_000
+    )
+    if (!res.ok) {
+      return {
+        success: false,
+        conflict: res.status === 409,
+        error: res.error,
+      }
+    }
+    return {
+      success: true,
+      ...(res.data.skill ? { skill: res.data.skill as CloudSkillDetail } : {}),
+      importedFiles: Array.isArray(res.data.importedFiles)
+        ? (res.data.importedFiles as string[])
+        : [],
+      skippedFiles: Array.isArray(res.data.skippedFiles) ? (res.data.skippedFiles as string[]) : [],
+      overwritten: Boolean(res.data.overwritten),
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:skills:delete', async (_event, id) => {
+    const parsed = parseIpcInput(cloudSkillIdInputSchema, id)
+    if (!parsed.ok) return { success: false, error: parsed.error }
+    const res = await cloudRequest('DELETE', `/v1/skills/${encodeURIComponent(parsed.data)}`)
+    if (!res.ok) return { success: false, error: res.error }
+    return {
+      success: true,
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
+    }
+  })
+
+  handleTypedIpc('cloud:runtime:restart', async () => {
+    const res = await cloudRequest('POST', '/v1/runtime/restart', {}, 45_000)
+    if (!res.ok) {
+      return {
+        success: false,
+        busy: res.status === 409,
+        error: res.error,
+      }
+    }
+    return {
+      success: true,
+      reloaded: Boolean(res.data.reloaded),
+      ...(typeof res.data.message === 'string' ? { message: res.data.message } : {}),
+      ...(res.data.runtime ? { runtime: res.data.runtime as CloudSkillRuntimeStatus } : {}),
     }
   })
 

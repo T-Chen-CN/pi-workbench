@@ -42,6 +42,7 @@ import {
   type CloudRoleWizardMessage,
   type CloudRoleWizardTurnInput,
   type CloudRoleWizardTurnResult,
+  type CloudSkillSummary,
 } from './types'
 
 const THINKING_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -54,7 +55,9 @@ const DEFAULT_CAPABILITIES: CloudRoleCapabilitiesRow = {
   schedules: true,
   desktopDispatch: false,
   subagents: false,
+  bash: true,
   mcpMode: 'all',
+  disabledSkillIds: [],
   allowAsSubagent: true,
 }
 
@@ -65,6 +68,7 @@ export interface CloudRoleEditorModalProps {
   templates?: CloudRoleTemplateRow[]
   catalogModels?: CloudCatalogModel[]
   mcpServers?: Array<{ id: string; name: string; enabled: boolean }>
+  skills?: CloudSkillSummary[]
   language?: Language
   onClose: () => void
   onSave: (
@@ -89,6 +93,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   templates = [],
   catalogModels = [],
   mcpServers = [],
+  skills = [],
   language = 'zh',
   onClose,
   onSave,
@@ -116,6 +121,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   const [tagsInput, setTagsInput] = useState('')
   const [capabilities, setCapabilities] = useState<CloudRoleCapabilitiesRow>(DEFAULT_CAPABILITIES)
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([])
+  const [disabledSkillIds, setDisabledSkillIds] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -146,7 +152,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setCreateTab('wizard')
     }
     const nextKey = role
-      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}`
+      ? `${role.id}:${role.updatedAt ?? 0}:${(role.systemPrompt ?? '').length}:${(role.userProfile ?? '').length}:${role.useGlobalUserProfile !== false}:${(role.examples ?? '').length}:${role.companionConfig?.mode ?? 'assistant'}:${role.capabilities.bash !== false}:${(role.capabilities.disabledSkillIds ?? []).join(',')}`
       : '__new__'
     const prevRoleId = initializedKeyRef.current?.split(':')[0] ?? null
     const nextRoleId = role ? role.id : '__new__'
@@ -159,6 +165,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     setDeleteOpen(false)
     setDeleteMemories(false)
     if (role) {
+      const isCompanion = role.companionConfig?.mode === 'companion'
       setName(role.name)
       setSlug(role.slug)
       setDescription(role.description)
@@ -183,8 +190,12 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       )
       setMemoryPolicy(role.memoryPolicy)
       setTagsInput(role.knowledgeTags.join(', '))
-      setCapabilities(role.capabilities)
+      setCapabilities({
+        ...role.capabilities,
+        bash: typeof role.capabilities.bash === 'boolean' ? role.capabilities.bash : !isCompanion,
+      })
       setSelectedMcpIds(role.capabilities.mcpServerIds ?? [])
+      setDisabledSkillIds(role.capabilities.disabledSkillIds ?? [])
     } else {
       setName('')
       setSlug('')
@@ -201,6 +212,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setTagsInput('')
       setCapabilities(DEFAULT_CAPABILITIES)
       setSelectedMcpIds([])
+      setDisabledSkillIds([])
     }
   }, [open, role, hasWizard])
 
@@ -221,8 +233,10 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setTagsInput('')
       setCapabilities(DEFAULT_CAPABILITIES)
       setSelectedMcpIds([])
+      setDisabledSkillIds([])
       return
     }
+    const isCompanionTpl = tpl.companionConfig?.mode === 'companion'
     setName(tpl.name)
     setSlug(tpl.slug)
     setDescription(tpl.description)
@@ -246,12 +260,24 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     )
     setMemoryPolicy(tpl.memoryPolicy)
     setTagsInput(tpl.knowledgeTags.join(', '))
-    setCapabilities(tpl.capabilities)
+    setCapabilities({
+      ...tpl.capabilities,
+      bash: typeof tpl.capabilities.bash === 'boolean' ? tpl.capabilities.bash : !isCompanionTpl,
+    })
     setSelectedMcpIds(tpl.capabilities.mcpServerIds ?? [])
+    setDisabledSkillIds(tpl.capabilities.disabledSkillIds ?? [])
   }
 
   const switchRoleMode = (nextMode: CloudRoleModeName) => {
     dirtyRef.current = true
+    const prevMode = companionConfig.mode
+    if (prevMode !== nextMode) {
+      // 陪伴模式默认关闭 Bash，切回助理模式恢复默认开启（用户仍可在下方手动覆盖）
+      setCapabilities((prev) => ({
+        ...prev,
+        bash: nextMode === 'assistant',
+      }))
+    }
     setCompanionConfig((prev) => {
       if (prev.mode === nextMode) return prev
       if (nextMode === 'companion') {
@@ -275,12 +301,21 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   }
 
   const toggleCap = (
-    key: Exclude<keyof CloudRoleCapabilitiesRow, 'mcpMode' | 'mcpServerIds'>
+    key: Exclude<keyof CloudRoleCapabilitiesRow, 'mcpMode' | 'mcpServerIds' | 'disabledSkillIds'>
   ) => {
+    dirtyRef.current = true
     setCapabilities((prev) => ({ ...prev, [key]: !prev[key] }))
   }
 
+  const toggleSkillEnabled = (skillId: string) => {
+    dirtyRef.current = true
+    setDisabledSkillIds((prev) =>
+      prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId]
+    )
+  }
+
   const setMcpMode = (mode: CloudRoleMcpModeName) => {
+    dirtyRef.current = true
     setCapabilities((prev) => ({
       ...prev,
       mcpMode: mode,
@@ -289,6 +324,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   }
 
   const toggleMcpServer = (serverId: string) => {
+    dirtyRef.current = true
     setSelectedMcpIds((prev) =>
       prev.includes(serverId) ? prev.filter((id) => id !== serverId) : [...prev, serverId]
     )
@@ -303,6 +339,9 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     setSaving(true)
     setError('')
     try {
+      const cleanedDisabledSkills = Array.from(
+        new Set(disabledSkillIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
+      ).sort()
       const payload: CloudRoleSaveInput = {
         name: name.trim(),
         ...(slug.trim() ? { slug: slug.trim() } : {}),
@@ -319,6 +358,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
         companionConfig,
         capabilities: {
           ...capabilities,
+          bash: Boolean(capabilities.bash),
+          disabledSkillIds: cleanedDisabledSkills,
           ...(capabilities.mcpMode === 'selected' ? { mcpServerIds: selectedMcpIds } : {}),
         },
       }
@@ -356,6 +397,8 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       ...(tags.length > 0 ? { knowledgeTags: tags } : {}),
       capabilities: {
         ...capabilities,
+        bash: Boolean(capabilities.bash),
+        disabledSkillIds,
         ...(capabilities.mcpMode === 'selected' ? { mcpServerIds: selectedMcpIds } : {}),
       },
       companionConfig,
@@ -376,11 +419,9 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     if (draft.examples !== undefined) setExamples(draft.examples)
     if (draft.memoryPolicy) setMemoryPolicy(draft.memoryPolicy)
     if (Array.isArray(draft.knowledgeTags)) setTagsInput(draft.knowledgeTags.join(', '))
+    const draftIsComp = draft.companionConfig?.mode === 'companion'
     if (draft.companionConfig) {
-      const baseCfg =
-        draft.companionConfig.mode === 'companion'
-          ? DEFAULT_COMPANION_CONFIG
-          : DEFAULT_ASSISTANT_COMPANION_CONFIG
+      const baseCfg = draftIsComp ? DEFAULT_COMPANION_CONFIG : DEFAULT_ASSISTANT_COMPANION_CONFIG
       setCompanionConfig({
         ...baseCfg,
         ...draft.companionConfig,
@@ -394,10 +435,21 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
       setCapabilities((prev) => ({
         ...prev,
         ...draft.capabilities,
+        bash:
+          typeof draft.capabilities?.bash === 'boolean'
+            ? draft.capabilities.bash
+            : draft.companionConfig
+              ? !draftIsComp
+              : prev.bash,
       }))
       if (Array.isArray(draft.capabilities.mcpServerIds)) {
         setSelectedMcpIds(draft.capabilities.mcpServerIds)
       }
+      if (Array.isArray(draft.capabilities.disabledSkillIds)) {
+        setDisabledSkillIds(draft.capabilities.disabledSkillIds)
+      }
+    } else if (draft.companionConfig) {
+      setCapabilities((prev) => ({ ...prev, bash: !draftIsComp }))
     }
   }
 
@@ -486,6 +538,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
           ...DEFAULT_CAPABILITIES,
           desktopDispatch: false,
           mcpMode: 'none',
+          bash: !isComp,
           ...(wizardDraft.capabilities ?? {}),
         },
         companionConfig: wizardDraft.companionConfig
@@ -552,7 +605,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
   }
 
   const capCheckboxes: Array<{
-    key: Exclude<keyof CloudRoleCapabilitiesRow, 'mcpMode' | 'mcpServerIds'>
+    key: Exclude<keyof CloudRoleCapabilitiesRow, 'mcpMode' | 'mcpServerIds' | 'disabledSkillIds'>
     label: string
   }> = [
     { key: 'webSearch', label: t('cloudRolesCapWebSearch') },
@@ -562,6 +615,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
     { key: 'schedules', label: t('cloudRolesCapSchedules') },
     { key: 'desktopDispatch', label: t('cloudRolesCapDispatch') },
     { key: 'subagents', label: t('cloudRolesCapSubagents') },
+    { key: 'bash', label: t('cloudRolesCapBash') },
     { key: 'allowAsSubagent', label: t('cloudRolesCapAllowAsSubagent') },
   ]
 
@@ -1048,7 +1102,7 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                 >
                   <input
                     type="checkbox"
-                    checked={capabilities[item.key]}
+                    checked={Boolean(capabilities[item.key])}
                     onChange={() => toggleCap(item.key)}
                     className="h-3.5 w-3.5 rounded-sm border-rule-control accent-accent"
                   />
@@ -1056,6 +1110,11 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                 </label>
               ))}
             </div>
+            {companionConfig.mode === 'companion' && (
+              <Caption className="block text-ink-muted">
+                {t('cloudRolesCapBashCompanionHint')}
+              </Caption>
+            )}
 
             <div className="border-t border-rule-hairline pt-2">
               <Field label={t('cloudRolesFieldMcpMode')} htmlFor="cloud-role-mcp-mode">
@@ -1086,6 +1145,76 @@ export const CloudRoleEditorModal: React.FC<CloudRoleEditorModalProps> = ({
                       <span>{srv.name || srv.id}</span>
                     </label>
                   ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 border-t border-rule-hairline pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="type-label text-ink">{t('cloudRolesFieldSkills')}</span>
+                  {skills.length > 0 && (
+                    <Caption className="text-ink-muted">
+                      {t('cloudRolesSkillsCount', {
+                        enabled: skills.filter((s) => !disabledSkillIds.includes(s.id)).length,
+                        total: skills.length,
+                      })}
+                    </Caption>
+                  )}
+                </div>
+                {skills.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        dirtyRef.current = true
+                        setDisabledSkillIds([])
+                      }}
+                    >
+                      {t('cloudRolesSkillsSelectAll')}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        dirtyRef.current = true
+                        setDisabledSkillIds(skills.map((s) => s.id))
+                      }}
+                    >
+                      {t('cloudRolesSkillsDeselectAll')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+              <Caption className="block text-ink-muted">{t('cloudRolesFieldSkillsHint')}</Caption>
+              {skills.length === 0 ? (
+                <Caption className="block text-ink-muted">{t('cloudRolesSkillsEmpty')}</Caption>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {skills.map((skill) => {
+                    const enabled = !disabledSkillIds.includes(skill.id)
+                    return (
+                      <label
+                        key={skill.id}
+                        title={skill.description || skill.id}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-sm border border-rule-hairline bg-surface px-2 py-1 type-caption text-ink"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          onChange={() => toggleSkillEnabled(skill.id)}
+                          className="h-3.5 w-3.5 accent-accent"
+                        />
+                        <span>{skill.name || skill.id}</span>
+                        {skill.name && skill.name !== skill.id && (
+                          <Caption className="text-ink-muted">({skill.id})</Caption>
+                        )}
+                      </label>
+                    )
+                  })}
                 </div>
               )}
             </div>

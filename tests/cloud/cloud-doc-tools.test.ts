@@ -183,9 +183,16 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_FILE_WRITE_TOOL_NAME)
 
     const subagentPolicy = compileRoleSubagentPolicy(assistantRole)
-    expect(subagentPolicy.allowedToolNames).not.toContain('read')
+    expect(subagentPolicy.allowedToolNames).toContain('read')
+    expect(subagentPolicy.allowedToolNames).toContain('bash')
     expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_EDIT_TOOL_NAME)
     expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_WRITE_TOOL_NAME)
+
+    const companionSubagentPolicy = compileRoleSubagentPolicy(companionRole)
+    expect(companionSubagentPolicy.allowedToolNames).toContain('read')
+    expect(companionSubagentPolicy.allowedToolNames).not.toContain('bash')
+    expect(companionSubagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_EDIT_TOOL_NAME)
+    expect(companionSubagentPolicy.allowedToolNames).not.toContain(CLOUD_FILE_WRITE_TOOL_NAME)
   })
 
   it('enforces role boundaries, path sandbox, companion runtime block, and pre-approval validation without spurious cards', async () => {

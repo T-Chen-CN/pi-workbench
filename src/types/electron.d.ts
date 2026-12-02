@@ -114,6 +114,26 @@ export type {
   CloudMcpDeleteResult,
   CloudMcpTestInput,
   CloudMcpTestResult,
+  CloudSkillSource,
+  CloudSkillDiagnostic,
+  CloudSkillFileEntry,
+  CloudSkillSummary,
+  CloudSkillDetail,
+  CloudSkillRuntimeStatus,
+  CloudSkillsListResult,
+  CloudSkillsGetResult,
+  CloudSkillsSaveInput,
+  CloudSkillsSaveResult,
+  CloudSkillsReadFileInput,
+  CloudSkillsReadFileResult,
+  CloudSkillsSaveFileInput,
+  CloudSkillsSaveFileResult,
+  CloudSkillsDeleteFileInput,
+  CloudSkillsDeleteFileResult,
+  CloudSkillsImportZipInput,
+  CloudSkillsImportZipResult,
+  CloudSkillsDeleteResult,
+  CloudRuntimeRestartResult,
   AgentInitConfig,
   AgentInitResult,
   AgentHostInfoResult,
@@ -233,6 +253,15 @@ export interface ElectronAPI extends IpcInvokeBridge, IpcEventBridge, IpcSendBri
   cloudMcpSave: IpcInvokeBridge['cloudMcpSave']
   cloudMcpDelete: IpcInvokeBridge['cloudMcpDelete']
   cloudMcpTest: IpcInvokeBridge['cloudMcpTest']
+  cloudSkillsList: IpcInvokeBridge['cloudSkillsList']
+  cloudSkillsGet: IpcInvokeBridge['cloudSkillsGet']
+  cloudSkillsSave: IpcInvokeBridge['cloudSkillsSave']
+  cloudSkillsReadFile: IpcInvokeBridge['cloudSkillsReadFile']
+  cloudSkillsSaveFile: IpcInvokeBridge['cloudSkillsSaveFile']
+  cloudSkillsDeleteFile: IpcInvokeBridge['cloudSkillsDeleteFile']
+  cloudSkillsImportZip: IpcInvokeBridge['cloudSkillsImportZip']
+  cloudSkillsDelete: IpcInvokeBridge['cloudSkillsDelete']
+  cloudRuntimeRestart: IpcInvokeBridge['cloudRuntimeRestart']
   cloudWebSearchGet: IpcInvokeBridge['cloudWebSearchGet']
   cloudWebSearchSave: IpcInvokeBridge['cloudWebSearchSave']
   cloudSchedulesList: IpcInvokeBridge['cloudSchedulesList']

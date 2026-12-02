@@ -14,7 +14,7 @@
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
 | 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role + 陪伴模式 + 极简与可靠性收口：Node 24 `node:sqlite` (WAL) v12 关系化索引 + 17 个精简内置工具（沙盒 `read`/`edit`/`write` + 聚合管理）+ 静态/易变双层 Prompt Cache 注入 + 陪伴 Living State/主动关怀/受控日记闭环 + `@pi-workbench/cloud-ui` 单源协议复导出**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
+| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role + 陪伴模式 + 技能全生命周期管理与受控云端 Bash：Node 24 `node:sqlite` (WAL) v14 关系化索引 + 18 个内置工具（沙盒 `read`/`edit`/`write` + 脱敏受控 `bash` + 聚合管理）+ 按角色 `disabledSkillIds` 技能剔除与显式运行时重启 + 静态/易变双层 Prompt Cache 注入 + 陪伴 Living State/主动关怀/受控日记闭环 + `@pi-workbench/cloud-ui` 单源协议复导出**；剩余仅 P2（`P-02` 云端 OAuth 登录） |
 
 ## 正在做 / 下一步
 
@@ -23,6 +23,8 @@
 - **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **Cloud Agent Skills 全生命周期管理与受控云端 Bash（2026-12-02）**：零新增 npm 依赖、零新增 SQLite 表——① 文件系统唯一真相源的 `CloudSkillService`（支持只读 `bundled`/`agent` 与可读写 `${dataDir}/skills`，在线创建/编辑 `SKILL.md` 及附属文本/脚本文件，复用 `pi-bridge/documents` `ZipArchive` 支持 ≤1 MiB `.zip` 技能包导入与越界/软链/Zip Bomb 防护）；② 显式运行时重启机制：技能变更仅递增 `skillsRevision` 标脏，双端共享 `CloudSkillsManager` 展示警告条与「重启 Agent 运行时」按钮（`POST /v1/runtime/restart` + `cloud:runtime:restart` IPC），忙时返回 `409 Conflict`、空闲时平滑重建并广播通知；③ 按角色剔除清单 `disabledSkillIds`（默认全选、取消勾选剔除、下一轮免重启生效）与陪伴模式一等技能支持（`before_agent_start` 实时过滤并向陪伴 `staticPrompt` 注入 `<available_skills>`，`read-guard` 放开附属脚本扩展名）；④ 受控脱敏云端 `bash` 工具（白名单清洗剥离 `PI_CLOUD_*` 与密钥、固定 `${dataDir}/workspace`、超时与进程树清理、64 KiB 截断与脱敏；助理角色默认开启、陪伴角色默认关闭可手开）；⑤ 后台 Sub-Agent 自动继承目标角色 Skills（配 `skillsOnly` 沙盒 `read`）与 `caller ∩ target` 交集 `bash` 能力。
 
 - **Cloud Agent 极简化架构与可靠性收口（2026-12-02）**：① 恢复前缀 Prompt Cache：拆分字节稳定的静态配置层（`staticPrompt`）与每轮经 `context` 钩子临时前置的易变层（`volatileContext`），并在 `custom` 唤醒轮次同步提取召回查询；② 工具面瘦身（25 → 17）：以沙盒版标准 `read` / `edit` / `write` 替代定制文档工具，并聚合为 `manage_task` / `manage_schedule` / `manage_subtask`；③ 持久化与运行态加固：SQLite 记忆增量落盘与作用域裁剪、`proactive_logs` 按 `sent`/非 `sent` 分桶防退避失真、`roles/<id>/SOUL.md` 单一真相源与 UTF-8 安全切片、`packages/cloud-ui` 协议单源复导出、知识库按估算 Token 切分与跨语言自适应辅助提示、陪伴连发聚合 `stopReply()` 回滚与角色日记新互动门控/同日保护/近 7 天轻量回注闭环。
 

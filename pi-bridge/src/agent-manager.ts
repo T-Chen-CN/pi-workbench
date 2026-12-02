@@ -146,6 +146,12 @@ export interface EphemeralPromptOptions {
   extensionFactories?: ExtensionFactory[]
   /** 覆盖联网扩展路径；未传时复用主配置 */
   webAccessExtensionPaths?: string[]
+  /** 是否为后台子任务加载原生 Skills（默认 false 保持最小化；开启时需配合 allowedToolNames 包含 `read` 与沙盒守卫） */
+  enableSkills?: boolean
+  /** 覆盖子任务扫描的 Skill 目录路径；未传且 enableSkills=true 时复用主配置 `additionalSkillPaths` */
+  additionalSkillPaths?: string[]
+  /** 按目标角色过滤加载到后台子任务的原生 Skill */
+  skillsFilter?: (skill: { name: string; filePath: string; baseDir: string }) => boolean
   /** 单次子任务最大 LLM 轮次（主预算，对齐 Claude Code `maxTurns` / OpenAI Agents SDK `max_turns`，默认 12） */
   maxTurns?: number
   /** 单次子任务最大工具调用安全上限（高阈值避免惩罚单轮并行工具调用，默认 40） */
@@ -1619,13 +1625,33 @@ export class AgentManager {
       }
 
       const webPaths = options.webAccessExtensionPaths ?? config.webAccessExtensionPaths
+      const enableSkills = options.enableSkills === true
+      const ephemeralSkillPaths = enableSkills
+        ? (options.additionalSkillPaths ?? config.additionalSkillPaths)
+        : undefined
+      const ephemeralSkillsFilter = enableSkills ? options.skillsFilter : undefined
       const resourceLoader = new DefaultResourceLoader({
         cwd: config.workspaceDir,
         agentDir: this.agentDir,
         settingsManager,
         noExtensions: true,
-        noSkills: true,
+        noSkills: !enableSkills,
         additionalExtensionPaths: webPaths?.length ? webPaths : undefined,
+        additionalSkillPaths: ephemeralSkillPaths?.length ? ephemeralSkillPaths : undefined,
+        skillsOverride: ephemeralSkillsFilter
+          ? (base) => ({
+              skills: base.skills
+                .filter((skill) =>
+                  ephemeralSkillsFilter({
+                    name: skill.name,
+                    filePath: skill.filePath,
+                    baseDir: skill.baseDir,
+                  })
+                )
+                .sort((a, b) => a.name.localeCompare(b.name)),
+              diagnostics: base.diagnostics,
+            })
+          : undefined,
         extensionFactories: factories,
       })
       await resourceLoader.reload()

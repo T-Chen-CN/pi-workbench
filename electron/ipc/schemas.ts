@@ -219,6 +219,23 @@ export const mcpSetProjectTrustSchema = z.object({
   enabled: z.boolean(),
 })
 
+export const cloudSkillIdInputSchema = z
+  .string()
+  .trim()
+  .min(1, 'Skill id is required')
+  .max(64, 'Skill id is too long')
+  .regex(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/, 'Invalid skill id')
+
+export const cloudSkillRelPathInputSchema = z
+  .string()
+  .trim()
+  .min(1, 'File path is required')
+  .max(256, 'File path is too long')
+  .refine(
+    (v) => !v.includes('\0') && !v.includes('..') && !v.startsWith('/') && !v.startsWith('\\'),
+    'Invalid skill relative path'
+  )
+
 export function parseIpcInput<T>(
   schema: z.ZodType<T>,
   input: unknown

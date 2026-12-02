@@ -9,7 +9,7 @@
 
 | 位置 | 角色 | 有没有 fs / bash |
 | --- | --- | --- |
-| `apps/cloud`（`@pi-workbench/cloud`） | 云端控制面 + 数据面 + **多角色会话池（`CloudSessionPool`，默认 `default` 主管家 + 自定义专家角色，热会话 LRU 6）** + 定时调度器 + 附件/知识库服务 | **没有**（仅内置派活/记忆/调度/知识库/多角色委派工具、联网只读搜索工具与管理员配置的云端 MCP 工具，且按角色能力开关白名单编译） |
+| `apps/cloud`（`@pi-workbench/cloud`） | 云端控制面 + 数据面 + **多角色会话池（`CloudSessionPool`，默认 `default` 主管家 + 自定义专家角色，热会话 LRU 6）** + 定时调度器 + 附件/知识库服务 + **技能管理（`CloudSkillService`）** | **受控云端 `bash` + 沙盒 `read`/`edit`/`write`**（18 个内置工具按角色能力编译：助理默认开启 `bash`，陪伴模式默认关闭可手开；环境变量清洗剥离全部 `PI_CLOUD_*` 与密钥，固定 `cwd`/`HOME` 于 `${dataDir}/workspace`；文件写入仅限配置文档且强制单次 Diff 确认） |
 | `packages/cloud-ui`（`@pi-workbench/cloud-ui`） | 桌面端与 Web 共享类型、WS 帧归并器、Paper & Ink 零桌面 store 原语与共享卡片/弹窗 | — |
 | `pi-bridge/src/cloud-protocol.ts` | 协议契约（Zod v4 帧校验、能力协商 `capabilities`、状态机常量、事件载荷） | — |
 | `electron/cloud/*` | 桌面端内置的终端执行器（device agent） | 有（工单在自己的 worktree 里跑） |
@@ -36,6 +36,8 @@
 | `models/` | 本地量化 ONNX 语义向量模型缓存目录（`@huggingface/transformers` 在独立 `worker_threads` 中懒加载 `Xenova/bge-small-zh-v1.5` INT8，空闲 15 分钟自动释放内存） |
 | `voice-cache/` | TTS 语音合成磁盘缓存目录（按 `roleId+voice+speed+text` SHA-256 缓存 `.mp3`） |
 | `memory/` | 全局留存文档目录（每日 `backup.sh` 自动备份）：`USER.md`（全局用户档案，所有启用 `useGlobalUserProfile` 的助理/陪伴角色均读取）、`AGENTS.md`（助理模式全局工作规则）与 `SOUL.md`（与 `roles/default/SOUL.md` 双向同步），Web 与桌面端透明可查可编辑（结构化记忆与梦境记录已迁入 `cloud.db`） |
+| `skills/` | 用户自定义云端技能目录（`CloudSkillService` 唯一写入口）：每个技能为 `skills/<skillId>/SKILL.md` 及附属参考/脚本文档（`references/`、`scripts/`、`assets/`），与只读内置 `bundledSkillsDir`、`agent/skills/` 统一发现；磁盘变更后仅标记 `skillsDirty`，由用户显式触发 `POST /v1/runtime/restart` 生效 |
+| `workspace/` | 受控云端 `bash` 的固定 `cwd` 与 `HOME` 沙箱目录 |
 | `agent/` | 默认角色会话（Pi SDK 的 agentDir）：`sessions/*.jsonl` 为 `default` 角色的历史真相源（自定义角色各自存于 `roles/<roleId>/sessions/*.jsonl`）；联网搜索配置写入 `agent/web-search.json`（只保存环境变量占位符，密文仍在 `cloud.db`） |
 
 桌面端只落两处：`{appDir}/config/cloud-link.json`（token，`safeStorage` 加密）与
@@ -241,9 +243,14 @@ SDK 初始化上；配置解密失败时才每次快照都往 hub 推一条 `mis
   - 全角色放行路径白名单沙盒版标准 `read`（拒绝软链/目录/数据库/会话 JSONL）；助理角色开放沙盒版标准 `edit` / `write`（仅限白名单配置文档，陪伴模式禁用），每次修改经 `CloudApprovalBroker` 单次 Diff 确认（`onceOnly: true` + 落盘前内容哈希 TOCTOU 防覆盖）；`roles/<id>/SOUL.md`（含 `roles/default/SOUL.md`）为唯一磁盘真相源。
   - 同步拦截未声明 `readOnlyHint: true` 的 `mcp__*` 写工具并读取 `destructiveHint` 标识高危操作；支持 5 分钟超时 fail-closed、中止即刻解锁、多端 `approval_request`/`approval_resolved` 同步消卡、单工具粒度 `allow-tool` 持久化（`tool_approval_policies`）与 REST `/v1/approvals*` + 共享 `CloudApprovalCard`；无人值守的定时/后台轮次命中需确认工具时绝不挂起阻塞，直接 fail-closed 拒绝并提示汇报用户。
 - **后台轻量 Sub-Agent、多角色专家委派与定时任务联动（`apps/cloud/src/subagent/runner.ts` + `apps/cloud/src/roles/` + `AgentManager.runEphemeralPrompt`，Schema v7+v9 / WS v1 `subagents` & `multi-role`）**：同进程复用 `ModelRuntime`/`McpClientHost` 与 Pi SDK `SessionManager.inMemory()` 跑纯内存隔离只读子会话（不落盘主会话 JSONL、不污染主上下文）；严格只读 + Depth=1 防递归 + 最多 3 并发 + 主会话两级并行分治与单轮并行工具调用；可委派专家名录随静态上下文内联，通过 `spawn_subtask({ role })` 点名任意启用 `allowAsSubagent` 的活跃专家角色，继承其 `SOUL.md` / 模型 / 思考档位 / 知识库标签偏好，并强制取「目标角色能力 ∩ 严格只读边界」交集（`compileRoleSubagentPolicy`）；以 `maxTurns`（默认 12 轮，保 Prompt Cache 不改工具列表）+ `StallWatchdog`（120s 无进展看门狗）+ 10 分钟墙钟上限分级控预算，持久化独立步骤轨迹（`turns_count` / `steps_json` / `caller_role_id` / `target_role_id`），超时/卡死时提取 `partialReport` 优雅降级并按需归档 FTS5 知识库，完成后以 `subagent-event` 异步唤醒调用方角色会话汇报；提供 `spawn_subtask` + 聚合工具 `manage_subtask`（`list` / `get` / `cancel`）与 `manage_task`（`get` / `message` / `cancel`）、定时任务 `executionMode: 'subagent'` 与归属 `roleId` 路由、REST `/v1/roles*` & `/v1/subtasks*`、桌面 IPC `cloud:roles:*` & `cloud:subtasks:*` 及共享 `CloudRoleSidebar`/`CloudRoleMobileBar`/`CloudRoleEditorModal`/`CloudSubtaskStrip`/`CloudSubtaskManager`。
-- **多角色独立对话、陪伴模式与分层共享记忆（`apps/cloud/src/agent/session-pool.ts` + `apps/cloud/src/roles/` + `apps/cloud/src/companion/`，Schema v9–v12 / WS v1 `multi-role`）**：
+- **多角色独立对话、陪伴模式与分层共享记忆（`apps/cloud/src/agent/session-pool.ts` + `apps/cloud/src/roles/` + `apps/cloud/src/companion/`，Schema v9–v14 / WS v1 `multi-role`）**：
   - 统一角色目录（内置 `default` 主管家 + 最多 50 个活跃自定义角色，归档不占额度；支持模板快速创建与共创向导 `role-wizard.ts`）。
-  - `CloudSessionPool` 按需懒加载各角色会话（并发去重 + LRU 6 仅淘汰空闲控制器，磁盘 JSONL 完整保留），每角色独立目录 `roles/<id>/{role.json,SOUL.md,USER.md,EXAMPLES.md,sessions/}` 与独立能力白名单（17 个内置工具按角色能力确定性编译 + MCP `all`/`selected`/`none`）、独立模型与思考档位覆写（同供应商目录内选择，切供应商不可用时静默回落全局默认），以及独立未读计数与 `/?role=<id>` 推送深链直达。
+  - `CloudSessionPool` 按需懒加载各角色会话（并发去重 + LRU 6 仅淘汰空闲控制器，磁盘 JSONL 完整保留），每角色独立目录 `roles/<id>/{role.json,SOUL.md,USER.md,EXAMPLES.md,sessions/}` 与独立能力白名单（18 个内置工具按角色能力确定性编译 + MCP `all`/`selected`/`none` + `disabledSkillIds` 技能剔除清单）、独立模型与思考档位覆写（同供应商目录内选择，切供应商不可用时静默回落全局默认），以及独立未读计数与 `/?role=<id>` 推送深链直达。
+  - **云端 Skills 全生命周期管理与受控云端 `bash`（`apps/cloud/src/skills/skill-service.ts` + `apps/cloud/src/agent/bash-tool.ts`）**：
+    - 文件系统作为唯一真相源（零新增 SQLite 表、零新增依赖）：统一发现只读内置 `bundledSkillsDir`、用户可读写 `${dataDir}/skills` 与只读 `agentDir/skills`；支持 `GET/PUT/DELETE /v1/skills*` 在线管理 `SKILL.md` 及附属参考/脚本文件（`.md/.txt/.json/.yaml/.yml/.py/.sh/.js/.ts/.mjs/.cjs`），并复用 `pi-bridge/documents` `ZipArchive` 支持 ≤1 MiB `.zip` 技能包导入（剥离单顶层目录、防路径穿越/软链/隐藏文件/二进制/Zip Bomb、原子切换）。
+    - **显式运行时重启**：技能磁盘改动仅递增 `skillsRevision` 标脏（`skillsDirty: true`），绝不静默中断在途会话；双端共享 `CloudSkillsManager`（桌面 `CloudView` 设置弹窗「技能」标签与 Cloud Web 设置页）展示脏状态警告与「重启 Agent 运行时」按钮（`POST /v1/runtime/restart` + 桌面 `cloud:runtime:restart` IPC），有角色回复或后台子任务在途时返回 `409 Conflict`，空闲时清理 `CloudBashRuntime` 子进程并重建 Agent 运行时。
+    - **按角色技能剔除与陪伴模式一等支持**：所有角色（含助理与陪伴）默认启用全部技能，通过在 `CloudRoleEditorModal` 取消勾选写入 `capabilities.disabledSkillIds` 实现逐角色剔除，下一轮对话经 `before_agent_start` 与 `read-guard` 即刻生效、无需重启；陪伴模式在 `staticPrompt` 中经 Pi SDK `formatSkillsForPrompt` 注入已授权技能清单（保持 Prompt Cache 前缀稳定）。
+    - **受控脱敏云端 `bash` 与 Sub-Agent 继承**：覆盖 Pi SDK 内置 `bash`（无需逐条审批弹窗），强制环境变量白名单清洗（剥离全部 `PI_CLOUD_*`、API Key、Token、凭据代理）、固定 `cwd`/`HOME` 为 `${dataDir}/workspace`、默认 60s（上限 300s）超时与进程树终止、64 KiB 输出截断与 `redactCloudMcpOutput` 脱敏；助理角色默认开启（`bash: true`）、陪伴角色默认关闭（`bash: false`，可手动勾选开启）。后台 Sub-Agent 自动继承目标角色（无目标则调用方）的授权 Skills（配 `skillsOnly: true` 沙盒 `read`，严禁越界读 `SOUL.md`/`USER.md`/`AGENTS.md`）与 `caller ∩ target` 交集 `bash` 能力。
   - 分层共享记忆与陪伴闭环：`memories.role_id IS NULL` 为全局共享档案，非空为角色私有记忆；按角色 `memoryPolicy`（`global_plus_role` / `role_only` / `global_only`）严格控制上下文注入、检索删除与梦境整理；陪伴模式维护 `role_living_state`（近期工作态与待跟进 `openThreads`）、主动关怀 5 道硬护栏（`proactive_logs` 按 `sent`/非 `sent` 分桶保留）以及受控 `role_diary_entries`（仅近 36h 有新互动生成、绝不静默覆盖当日既有/手改日记，并在陪伴 `volatileContext` 轻量回注近 7 天最多 2 篇随笔）。
 
 **Web 客户端的两条铁律**：

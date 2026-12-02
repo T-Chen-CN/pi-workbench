@@ -58,6 +58,7 @@ export const CLOUD_TOOL_NAMES = [
   'read',
   'edit',
   'write',
+  'bash',
 ] as const
 
 export interface CloudSessionDeps {

@@ -21,6 +21,10 @@ import {
 import { WEB_SEARCH_TOOL_NAMES } from 'pi-bridge/web-search'
 import type { CloudKnowledgeService } from '../knowledge/knowledge-service.js'
 import { intersectRoleSubagentPolicies } from '../roles/role-policy.js'
+import {
+  extractSkillIdFromSkillRecord,
+  isSkillAllowedForRole,
+} from '../skills/skill-service.js'
 import type { CloudRoleRecord, CloudStore, CloudSubagentRunRecord } from '../store/store.js'
 import type { Hub } from '../ws/hub.js'
 
@@ -76,11 +80,14 @@ export interface CloudSubagentRunnerDeps {
   ensureReady: () => Promise<boolean>
   /** 执行一次纯内存隔离会话（默认委托给 `agent.runEphemeralPrompt`） */
   runPrompt: (options: EphemeralPromptOptions) => Promise<EphemeralPromptResult>
-  /** 构造子任务允许挂载的只读工具与守卫扩展（支持按调用方与目标角色交集传入记忆与知识标签策略） */
+  /** 构造子任务允许挂载的只读工具、Skill 读守卫与受控 bash 扩展 */
   buildExtensionFactories: (
     targetRole?: CloudRoleRecord | null,
-    callerRole?: CloudRoleRecord | null
+    callerRole?: CloudRoleRecord | null,
+    options?: { allowBash?: boolean }
   ) => ExtensionFactory[]
+  /** 可选：后台子任务扫描的云端 Skill 目录（传入后自动按目标角色继承可用技能） */
+  getSkillPaths?: () => string[]
   /** 可选：读取目标角色磁盘上的最新 SOUL.md 人设 */
   readRoleSoul?: (role: CloudRoleRecord) => Promise<string>
   /** 子任务结束（完成或失败）后异步唤醒调用方角色会话汇报 */
@@ -409,17 +416,35 @@ export class CloudSubagentRunner {
           ? `${SUBAGENT_SYSTEM_PROMPT}\n\n${roleHeaderParts.join('\n')}`
           : SUBAGENT_SYSTEM_PROMPT
 
+      const effectiveSkillRole = targetRole ?? callerRole
+      const allowedToolNames = rolePolicy
+        ? rolePolicy.allowedToolNames
+        : [...SUBAGENT_READONLY_TOOL_NAMES, 'read']
+      const allowBash = allowedToolNames.includes('bash')
+      const skillPaths = this.deps.getSkillPaths?.() ?? []
+      const enableSkills = allowedToolNames.includes('read') && skillPaths.length > 0
+
       const result = await this.deps.runPrompt({
         prompt: record.prompt,
         systemPrompt: effectiveSystemPrompt,
         ...(targetRole?.modelId ? { modelId: targetRole.modelId } : {}),
         ...(targetRole?.thinkingLevel ? { thinkingLevel: targetRole.thinkingLevel } : {}),
-        allowedToolNames: rolePolicy ? rolePolicy.allowedToolNames : SUBAGENT_READONLY_TOOL_NAMES,
+        allowedToolNames,
         includeReadOnlyMcp: rolePolicy ? rolePolicy.includeReadOnlyMcp : true,
         ...(rolePolicy?.allowedMcpServerIds
           ? { allowedMcpServerIds: rolePolicy.allowedMcpServerIds }
           : {}),
-        extensionFactories: this.deps.buildExtensionFactories(targetRole, callerRole),
+        ...(enableSkills
+          ? {
+              enableSkills: true,
+              additionalSkillPaths: skillPaths,
+              skillsFilter: (skill) =>
+                isSkillAllowedForRole(effectiveSkillRole, extractSkillIdFromSkillRecord(skill)),
+            }
+          : {}),
+        extensionFactories: this.deps.buildExtensionFactories(targetRole, callerRole, {
+          allowBash,
+        }),
         maxTurns: this.deps.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS,
         maxToolCalls: this.deps.maxToolCalls ?? DEFAULT_SUBAGENT_MAX_TOOL_CALLS,
         timeoutMs: this.deps.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,

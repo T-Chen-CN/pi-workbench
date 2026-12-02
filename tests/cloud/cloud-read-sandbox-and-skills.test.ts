@@ -131,6 +131,8 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     await fs.writeFile(userSkillFile, '---\nname: my-notes\ndescription: test\n---\nBody', 'utf8')
     const userSkillScript = path.join(userSkillsDir, 'my-notes', 'run.sh')
     await fs.writeFile(userSkillScript, '#!/bin/sh\necho hi', 'utf8')
+    const userSkillBinary = path.join(userSkillsDir, 'my-notes', 'payload.bin')
+    await fs.writeFile(userSkillBinary, Buffer.from([0x00, 0x01, 0x02, 0x03]))
 
     const authFile = path.join(agentDir, 'auth.json')
     await fs.writeFile(authFile, '{"secret":"nope"}', 'utf8')
@@ -162,12 +164,13 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     expect((await resolveCloudReadAccess(deps, partnerDiaryMd, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, bundledSkillFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, userSkillFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
-    // 主管家也绝不能读数据库、auth.json、role.json、会话 JSONL、脚本或沙盒外路径
+    // 主管家也绝不能读数据库、auth.json、role.json、会话 JSONL、二进制文件或沙盒外路径；技能附属脚本文件可读
     expect((await resolveCloudReadAccess(deps, cloudDb, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, authFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, partnerRoleJson, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, fakeSession, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
-    expect((await resolveCloudReadAccess(deps, userSkillScript, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
+    expect((await resolveCloudReadAccess(deps, userSkillScript, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
+    expect((await resolveCloudReadAccess(deps, userSkillBinary, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, path.join(dir, '..', 'etc', 'passwd'), CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
 
     // 2. 普通助理：可读自己 + 全局 MD + 技能，不能读他角色
@@ -181,19 +184,30 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     expect((await resolveCloudReadAccess(deps, globalUser, isolatedAssistant.id)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, globalAgents, isolatedAssistant.id)).allowed).toBe(false)
 
-    // 3. 陪伴模式：可读自己 SOUL/USER/EXAMPLES(含尚未创建) + 自己 memory/*.md + 全局 USER.md + 用户自定义 skills；
-    //    禁止 AGENTS.md、他角色、内置工程技能、role.json、sessions
+    // 3. 陪伴模式：可读自己 SOUL/USER/EXAMPLES(含尚未创建) + 自己 memory/*.md + 全局 USER.md + 全部未剔除技能（含内置与自定义）；
+    //    禁止 AGENTS.md、他角色、role.json、sessions，以及通过 disabledSkillIds 显式剔除的技能
     expect((await resolveCloudReadAccess(deps, partnerSoul, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerUser, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerExamplesMissing, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerDiaryMd, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, globalUser, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, userSkillFile, companionRole.id)).allowed).toBe(true)
+    expect((await resolveCloudReadAccess(deps, bundledSkillFile, companionRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, globalAgents, companionRole.id)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, writerSoul, companionRole.id)).allowed).toBe(false)
-    expect((await resolveCloudReadAccess(deps, bundledSkillFile, companionRole.id)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, partnerRoleJson, companionRole.id)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, fakeSession, companionRole.id)).allowed).toBe(false)
+
+    // 剔除 builtin-guide 后，陪伴角色立刻失去对该技能的读权限
+    store.upsertRole({
+      ...companionRole,
+      capabilities: {
+        ...companionRole.capabilities,
+        disabledSkillIds: ['builtin-guide'],
+      },
+    })
+    expect((await resolveCloudReadAccess(deps, bundledSkillFile, companionRole.id)).allowed).toBe(false)
+    expect((await resolveCloudReadAccess(deps, userSkillFile, companionRole.id)).allowed).toBe(true)
 
     // 4. tool_call 扩展拦截测试：非 read 工具透传，越权 read 阻断
     let hook:

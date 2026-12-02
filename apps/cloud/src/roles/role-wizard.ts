@@ -187,6 +187,7 @@ export function normalizeWizardDraftPatch(
   }
 
   const rawCaps = asRecord(obj.capabilities)
+  const isCompanionDraft = next.companionConfig?.mode === 'companion'
   if (rawCaps) {
     const conservativeBase: CloudRoleCapabilities = {
       ...DEFAULT_CLOUD_ROLE_CAPABILITIES,
@@ -194,11 +195,13 @@ export function normalizeWizardDraftPatch(
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: !isCompanionDraft,
       ...(next.capabilities ?? {}),
     }
-    const normalizedCaps = normalizeCloudRoleCapabilities(rawCaps, conservativeBase)
-    // 陪伴角色严格禁止向导误开桌面派活与 MCP；助理角色保留向导按用户显式要求生成的草稿（仍由用户在表单二次确认后创建）
-    const isCompanionDraft = next.companionConfig?.mode === 'companion'
+    const normalizedCaps = normalizeCloudRoleCapabilities(rawCaps, conservativeBase, {
+      companion: isCompanionDraft,
+    })
+    // 陪伴角色严格禁止向导误开桌面派活、MCP 与 bash；助理角色保留向导按用户显式要求生成的草稿（仍由用户在表单二次确认后创建）
     next.capabilities = isCompanionDraft
       ? {
           ...normalizedCaps,
@@ -208,9 +211,10 @@ export function normalizeWizardDraftPatch(
             base.capabilities?.mcpMode && base.capabilities.mcpMode !== 'none'
               ? normalizedCaps.mcpMode
               : 'none',
+          bash: base.capabilities?.bash === true ? normalizedCaps.bash : false,
         }
       : normalizedCaps
-  } else if (!next.capabilities && next.companionConfig?.mode === 'companion') {
+  } else if (!next.capabilities && isCompanionDraft) {
     next.capabilities = {
       ...DEFAULT_CLOUD_ROLE_CAPABILITIES,
       webSearch: false,
@@ -222,6 +226,7 @@ export function normalizeWizardDraftPatch(
       subagents: false,
       mcpMode: 'none',
       allowAsSubagent: false,
+      bash: false,
     }
   }
 

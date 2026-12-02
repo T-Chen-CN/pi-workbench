@@ -44,6 +44,7 @@ import {
   CloudRoleSidebar,
   CloudScheduleManager,
   CloudSessionControls,
+  CloudSkillsManager,
   CloudSubtaskManager,
   CloudSubtaskStrip,
   CloudTaskCard,
@@ -75,6 +76,8 @@ import {
   type CloudScheduleRunItem,
   type CloudSessionHistoryPage,
   type CloudSessionStatusView,
+  type CloudSkillRuntimeStatus,
+  type CloudSkillSummary,
   type CloudSubagentRunRow,
   type CloudToolApprovalPolicyRow,
   type CloudVoiceConfigView,
@@ -470,6 +473,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
   const [roleEditorMcpServers, setRoleEditorMcpServers] = useState<
     Array<{ id: string; name: string; enabled: boolean }>
   >([])
+  const [roleEditorSkills, setRoleEditorSkills] = useState<CloudSkillSummary[]>([])
   const [answerDraft, setAnswerDraft] = useState<Record<string, string>>({})
   const [instructionDraft, setInstructionDraft] = useState<Record<string, string>>({})
   const transcriptHandleRef = useRef<StreamingTranscriptHandle | null>(null)
@@ -697,15 +701,19 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
       setEditingRoleId(roleId)
       setRoleEditorOpen(true)
       await loadRoles()
-      // 按需拉取当前供应商的模型目录与已配置 MCP 列表供角色能力/模型覆写使用
-      const [cfgRes, mcpRes] = await Promise.all([
+      // 按需拉取当前供应商的模型目录、已配置 MCP 与技能清单供角色能力/模型覆写使用
+      const [cfgRes, mcpRes, skillsRes] = await Promise.all([
         typeof api.cloudGetConfig === 'function' ? api.cloudGetConfig() : Promise.resolve(null),
         typeof api.cloudMcpList === 'function' ? api.cloudMcpList() : Promise.resolve(null),
+        typeof api.cloudSkillsList === 'function' ? api.cloudSkillsList() : Promise.resolve(null),
       ])
       if (mcpRes?.success) {
         setRoleEditorMcpServers(
           mcpRes.servers.map((s) => ({ id: s.id, name: s.name, enabled: s.enabled }))
         )
+      }
+      if (skillsRes?.success && Array.isArray(skillsRes.skills)) {
+        setRoleEditorSkills(skillsRes.skills)
       }
       const providerId = cfgRes?.success ? cfgRes.config?.providerId : undefined
       if (providerId && typeof api.cloudFetchModels === 'function') {
@@ -1766,6 +1774,7 @@ export const CloudView: React.FC<{ onBackHome: () => void }> = ({ onBackHome }) 
         templates={roleTemplates}
         catalogModels={roleEditorModels}
         mcpServers={roleEditorMcpServers}
+        skills={roleEditorSkills}
         language={language}
         onClose={() => setRoleEditorOpen(false)}
         onSave={async (input: CloudRoleSaveInput, existingId?: string) => {
@@ -1949,7 +1958,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const t = useI18nStore((state) => state.t)
   const language = useI18nStore((state) => state.language)
   const [settingsTab, setSettingsTab] = useState<
-    'model' | 'notifications' | 'web-search' | 'embedding' | 'voice' | 'mcp'
+    'model' | 'notifications' | 'web-search' | 'embedding' | 'voice' | 'mcp' | 'skills'
   >('model')
   const [providerId, setProviderId] = useState('deepseek')
   const [savedProviderId, setSavedProviderId] = useState<string | null>(null)
@@ -1982,6 +1991,28 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
   const [mcpLoaded, setMcpLoaded] = useState(false)
   const [mcpBusyId, setMcpBusyId] = useState<string | null>(null)
   const [approvalPolicies, setApprovalPolicies] = useState<CloudToolApprovalPolicyRow[]>([])
+
+  const [skills, setSkills] = useState<CloudSkillSummary[]>([])
+  const [skillsRuntime, setSkillsRuntime] = useState<CloudSkillRuntimeStatus | null>(null)
+  const [skillsLoading, setSkillsLoading] = useState(false)
+  const [skillsLoaded, setSkillsLoaded] = useState(false)
+
+  const loadSkills = useCallback(async () => {
+    if (typeof api.cloudSkillsList !== 'function') return
+    setSkillsLoading(true)
+    try {
+      const res = await api.cloudSkillsList()
+      if (res.success) {
+        setSkills(res.skills)
+        if (res.runtime) setSkillsRuntime(res.runtime)
+      } else if (res.error) {
+        toast.error(res.error)
+      }
+      setSkillsLoaded(true)
+    } finally {
+      setSkillsLoading(false)
+    }
+  }, [])
 
   const loadNotifyConfig = useCallback(async () => {
     if (typeof api.cloudNotificationsGet !== 'function') return
@@ -2112,6 +2143,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       setNotifyLoaded(false)
       setWebSearchLoaded(false)
       setMcpLoaded(false)
+      setSkillsLoaded(false)
       return
     }
     let cancelled = false
@@ -2173,6 +2205,12 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
       void loadMcpServers()
     }
   }, [open, settingsTab, mcpLoaded, mcpLoading, loadMcpServers])
+
+  useEffect(() => {
+    if (open && settingsTab === 'skills' && !skillsLoaded && !skillsLoading) {
+      void loadSkills()
+    }
+  }, [open, settingsTab, skillsLoaded, skillsLoading, loadSkills])
 
   const save = async () => {
     const cleanProvider = providerId.trim()
@@ -2288,6 +2326,11 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
           active={settingsTab === 'mcp'}
           label={t('mcpCloudSection')}
           onSelect={() => setSettingsTab('mcp')}
+        />
+        <Tab
+          active={settingsTab === 'skills'}
+          label={t('cloudTabSkills')}
+          onSelect={() => setSettingsTab('skills')}
         />
       </div>
 
@@ -2442,7 +2485,7 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
             }}
           />
         </div>
-      ) : (
+      ) : settingsTab === 'mcp' ? (
         <div className="p-4">
           <CloudMcpManager
             language={language}
@@ -2516,6 +2559,103 @@ const CloudConfigModal: React.FC<{ open: boolean; onClose: () => void }> = ({ op
                 tools: [],
                 latencyMs: 0,
                 error: res.error ?? t('unknownError'),
+              }
+            }}
+          />
+        </div>
+      ) : (
+        <div className="p-4">
+          <CloudSkillsManager
+            language={language}
+            skills={skills}
+            runtime={skillsRuntime}
+            loading={skillsLoading}
+            onRefresh={loadSkills}
+            onGetSkill={async (id) => {
+              const res = await api.cloudSkillsGet(id)
+              if (!res.success || !res.skill) {
+                return { ok: false, error: res.error ?? t('unknownError') }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return { ok: true, skill: res.skill }
+            }}
+            onSaveSkill={async (id, content) => {
+              const res = await api.cloudSkillsSave({ id, content })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return { ok: true, skill: res.skill, runtime: res.runtime }
+            }}
+            onDeleteSkill={async (id) => {
+              const res = await api.cloudSkillsDelete(id)
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return { ok: true, runtime: res.runtime }
+            }}
+            onReadFile={async (id, filePath) => {
+              const res = await api.cloudSkillsReadFile({ id, path: filePath })
+              if (!res.success) {
+                return { ok: false, error: res.error ?? t('unknownError') }
+              }
+              return {
+                ok: true,
+                path: res.path ?? filePath,
+                content: res.content ?? '',
+                editable: Boolean(res.editable),
+              }
+            }}
+            onSaveFile={async (id, filePath, content) => {
+              const res = await api.cloudSkillsSaveFile({ id, path: filePath, content })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return { ok: true, skill: res.skill, runtime: res.runtime }
+            }}
+            onDeleteFile={async (id, filePath) => {
+              const res = await api.cloudSkillsDeleteFile({ id, path: filePath })
+              if (!res.success) {
+                toast.error(res.error ?? t('unknownError'))
+                return { ok: false, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return { ok: true, skill: res.skill, runtime: res.runtime }
+            }}
+            onImportZip={async (input) => {
+              const res = await api.cloudSkillsImportZip(input)
+              if (!res.success) {
+                if (!res.conflict) toast.error(res.error ?? t('unknownError'))
+                return { ok: false, conflict: res.conflict, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              return {
+                ok: true,
+                skill: res.skill,
+                importedFiles: res.importedFiles ?? [],
+                skippedFiles: res.skippedFiles ?? [],
+                overwritten: Boolean(res.overwritten),
+                runtime: res.runtime,
+              }
+            }}
+            onRestartRuntime={async () => {
+              const res = await api.cloudRuntimeRestart()
+              if (!res.success) {
+                if (!res.busy) toast.error(res.error ?? t('unknownError'))
+                return { ok: false, busy: res.busy, error: res.error }
+              }
+              if (res.runtime) setSkillsRuntime(res.runtime)
+              toast.success(t('cloudSkillsRestartSuccess'))
+              return {
+                ok: true,
+                reloaded: res.reloaded,
+                message: res.message,
+                runtime: res.runtime,
               }
             }}
           />

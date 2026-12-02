@@ -10,7 +10,11 @@
 
 import { randomBytes } from 'node:crypto'
 import * as path from 'node:path'
-import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
+import {
+  formatSkillsForPrompt,
+  type ExtensionFactory,
+  type Skill,
+} from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_COMPANION_BUBBLE_SPLIT_MARKER,
   CLOUD_COMPANION_CONTEXT_MAX_TOKENS,
@@ -22,6 +26,10 @@ import {
   isCompanionModeConfig,
   resolveEffectiveContextTokenBudget,
 } from 'pi-bridge'
+import {
+  extractSkillIdFromSkillRecord,
+  isSkillAllowedForRole,
+} from '../skills/skill-service.js'
 import type {
   CloudRoleDiaryRecord,
   CloudRoleLivingStateRecord,
@@ -916,11 +924,36 @@ export function createCloudMemoryExtension(
         const roleCtx = options.resolveRoleContext
           ? await options.resolveRoleContext(promptText)
           : {}
+        const role = roleCtx.role ?? null
+        const evOpts = (
+          event as {
+            systemPromptOptions?: {
+              skills?: Skill[]
+            }
+          }
+        ).systemPromptOptions
+        let activeSkills: Skill[] = []
+        if (evOpts && Array.isArray(evOpts.skills)) {
+          const filtered = evOpts.skills
+            .filter((skill) => isSkillAllowedForRole(role, extractSkillIdFromSkillRecord(skill)))
+            .sort((a, b) => a.name.localeCompare(b.name))
+          evOpts.skills = filtered
+          activeSkills = filtered
+        }
         const layers = await buildCloudPromptLayers(store, promptText, roleCtx)
         activeVolatileContext = layers.volatileContext || null
-        if (isCompanionModeConfig(roleCtx.role?.companionConfig)) {
-          if (!layers.staticPrompt) return undefined
-          return { systemPrompt: layers.staticPrompt }
+        if (isCompanionModeConfig(role?.companionConfig)) {
+          const skillsPrompt =
+            activeSkills.length > 0 ? formatSkillsForPrompt(activeSkills, 'read').trim() : ''
+          const parts = [layers.staticPrompt]
+          if (skillsPrompt) {
+            parts.push(
+              `${skillsPrompt}\n\n（仅在相关需求时按需用 read 读取对应 SKILL.md，仍保持自然口语化的陪伴交流质感。）`
+            )
+          }
+          const finalPrompt = parts.filter(Boolean).join('\n\n')
+          if (!finalPrompt) return undefined
+          return { systemPrompt: finalPrompt }
         }
         if (!layers.staticPrompt) return undefined
         const base = typeof event.systemPrompt === 'string' ? event.systemPrompt : ''

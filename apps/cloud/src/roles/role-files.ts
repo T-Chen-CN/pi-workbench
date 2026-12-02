@@ -14,6 +14,7 @@ import * as path from 'node:path'
 import {
   CLOUD_DEFAULT_ROLE_ID,
   isCloudRoleAvatar,
+  isCompanionModeConfig,
   isValidCloudRoleId,
   normalizeCloudRoleCapabilities,
   normalizeCloudRoleCompanionConfig,
@@ -208,7 +209,9 @@ function toConfigFile(
     sessionDirHint: relHint || 'agent/sessions',
     modelId: role.modelId,
     thinkingLevel: role.thinkingLevel,
-    capabilities: normalizeCloudRoleCapabilities(role.capabilities),
+    capabilities: normalizeCloudRoleCapabilities(role.capabilities, undefined, {
+      companion: isCompanionModeConfig(role.companionConfig),
+    }),
     memoryPolicy: role.memoryPolicy,
     knowledgeTags: [...role.knowledgeTags],
     useGlobalUserProfile: role.useGlobalUserProfile !== false,
@@ -455,6 +458,12 @@ function parseRoleConfigFromDisk(
         .map((item) => item.trim().slice(0, 32))
         .slice(0, 20)
     : existing?.knowledgeTags ?? []
+  const companionConfig =
+    raw.companionConfig !== undefined
+      ? normalizeCloudRoleCompanionConfig(raw.companionConfig, existing?.companionConfig)
+      : existing?.companionConfig
+        ? normalizeCloudRoleCompanionConfig(existing.companionConfig)
+        : undefined
   return {
     id: dirId,
     slug,
@@ -481,23 +490,16 @@ function parseRoleConfigFromDisk(
         : raw.thinkingLevel === null
           ? null
           : existing?.thinkingLevel ?? null,
-    capabilities: normalizeCloudRoleCapabilities(raw.capabilities, existing?.capabilities),
+    capabilities: normalizeCloudRoleCapabilities(raw.capabilities, existing?.capabilities, {
+      companion: isCompanionModeConfig(companionConfig),
+    }),
     memoryPolicy,
     knowledgeTags,
     useGlobalUserProfile:
       typeof raw.useGlobalUserProfile === 'boolean'
         ? raw.useGlobalUserProfile
         : existing?.useGlobalUserProfile !== false,
-    ...(raw.companionConfig !== undefined
-      ? {
-          companionConfig: normalizeCloudRoleCompanionConfig(
-            raw.companionConfig,
-            existing?.companionConfig
-          ),
-        }
-      : existing?.companionConfig
-        ? { companionConfig: normalizeCloudRoleCompanionConfig(existing.companionConfig) }
-        : {}),
+    ...(companionConfig ? { companionConfig } : {}),
     isDefault: dirId === CLOUD_DEFAULT_ROLE_ID,
     archived: dirId === CLOUD_DEFAULT_ROLE_ID ? false : Boolean(raw.archived),
     sortOrder:

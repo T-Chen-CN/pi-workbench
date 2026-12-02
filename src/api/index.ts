@@ -856,6 +856,43 @@ const mockAPI = {
     success: false,
     error: 'Cloud reactions are only available in the Electron app',
   }),
+  cloudSkillsList: async () => ({
+    success: false,
+    skills: [],
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsGet: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsSave: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsReadFile: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsSaveFile: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsDeleteFile: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsImportZip: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudSkillsDelete: async () => ({
+    success: false,
+    error: 'Cloud skills are only available in the Electron app',
+  }),
+  cloudRuntimeRestart: async () => ({
+    success: false,
+    error: 'Cloud runtime controls are only available in the Electron app',
+  }),
   onCloudClientFrame: (_callback: (frame: unknown) => void) => () => {},
   onCloudClientState: (_callback: (state: CloudClientState) => void) => () => {},
 
@@ -1292,6 +1329,18 @@ export const api = {
   cloudMcpSave: createContractApiCall(getBridge, 'cloudMcpSave'),
   cloudMcpDelete: createContractApiCall(getBridge, 'cloudMcpDelete'),
   cloudMcpTest: createContractApiCall(getBridge, 'cloudMcpTest'),
+  cloudSkillsList: createContractApiCall(getBridge, 'cloudSkillsList', {
+    fallback: () => ({ success: false, skills: [], error: 'Electron bridge unavailable' }),
+    onError: (error) => ({ success: false, skills: [], error }),
+  }),
+  cloudSkillsGet: createContractApiCall(getBridge, 'cloudSkillsGet'),
+  cloudSkillsSave: createContractApiCall(getBridge, 'cloudSkillsSave'),
+  cloudSkillsReadFile: createContractApiCall(getBridge, 'cloudSkillsReadFile'),
+  cloudSkillsSaveFile: createContractApiCall(getBridge, 'cloudSkillsSaveFile'),
+  cloudSkillsDeleteFile: createContractApiCall(getBridge, 'cloudSkillsDeleteFile'),
+  cloudSkillsImportZip: createContractApiCall(getBridge, 'cloudSkillsImportZip'),
+  cloudSkillsDelete: createContractApiCall(getBridge, 'cloudSkillsDelete'),
+  cloudRuntimeRestart: createContractApiCall(getBridge, 'cloudRuntimeRestart'),
   cloudWebSearchGet: createContractApiCall(getBridge, 'cloudWebSearchGet'),
   cloudWebSearchSave: createContractApiCall(getBridge, 'cloudWebSearchSave'),
   cloudSchedulesList: createContractApiCall(getBridge, 'cloudSchedulesList', {

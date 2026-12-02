@@ -272,13 +272,26 @@ function normalizeRoleMemoryPolicy(raw: unknown): CloudRoleMemoryPolicyName {
   return raw === 'role_only' || raw === 'global_only' ? raw : 'global_plus_role'
 }
 
-function normalizeRoleCapabilities(raw: unknown): CloudRoleCapabilitiesRow {
+function normalizeRoleCapabilities(
+  raw: unknown,
+  isCompanion = false
+): CloudRoleCapabilitiesRow {
   const obj = asRecord(raw) ?? {}
   const mcpMode =
     obj.mcpMode === 'selected' || obj.mcpMode === 'none' ? obj.mcpMode : ('all' as const)
   const mcpServerIds = Array.isArray(obj.mcpServerIds)
     ? obj.mcpServerIds.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
     : undefined
+  const disabledSkillIds = Array.isArray(obj.disabledSkillIds)
+    ? Array.from(
+        new Set(
+          obj.disabledSkillIds
+            .map((x) => (typeof x === 'string' ? x.trim().toLowerCase() : ''))
+            .filter(Boolean)
+        )
+      )
+    : undefined
+  const bash = typeof obj.bash === 'boolean' ? obj.bash : !isCompanion
   return {
     webSearch: obj.webSearch !== false,
     knowledgeRead: obj.knowledgeRead !== false,
@@ -287,8 +300,10 @@ function normalizeRoleCapabilities(raw: unknown): CloudRoleCapabilitiesRow {
     schedules: obj.schedules !== false,
     desktopDispatch: obj.desktopDispatch !== false,
     subagents: obj.subagents !== false,
+    bash,
     mcpMode,
     ...(mcpMode === 'selected' ? { mcpServerIds: mcpServerIds ?? [] } : {}),
+    ...(disabledSkillIds && disabledSkillIds.length > 0 ? { disabledSkillIds } : {}),
     allowAsSubagent: Boolean(obj.allowAsSubagent),
   }
 }
@@ -389,7 +404,10 @@ export function normalizeCloudRoleSummary(
       typeof obj.thinkingLevel === 'string' && obj.thinkingLevel.trim()
         ? obj.thinkingLevel.trim()
         : null,
-    capabilities: normalizeRoleCapabilities(obj.capabilities),
+    capabilities: normalizeRoleCapabilities(
+      obj.capabilities,
+      companionConfig?.mode === 'companion'
+    ),
     memoryPolicy: normalizeRoleMemoryPolicy(obj.memoryPolicy),
     knowledgeTags: Array.isArray(obj.knowledgeTags)
       ? obj.knowledgeTags.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
