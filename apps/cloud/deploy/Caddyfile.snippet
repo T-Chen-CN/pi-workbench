@@ -11,7 +11,7 @@ cloud.example.com {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		Referrer-Policy "strict-origin-when-cross-origin"
-		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
 	}
 
 	@ws {
@@ -25,7 +25,7 @@ cloud.example.com {
 	}
 
 	@uploads {
-		path /v1/attachments /v1/attachments/* /v1/knowledge /v1/knowledge/*
+		path /v1/attachments /v1/attachments/* /v1/knowledge /v1/knowledge/* /v1/skills/import
 	}
 	handle @uploads {
 		request_body {
@@ -56,6 +56,11 @@ cloud.example.com {
 					delete roleId
 					delete lastAckSeq
 					delete before
+					delete filename
+					delete path
+					delete tag
+					delete messageId
+					delete skillId
 				}
 				request>headers>Cookie delete
 				request>headers>Authorization delete

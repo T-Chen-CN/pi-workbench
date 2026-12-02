@@ -590,17 +590,19 @@ describe('Phase 6.3: static.ts HEAD/ETag/304 与部署脚本/SW 安全护栏', (
     expect(updateSh).toContain('m.releaseId !== ".."')
     expect(updateSh).toContain('pre-update-*.db')
 
-    // backup.sh 加固：暂存在 BACKUP_DIR、trap 清理 .part、处理 tar 退出码 1、排除缓存目录
+    // backup.sh 加固：暂存在 BACKUP_DIR、trap 清理 .part、处理 tar 退出码 1、排除缓存与可重建目录
     expect(backupSh).toContain('mktemp -d "${BACKUP_DIR}/.stage.XXXXXX"')
     expect(backupSh).toContain('${ARCHIVE}.part')
     expect(backupSh).toContain('"$TAR_RC" -eq 1')
     expect(backupSh).toContain("--exclude='./.cache'")
     expect(backupSh).toContain("--exclude='./.npm'")
     expect(backupSh).toContain("--exclude='./.local'")
+    expect(backupSh).toContain("--exclude='./models'")
+    expect(backupSh).toContain("--exclude='./voice-cache'")
 
     // systemd 与 Caddy 加固
     expect(serviceUnit).toContain('MemoryHigh=1200M')
-    expect(serviceUnit).toContain('NODE_OPTIONS=--max-old-space-size=896')
+    expect(serviceUnit).toContain('NODE_OPTIONS=--max-old-space-size=640')
     expect(caddyfile).toContain('format filter')
     expect(caddyfile).toContain('request>uri query')
 

@@ -49,8 +49,11 @@ if [ -n "${PI_CLOUD_GITHUB_TOKEN:-}" ]; then
 fi
 
 TMP_DIR="$(mktemp -d /tmp/pi-cloud-update.XXXXXX)"
+DB_SNAP_DIR=""
 PENDING_TARGET_DIR=""
-trap 'rm -rf "$TMP_DIR"; rm -f "${CURRENT_LINK}.tmp"; if [ -n "$PENDING_TARGET_DIR" ] && [ -d "$PENDING_TARGET_DIR" ]; then rm -rf "$PENDING_TARGET_DIR"; fi' EXIT
+NODE_BIN="$(command -v node || true)"
+HEALTH_TIMEOUT_SEC="${PI_CLOUD_HEALTH_TIMEOUT_SEC:-45}"
+trap 'rm -rf "$TMP_DIR"; if [ -n "$DB_SNAP_DIR" ] && [ -d "$DB_SNAP_DIR" ]; then rm -rf "$DB_SNAP_DIR"; fi; rm -f "${CURRENT_LINK}.tmp"; if [ -n "$PENDING_TARGET_DIR" ] && [ -d "$PENDING_TARGET_DIR" ]; then rm -rf "$PENDING_TARGET_DIR"; fi' EXIT
 
 run_as_service_user() {
   if [ "$(id -u)" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1; then
@@ -69,8 +72,9 @@ atomic_swap_current() {
 has_local_cloud_config() {
   local db_file="${DATA_DIR}/cloud.db"
   [ -f "$db_file" ] || return 1
+  local node_exec="${NODE_BIN:-node}"
   # 必须以服务账号只读打开 WAL 库，禁止以 root 打开以免生成 root 属主的 -shm/-wal 文件导致服务启动失败
-  run_as_service_user node -e '
+  run_as_service_user "$node_exec" -e '
     const { DatabaseSync } = require("node:sqlite");
     try {
       const db = new DatabaseSync(process.argv[1], { readOnly: true });
@@ -109,9 +113,9 @@ wait_for_health() {
   if has_local_cloud_config; then
     require_ready=1
   fi
-  for attempt in $(seq 1 20); do
+  for attempt in $(seq 1 "$HEALTH_TIMEOUT_SEC"); do
     body="$(curl -fsS --noproxy 127.0.0.1,localhost --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
-    if [ -n "$body" ] && node -e '
+    if [ -n "$body" ] && "${NODE_BIN:-node}" -e '
       const h = JSON.parse(process.argv[1]);
       const requireReady = process.argv[2] === "1";
       if (h.ok !== true) process.exit(1);
@@ -255,14 +259,38 @@ cp "$MANIFEST_FILE" "${TARGET_DIR}/.cloud-release.json"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$TARGET_DIR"
 
 # 重启前以服务账号为 SQLite 生成更新前快照（绝不以 root 触碰 WAL 库，避免创建 root 属主 -shm/-wal）
+# 快照暂存目录必须独立于 0700 root 属主的 TMP_DIR，否则服务账号缺少父目录穿越权限导致备份恒失败
 PRE_UPDATE_BACKUP=""
-if [ -f "${DATA_DIR}/cloud.db" ] && command -v sqlite3 >/dev/null 2>&1; then
+if [ -f "${DATA_DIR}/cloud.db" ]; then
   PRE_UPDATE_CANDIDATE="${BACKUP_DIR}/pre-update-$(date -u +%Y%m%dT%H%M%SZ).db"
-  DB_SNAP_DIR="${TMP_DIR}/db-snap"
-  mkdir -p "$DB_SNAP_DIR" "$BACKUP_DIR" 2>/dev/null || true
+  DB_SNAP_DIR="$(mktemp -d /tmp/pi-cloud-dbsnap.XXXXXX)"
+  mkdir -p "$BACKUP_DIR" 2>/dev/null || true
   chown "${SERVICE_USER}:${SERVICE_USER}" "$DB_SNAP_DIR" 2>/dev/null || true
   chmod 700 "$DB_SNAP_DIR" 2>/dev/null || true
-  if (umask 077 && run_as_service_user sqlite3 "${DATA_DIR}/cloud.db" ".timeout 5000" ".backup '${DB_SNAP_DIR}/pre-update.db'") && \
+  SNAP_OK=0
+  if command -v sqlite3 >/dev/null 2>&1; then
+    if (umask 077 && run_as_service_user sqlite3 "${DATA_DIR}/cloud.db" ".timeout 5000" ".backup '${DB_SNAP_DIR}/pre-update.db'"); then
+      SNAP_OK=1
+    fi
+  elif [ -n "${NODE_BIN:-}" ]; then
+    if (umask 077 && run_as_service_user "$NODE_BIN" -e '
+      const { DatabaseSync, backup } = require("node:sqlite");
+      (async () => {
+        const src = new DatabaseSync(process.argv[1], { readOnly: true });
+        try {
+          src.exec("PRAGMA busy_timeout = 5000;");
+          await backup(src, process.argv[2]);
+        } finally {
+          src.close();
+        }
+      })().catch((err) => { console.error(err); process.exit(1); });
+    ' "${DATA_DIR}/cloud.db" "${DB_SNAP_DIR}/pre-update.db"); then
+      SNAP_OK=1
+    fi
+  else
+    echo "[pi-cloud-update] warning: neither sqlite3 nor node found for pre-update snapshot" >&2
+  fi
+  if [ "$SNAP_OK" -eq 1 ] && \
      install -m 600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DB_SNAP_DIR}/pre-update.db" "$PRE_UPDATE_CANDIDATE" 2>/dev/null; then
     PRE_UPDATE_BACKUP="$PRE_UPDATE_CANDIDATE"
     echo "[pi-cloud-update] pre-update sqlite snapshot written: ${PRE_UPDATE_BACKUP}"

@@ -20,7 +20,10 @@ RestartSec=2
 TimeoutStopSec=15s
 # 云端只监听 127.0.0.1，TLS 与 WS 升级交给 Caddy
 Environment=NODE_ENV=production
-Environment=NODE_OPTIONS=--max-old-space-size=896
+Environment=NODE_OPTIONS=--max-old-space-size=640
+# ProtectHome=true 下将 HOME / XDG_CACHE_HOME 显式指向可写数据目录，防止 stdio MCP / npx / uvx 写入 ~/.cache 失败
+Environment=HOME=/var/lib/pi-cloud/workspace
+Environment=XDG_CACHE_HOME=/var/lib/pi-cloud/.cache
 
 # 收紧权限：只允许写数据目录（/var/backups/pi-cloud 仅限独立备份任务写入，防运行期被篡改）
 UMask=0077
