@@ -1624,6 +1624,7 @@ export class AgentManager {
         agentDir: this.agentDir,
         settingsManager,
         noExtensions: true,
+        noSkills: true,
         additionalExtensionPaths: webPaths?.length ? webPaths : undefined,
         extensionFactories: factories,
       })

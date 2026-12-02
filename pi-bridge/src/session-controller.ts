@@ -334,6 +334,7 @@ export async function createSessionController(
   const settingsManager = SettingsManager.create(config.workspaceDir, agentDir, {
     projectTrusted: false,
   })
+  const sessionSkillsFilter = config.resolveSessionSkillsFilter?.(id)
   const resourceLoader = new DefaultResourceLoader({
     cwd: root,
     agentDir,
@@ -341,6 +342,21 @@ export async function createSessionController(
     noExtensions: true,
     additionalExtensionPaths: config.webAccessExtensionPaths?.length
       ? config.webAccessExtensionPaths
+      : undefined,
+    additionalSkillPaths: config.additionalSkillPaths?.length
+      ? config.additionalSkillPaths
+      : undefined,
+    skillsOverride: sessionSkillsFilter
+      ? (base) => ({
+          skills: base.skills.filter((skill) =>
+            sessionSkillsFilter({
+              name: skill.name,
+              filePath: skill.filePath,
+              baseDir: skill.baseDir,
+            })
+          ),
+          diagnostics: base.diagnostics,
+        })
       : undefined,
     extensionFactories: buildSessionExtensionFactories({
       id,

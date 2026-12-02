@@ -196,6 +196,10 @@ function main() {
   // 2) 代码与静态资源（apps/cloud/web-dist 已由 Vite 内联并打包全部 @fontsource 与 KaTeX 字体）
   cpSync(path.join(root, 'apps', 'cloud', 'dist'), path.join(stage, 'dist'), { recursive: true })
   cpSync(path.join(root, 'apps', 'cloud', 'web-dist'), path.join(stage, 'web'), { recursive: true })
+  const bundledSkillsSrc = path.join(root, 'apps', 'cloud', 'skills')
+  if (existsSync(bundledSkillsSrc)) {
+    cpSync(bundledSkillsSrc, path.join(stage, 'skills'), { recursive: true })
+  }
 
   // 3) 运行期依赖：从根 package-lock.json 提取带完整性哈希的完整传递闭包并用 npm ci 离线校验安装
   const rootLock = JSON.parse(readFileSync(path.join(root, 'package-lock.json'), 'utf-8'))

@@ -6,7 +6,7 @@
  */
 
 import { createServer, type IncomingMessage, type Server } from 'http'
-import { promises as fs } from 'fs'
+import { existsSync, promises as fs, realpathSync } from 'fs'
 import * as path from 'path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
@@ -66,6 +66,7 @@ import {
   createCloudDocToolsExtension,
   prepareCloudDocUpdateApproval,
 } from './agent/doc-tools.js'
+import { createCloudReadGuardExtension } from './agent/read-guard.js'
 import {
   createCloudKnowledgeToolsExtension,
   createCloudMemoryToolsExtension,
@@ -1830,6 +1831,33 @@ export async function createCloudServer(
     const enabledMcpServers = loadCloudMcpServers(store, config.encryptionKey, logger).filter(
       (server) => server.enabled
     )
+    const userSkillsDir = config.userSkillsDir || path.join(config.dataDir, 'skills')
+    await fs.mkdir(userSkillsDir, { recursive: true }).catch(() => undefined)
+    const additionalSkillPaths = [config.bundledSkillsDir, userSkillsDir].filter(
+      (dir): dir is string => Boolean(dir && existsSync(dir))
+    )
+    const normPath = (p: string) => {
+      let resolved = path.resolve(p)
+      try {
+        resolved = realpathSync(resolved)
+      } catch {
+        // 尚不存在时保持 path.resolve
+      }
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const userSkillsNorm = normPath(userSkillsDir)
+    const isInsideUserSkillsDir = (filePath: string): boolean => {
+      const rel = path.relative(userSkillsNorm, normPath(filePath))
+      return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
+    }
+    const readGuardDeps = {
+      store,
+      dataDir: config.dataDir,
+      agentDir: config.agentDir,
+      workspaceDir: config.workspaceDir,
+      ...(config.bundledSkillsDir ? { bundledSkillsDir: config.bundledSkillsDir } : {}),
+      userSkillsDir,
+    }
     const result = await agent.initialize({
       workspaceDir: config.workspaceDir,
       agentDir: config.agentDir,
@@ -1841,6 +1869,16 @@ export async function createCloudServer(
       // 云端会话：无审批（mode=auto）、不挂计划与工作树扩展；按角色动态裁剪工具与 MCP 白名单
       builtinExtensions: { approval: false, plan: false, worktree: false },
       webAccessExtensionPaths,
+      additionalSkillPaths: additionalSkillPaths.length > 0 ? additionalSkillPaths : undefined,
+      resolveSessionSkillsFilter: (sessionId) => {
+        const roleId = sessionPool.resolveRoleIdForSession(sessionId)
+        const role = store.getRole(roleId)
+        if (role && isCompanionModeConfig(role.companionConfig)) {
+          // 陪伴模式不加载内置工程配置类技能，仅放行用户放入 dataDir/skills 的自定义技能
+          return (skill) => isInsideUserSkillsDir(skill.filePath)
+        }
+        return undefined
+      },
       toolAllowlist: [...CLOUD_TOOL_NAMES],
       allowMcpTools: true,
       mcpServers: enabledMcpServers,
@@ -1857,6 +1895,7 @@ export async function createCloudServer(
         const roleId = sessionPool.resolveRoleIdForSession(sessionId)
         return [
           approvalBroker.createExtension(roleId),
+          createCloudReadGuardExtension(readGuardDeps, { roleId }),
           createCloudToolsExtension({ store, hub, dispatcher, roleId }),
           createCloudMemoryToolsExtension(memoryStore, {
             getRoleContext: () => {
@@ -1936,6 +1975,12 @@ export async function createCloudServer(
                 livingState,
                 semanticScores,
                 ...(contextWindowTokens ? { contextWindowTokens } : {}),
+                docPathIndex: {
+                  dataDir: config.dataDir,
+                  ...(!role || role.isDefault
+                    ? { roles: store.listRoles({ includeArchived: false }) }
+                    : {}),
+                },
                 temporalContext: {
                   nowMs: Date.now(),
                   timezone: notifPrefs?.quietTimezone || 'Asia/Shanghai',

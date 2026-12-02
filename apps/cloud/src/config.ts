@@ -55,6 +55,10 @@ export interface CloudConfig {
   /** 云端 Agent 的 workspaceDir / agentDir（SDK 要求存在） */
   workspaceDir: string
   agentDir: string
+  /** 包内内置云端 Skills 目录（可选，存在时自动纳入 Pi SDK 原生技能发现） */
+  bundledSkillsDir?: string
+  /** 用户扩展云端 Skills 目录（默认 ${dataDir}/skills，后续放入 <name>/SKILL.md 自动生效） */
+  userSkillsDir?: string
   /** AES-256-GCM 主密钥（base64，32 字节）；用于加密云端模型配置 */
   encryptionKey: Buffer
   /** cookie 签名密钥 */
@@ -140,6 +144,8 @@ export function loadConfig(overrides: Partial<CloudConfig> = {}): CloudConfig {
     dataDir,
     workspaceDir: process.env.PI_CLOUD_WORKSPACE_DIR || path.join(dataDir, 'workspace'),
     agentDir: process.env.PI_CLOUD_AGENT_DIR || path.join(dataDir, 'agent'),
+    bundledSkillsDir: path.resolve(HERE, '..', 'skills'),
+    userSkillsDir: process.env.PI_CLOUD_SKILLS_DIR || path.join(dataDir, 'skills'),
     // 测试/嵌入调用方可以直接给 key 与 secret，不必先造环境变量
     encryptionKey: overrides.encryptionKey ?? decodeKey(required('PI_CLOUD_ENC_KEY')),
     cookieSecret: overrides.cookieSecret ?? required('PI_CLOUD_COOKIE_SECRET'),

@@ -17,7 +17,6 @@ import { buildMemoryContextBlock } from '../../apps/cloud/src/memory/memory-engi
 import { CloudApprovalBroker } from '../../apps/cloud/src/agent/approval-broker.js'
 import { CLOUD_TOOL_NAMES } from '../../apps/cloud/src/agent/cloud-session.js'
 import {
-  CLOUD_DOC_READ_TOOL_NAME,
   CLOUD_DOC_UPDATE_TOOL_NAME,
   CloudDocApprovalGuard,
   createCloudDocToolsExtension,
@@ -152,7 +151,7 @@ function makeRole(overrides: Partial<CloudRoleRecord> & { id: string; slug: stri
 }
 
 describe('Cloud Agent Markdown Document Tools', () => {
-  it('excludes doc tools from companion mode roles and background subagents', () => {
+  it('allows sandboxed read for assistant & companion roles while restricting update_cloud_doc to assistant roles only', () => {
     const assistantRole = makeRole({
       id: 'role-assistant',
       slug: 'research',
@@ -166,15 +165,15 @@ describe('Cloud Agent Markdown Document Tools', () => {
     })
 
     const assistantPolicy = compileRoleToolPolicy(assistantRole)
-    expect(assistantPolicy.toolAllowlist).toContain(CLOUD_DOC_READ_TOOL_NAME)
+    expect(assistantPolicy.toolAllowlist).toContain('read')
     expect(assistantPolicy.toolAllowlist).toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
 
     const companionPolicy = compileRoleToolPolicy(companionRole)
-    expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_DOC_READ_TOOL_NAME)
+    expect(companionPolicy.toolAllowlist).toContain('read')
     expect(companionPolicy.toolAllowlist).not.toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
 
     const subagentPolicy = compileRoleSubagentPolicy(assistantRole)
-    expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_DOC_READ_TOOL_NAME)
+    expect(subagentPolicy.allowedToolNames).not.toContain('read')
     expect(subagentPolicy.allowedToolNames).not.toContain(CLOUD_DOC_UPDATE_TOOL_NAME)
   })
 
@@ -238,12 +237,12 @@ describe('Cloud Agent Markdown Document Tools', () => {
       isInteractiveTurn: () => true,
     })
 
-    // 1. 陪伴模式运行时强拦截
+    // 1. 陪伴模式运行时强拦截写工具
     const companionTools = collectTools(deps, companionRole.id, guard)
-    const compRead = await companionTools
-      .get(CLOUD_DOC_READ_TOOL_NAME)!
-      .execute('tc-comp-read', { list: true })
-    expect(compRead.content[0]?.text).toContain('disabled in companion mode')
+    const compDirectWrite = await companionTools
+      .get(CLOUD_DOC_UPDATE_TOOL_NAME)!
+      .execute('tc-comp-direct', { scope: 'role', doc: 'SOUL.md', mode: 'append', content: '新增' })
+    expect(compDirectWrite.content[0]?.text).toContain('disabled in companion mode')
     const compHook = attachApprovalHook(broker, companionRole.id)
     const compBlocked = await compHook({
       toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
@@ -253,20 +252,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
     expect(compBlocked?.block).toBe(true)
     expect(compBlocked?.reason).toContain('companion mode')
 
-    // 2. 普通助理只能读/改自己，越权请求在弹审批卡前拦截
-    const assistantTools = collectTools(deps, assistantRole.id, guard)
-    const assistantList = await assistantTools
-      .get(CLOUD_DOC_READ_TOOL_NAME)!
-      .execute('tc-asst-list', { list: true })
-    expect(assistantList.content[0]?.text).toContain('写作助手')
-    expect(assistantList.content[0]?.text).not.toContain('AGENTS.md')
-    expect(assistantList.content[0]?.text).not.toContain('专属伴侣')
-
-    const assistantGlobalRead = await assistantTools
-      .get(CLOUD_DOC_READ_TOOL_NAME)!
-      .execute('tc-asst-gread', { scope: 'global', doc: 'USER.md' })
-    expect(assistantGlobalRead.content[0]?.text).toContain('Only the default chief role')
-
+    // 2. 普通助理只能改自己，越权请求在弹审批卡前拦截
     const assistantHook = attachApprovalHook(broker, assistantRole.id)
     const blockGlobal = await assistantHook({
       toolName: CLOUD_DOC_UPDATE_TOOL_NAME,
@@ -409,15 +395,7 @@ describe('Cloud Agent Markdown Document Tools', () => {
     const chiefTools = collectTools(deps, CLOUD_DEFAULT_ROLE_ID, guard)
     const chiefHook = attachApprovalHook(broker, CLOUD_DEFAULT_ROLE_ID)
 
-    // 1. 主管家 list 可见全局文档与陪伴角色
-    const listed = await chiefTools
-      .get(CLOUD_DOC_READ_TOOL_NAME)!
-      .execute('tc-list', { list: true })
-    expect(listed.content[0]?.text).toContain('AGENTS.md')
-    expect(listed.content[0]?.text).toContain('专属伴侣')
-    expect(listed.content[0]?.text).toContain('mode=companion')
-
-    // 2. 主管家修改陪伴角色 SOUL.md（patch），即使伪造 allow-tool 也只降级为 allow-once 且绝不写策略表
+    // 1. 主管家修改陪伴角色 SOUL.md（patch），即使伪造 allow-tool 也只降级为 allow-once 且绝不写策略表
     const patchArgs = {
       scope: 'role',
       targetRole: 'partner',

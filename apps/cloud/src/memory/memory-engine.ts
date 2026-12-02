@@ -9,6 +9,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import * as path from 'node:path'
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent'
 import {
   CLOUD_COMPANION_BUBBLE_SPLIT_MARKER,
@@ -260,6 +261,12 @@ export interface BuildMemoryContextOptions {
   semanticScores?: ReadonlyMap<string, number>
   /** 当前模型上下文窗口上限（用于小窗口模型按比例收敛总注入预算） */
   contextWindowTokens?: number | null
+  /** 可选配置类 MD 文档路径索引（提示模型通过沙盒 read 读取完整原文或扩展文件） */
+  docPathIndex?: {
+    dataDir: string
+    /** 仅主管家传入未归档角色列表，用于展示全角色路径；非默认角色省略 */
+    roles?: CloudRoleRecord[]
+  }
 }
 
 /**
@@ -380,6 +387,45 @@ export async function buildMemoryContextBlock(
         'Available Background Specialists (invoke via spawn_subtask with role="<slug>", or call list_roles)',
         roster,
         500
+      )
+    }
+  }
+
+  if (options.docPathIndex?.dataDir) {
+    const baseDataDir = path.resolve(options.docPathIndex.dataDir)
+    const memoryDir = path.join(baseDataDir, 'memory')
+    const rolesDir = path.join(baseDataDir, 'roles')
+    const pathLines: string[] = []
+    if (!role || role.isDefault) {
+      pathLines.push(`- Global AGENTS.md: ${path.join(memoryDir, 'AGENTS.md')}`)
+      pathLines.push(`- Global USER.md: ${path.join(memoryDir, 'USER.md')}`)
+      const indexRoles = (options.docPathIndex.roles ?? (role ? [role] : [])).filter(
+        (item) => !item.archived
+      )
+      for (const item of indexRoles.slice(0, 20)) {
+        const modeTag = isCompanionModeConfig(item.companionConfig) ? 'companion' : 'assistant'
+        const rDir = path.join(rolesDir, item.id)
+        pathLines.push(
+          `- Role "${item.name}" (id=${item.id}, slug=${item.slug}, mode=${modeTag}): ${path.join(rDir, '{SOUL.md,USER.md,EXAMPLES.md}')}`
+        )
+      }
+    } else {
+      const selfDir = path.join(rolesDir, role.id)
+      pathLines.push(
+        `- This role "${role.name}" (id=${role.id}): ${path.join(selfDir, '{SOUL.md,USER.md,EXAMPLES.md}')}`
+      )
+      if (useGlobalUser) {
+        pathLines.push(`- Global USER.md (read-only): ${path.join(memoryDir, 'USER.md')}`)
+      }
+      if (memoryPolicy !== 'role_only') {
+        pathLines.push(`- Global AGENTS.md (read-only): ${path.join(memoryDir, 'AGENTS.md')}`)
+      }
+    }
+    if (pathLines.length > 0) {
+      pushUserDoc(
+        'Cloud Config Document Paths (use read tool to inspect full files; use update_cloud_doc when explicitly asked to edit)',
+        pathLines.join('\n'),
+        450
       )
     }
   }
@@ -639,6 +685,17 @@ export async function buildCompanionSystemPrompt(
       rawRoleUser,
       CLOUD_DOC_BUDGETS['ROLE_USER.md'].maxTokens
     )
+  }
+  if (options.docPathIndex?.dataDir && role) {
+    const baseDataDir = path.resolve(options.docPathIndex.dataDir)
+    const selfDir = path.join(baseDataDir, 'roles', role.id)
+    const noteLines = [
+      `如需核对完整设定或查阅本角色扩展笔记，可用 read 工具读取：${path.join(selfDir, '{SOUL.md,USER.md,EXAMPLES.md}')}`,
+    ]
+    if (useGlobalUser) {
+      noteLines.push(`全局用户档案路径：${path.join(baseDataDir, 'memory', 'USER.md')}`)
+    }
+    pushPersonaSection('可按需查阅的设定文件路径', noteLines.join('\n'), 160)
   }
   if (personaSections.length > 0) {
     blocks.push([`<${userDocTag}>`, ...personaSections, `</${userDocTag}>`].join('\n\n'))

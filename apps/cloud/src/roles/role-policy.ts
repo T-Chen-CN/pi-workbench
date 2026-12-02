@@ -47,7 +47,8 @@ const SUBAGENT_ORCHESTRATION_TOOLS = [
   'get_subtask',
   'cancel_subtask',
 ] as const
-const CLOUD_CONFIG_DOC_TOOLS = ['read_cloud_doc', 'update_cloud_doc'] as const
+const CLOUD_SANDBOX_READ_TOOLS = ['read'] as const
+const CLOUD_CONFIG_DOC_WRITE_TOOLS = ['update_cloud_doc'] as const
 
 /** 将角色结构化能力编译为 `pi-bridge` 按会话工具策略 */
 export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy {
@@ -60,9 +61,11 @@ export function compileRoleToolPolicy(role: CloudRoleRecord): SessionToolPolicy 
   if (caps.knowledgeRead) allowlist.push(...KNOWLEDGE_READ_TOOLS)
   if (caps.knowledgeWrite) allowlist.push(...KNOWLEDGE_WRITE_TOOLS)
   if (caps.subagents) allowlist.push(...SUBAGENT_ORCHESTRATION_TOOLS)
-  // 陪伴模式禁止配置类 MD 文档读写，保持沉浸体验；助理角色放行（写入由审批卡单次门禁保护）
+  // 所有角色（助理与陪伴模式）均放行带路径白名单沙盒的标准 read 工具；
+  // 写配置文档（update_cloud_doc）仅限助理角色，陪伴模式彻底禁止。
+  allowlist.push(...CLOUD_SANDBOX_READ_TOOLS)
   if (!isCompanionModeConfig(role.companionConfig)) {
-    allowlist.push(...CLOUD_CONFIG_DOC_TOOLS)
+    allowlist.push(...CLOUD_CONFIG_DOC_WRITE_TOOLS)
   }
 
   if (caps.mcpMode === 'none') {

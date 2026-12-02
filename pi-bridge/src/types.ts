@@ -179,6 +179,12 @@ export interface AgentConfig {
   isSessionOfWorkspace?: (sessionId: string, headerCwd: string) => boolean
   /** 内置联网扩展（pi-web-access）的加载路径；缺省表示不加载 */
   webAccessExtensionPaths?: string[]
+  /** 额外扫描的原生 Skill 目录路径（透传至 Pi SDK DefaultResourceLoader.additionalSkillPaths） */
+  additionalSkillPaths?: string[]
+  /** 按会话 ID 过滤加载的原生 Skill（例如按角色模式过滤工程类技能） */
+  resolveSessionSkillsFilter?: (
+    sessionId: string
+  ) => ((skill: { name: string; filePath: string; baseDir: string }) => boolean) | undefined
   /** 当前联网配置版本；变化时新会话会重新加载扩展以读取新配置 */
   getWebAccessConfigVersion?: () => string
   /** 注入给 Agent 的工作树上下文（每轮追加为隐藏的 custom message） */

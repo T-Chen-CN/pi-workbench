@@ -64,7 +64,7 @@ export const CLOUD_TOOL_NAMES = [
   'list_subtasks',
   'get_subtask',
   'cancel_subtask',
-  'read_cloud_doc',
+  'read',
   'update_cloud_doc',
 ] as const
 
