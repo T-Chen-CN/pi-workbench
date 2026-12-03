@@ -133,8 +133,8 @@ function makeRole(
     description: overrides.description ?? '',
     systemPrompt: overrides.systemPrompt ?? '',
     sessionId: null,
-    modelId: null,
-    thinkingLevel: null,
+    modelId: overrides.modelId ?? null,
+    thinkingLevel: overrides.thinkingLevel ?? null,
     capabilities: overrides.capabilities ?? {
       desktopDispatch: false,
       webSearch: true,
@@ -258,12 +258,14 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     const globalUserPath = path.join(dir, 'memory', 'USER.md')
     const legacySoulPath = path.join(dir, 'memory', 'SOUL.md')
     const partnerSoulPath = path.join(dir, 'roles', companionRole.id, 'SOUL.md')
+    const partnerRoleJsonPath = path.join(dir, 'roles', companionRole.id, 'role.json')
     const partnerExamplesPath = path.join(dir, 'roles', companionRole.id, 'EXAMPLES.md')
     const archivedSoulPath = path.join(dir, 'roles', archivedRole.id, 'SOUL.md')
-    const roleJsonPath = path.join(dir, 'roles', assistantRole.id, 'role.json')
+    const archivedRoleJsonPath = path.join(dir, 'roles', archivedRole.id, 'role.json')
+    const unknownRoleFilePath = path.join(dir, 'roles', assistantRole.id, 'secret.json')
     const dbPath = path.join(dir, 'cloud.db')
 
-    // 1. 陪伴模式运行时强拦截写工具
+    // 1. 陪伴模式运行时强拦截写工具（含 SOUL.md 与 role.json）
     const companionTools = collectTools(deps, companionRole.id, guard)
     const compDirectWrite = await companionTools
       .get(CLOUD_FILE_WRITE_TOOL_NAME)!
@@ -277,8 +279,15 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     })
     expect(compBlocked?.block).toBe(true)
     expect(compBlocked?.reason).toContain('companion mode')
+    const compBlockedRoleJson = await compHook({
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
+      toolCallId: 'tc-comp-rolejson',
+      input: { path: partnerRoleJsonPath, content: '{}' },
+    })
+    expect(compBlockedRoleJson?.block).toBe(true)
+    expect(compBlockedRoleJson?.reason).toContain('companion mode')
 
-    // 2. 普通助理只能改自己，越权请求在弹审批卡前拦截
+    // 2. 普通助理只能改自己，越权请求在弹审批卡前拦截（含他角色 SOUL.md 与 role.json）
     const assistantHook = attachApprovalHook(broker, assistantRole.id)
     const blockGlobal = await assistantHook({
       toolName: CLOUD_FILE_WRITE_TOOL_NAME,
@@ -296,9 +305,17 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     expect(blockOtherRole?.block).toBe(true)
     expect(blockOtherRole?.reason).toContain('only edit its own')
 
-    // 3. 非白名单文件（role.json / cloud.db / legacy memory/SOUL.md / 路径穿越）均前置拦截
+    const blockOtherRoleJson = await assistantHook({
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
+      toolCallId: 'tc-asst-other-rolejson',
+      input: { path: partnerRoleJsonPath, content: '{}' },
+    })
+    expect(blockOtherRoleJson?.block).toBe(true)
+    expect(blockOtherRoleJson?.reason).toContain('only edit its own')
+
+    // 3. 非白名单文件（角色目录任意未知 json / cloud.db / legacy memory/SOUL.md / 路径穿越）均前置拦截
     const chiefHook = attachApprovalHook(broker, CLOUD_DEFAULT_ROLE_ID)
-    for (const badPath of [roleJsonPath, dbPath, legacySoulPath, path.join(dir, '..', 'outside.md')]) {
+    for (const badPath of [unknownRoleFilePath, dbPath, legacySoulPath, path.join(dir, '..', 'outside.md')]) {
       const blocked = await chiefHook({
         toolName: CLOUD_FILE_WRITE_TOOL_NAME,
         toolCallId: `tc-bad-${badPath}`,
@@ -307,7 +324,7 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
       expect(blocked?.block).toBe(true)
     }
 
-    // 4. 主管家前置错误（已归档、edit 未命中、edit 重叠、无变更、超限）均不弹审批卡
+    // 4. 主管家前置错误（已归档 SOUL.md & role.json、edit 未命中、edit 重叠、无变更、超限）均不弹审批卡
     const blockArchived = await chiefHook({
       toolName: CLOUD_FILE_WRITE_TOOL_NAME,
       toolCallId: 'tc-arch',
@@ -315,6 +332,13 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     })
     expect(blockArchived?.block).toBe(true)
     expect(blockArchived?.reason).toContain('archived')
+    const blockArchivedRoleJson = await chiefHook({
+      toolName: CLOUD_FILE_WRITE_TOOL_NAME,
+      toolCallId: 'tc-arch-rolejson',
+      input: { path: archivedRoleJsonPath, content: '{}' },
+    })
+    expect(blockArchivedRoleJson?.block).toBe(true)
+    expect(blockArchivedRoleJson?.reason).toContain('archived')
 
     const blockMissingEdit = await chiefHook({
       toolName: CLOUD_FILE_EDIT_TOOL_NAME,
@@ -593,6 +617,308 @@ describe('Cloud Agent Sandboxed edit / write Tools', () => {
     expect(published.filter((ev) => ev.type === 'approval_request')).toHaveLength(
       beforeNonInteractiveCount
     )
+
+    store.close()
+  })
+
+  it('supports approval-gated role.json self-editing with schema validation, metadata locks, TOCTOU, and hot sync', async () => {
+    const dir = await makeTempDir('pi-cloud-role-json-edit-')
+    const agentDir = path.join(dir, 'agent')
+    const store = await CloudStore.open(dir)
+    const memoryStore = await CloudMemoryStore.open(dir, store)
+    const guard = new CloudDocApprovalGuard()
+
+    const defaultRole = store.getRole(CLOUD_DEFAULT_ROLE_ID)!
+    const assistantRole = makeRole({
+      id: 'researcher',
+      slug: 'researcher',
+      name: '调研助理',
+      description: '旧简介',
+      systemPrompt: '原始 SOUL 内容，绝不应被改写。',
+      thinkingLevel: 'low',
+    })
+    const companionRole = makeRole({
+      id: 'partner',
+      slug: 'partner',
+      name: '知心伴侣',
+      companionConfig: normalizeCloudRoleCompanionConfig({ mode: 'companion', replyLength: 'short' }),
+    })
+    store.upsertRole(assistantRole)
+    store.upsertRole(companionRole)
+    await writeRoleFiles(dir, agentDir, defaultRole)
+    await writeRoleFiles(dir, agentDir, assistantRole)
+    await writeRoleFiles(dir, agentDir, companionRole)
+
+    const updatedRoles: string[] = []
+    const archivedRoles: string[] = []
+    let broadcastCount = 0
+    const deps: CloudDocToolsDeps = {
+      store,
+      memoryStore,
+      dataDir: dir,
+      agentDir,
+      onRolesChanged: () => {
+        broadcastCount += 1
+      },
+      onRoleUpdated: (roleId) => {
+        updatedRoles.push(roleId)
+      },
+      onRoleArchived: (roleId) => {
+        archivedRoles.push(roleId)
+      },
+    }
+
+    const published: CloudEvent[] = []
+    const fakeHub = {
+      publish: (event: CloudEvent) => {
+        published.push(event)
+        return published.length
+      },
+    } as unknown as Hub
+    const broker = new CloudApprovalBroker({
+      store,
+      hub: fakeHub,
+      logger: silentLogger,
+      isBuiltinAllowedTool: () => false,
+      isAlwaysAskBuiltinTool: (name) => isCloudFileWriteToolName(name),
+      prepareApproval: async ({ toolName, toolCallId, args, roleId, cwd }) =>
+        isCloudFileWriteToolName(toolName)
+          ? prepareCloudFileWriteApproval(deps, guard, { toolName, toolCallId, args, roleId, cwd })
+          : null,
+      getMcpToolInfo: () => null,
+      isInteractiveTurn: () => true,
+    })
+
+    const defaultRoleJsonPath = path.join(dir, 'roles', CLOUD_DEFAULT_ROLE_ID, 'role.json')
+    const assistantRoleJsonPath = path.join(dir, 'roles', assistantRole.id, 'role.json')
+    const companionRoleJsonPath = path.join(dir, 'roles', companionRole.id, 'role.json')
+
+    const assistantHook = attachApprovalHook(broker, assistantRole.id)
+    const assistantTools = collectTools(deps, assistantRole.id, guard)
+    const chiefHook = attachApprovalHook(broker, CLOUD_DEFAULT_ROLE_ID)
+    const chiefTools = collectTools(deps, CLOUD_DEFAULT_ROLE_ID, guard)
+
+    // 1. 普通助理自改自身 role.json（非敏感字段 description / thinkingLevel）：
+    //    弹一次性 Diff 审批卡（destructive=false，无 updatedAt 噪声），批准后同步 SQLite + role.json 且不覆写 SOUL.md
+    const selfEditArgs = {
+      path: assistantRoleJsonPath,
+      edits: [
+        { oldText: '"description": "旧简介"', newText: '"description": "专注深度技术调研"' },
+        { oldText: '"thinkingLevel": "low"', newText: '"thinkingLevel": "high"' },
+      ],
+    }
+    const pSelf = assistantHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-rolejson-self',
+      input: selfEditArgs,
+    })
+    const reqSelf = await waitForApprovalRequest(published, 0)
+    expect(reqSelf.approval.serverName).toBe('角色配置')
+    expect(reqSelf.approval.onceOnly).toBe(true)
+    expect(reqSelf.approval.destructive).toBeFalsy()
+    expect(reqSelf.approval.summary).toContain('description')
+    expect(reqSelf.approval.summary).toContain('thinkingLevel')
+    expect(reqSelf.approval.argsPreview).toContain('-   "thinkingLevel": "low"')
+    expect(reqSelf.approval.argsPreview).toContain('+   "thinkingLevel": "high"')
+    expect(reqSelf.approval.argsPreview).not.toContain('updatedAt')
+    broker.respond(reqSelf.approval.requestId, { action: 'allow-once' })
+    expect(await pSelf).toBeUndefined()
+
+    const selfExec = await assistantTools
+      .get(CLOUD_FILE_EDIT_TOOL_NAME)!
+      .execute('tc-rolejson-self', selfEditArgs)
+    expect(selfExec.content[0]?.text).toContain('Synced to SQLite and UI')
+    expect(store.getRole(assistantRole.id)?.description).toBe('专注深度技术调研')
+    expect(store.getRole(assistantRole.id)?.thinkingLevel).toBe('high')
+    expect(updatedRoles).toEqual([assistantRole.id])
+    expect(broadcastCount).toBe(1)
+    expect(await readRoleSoulFromDisk(dir, assistantRole.id)).toBe('原始 SOUL 内容，绝不应被改写。')
+    const diskAfterSelf = JSON.parse(await fs.readFile(assistantRoleJsonPath, 'utf8')) as Record<string, unknown>
+    expect(diskAfterSelf.description).toBe('专注深度技术调研')
+    expect(diskAfterSelf.thinkingLevel).toBe('high')
+
+    // 2. 主管家改其他角色（含陪伴角色）的 capabilities 与 knowledgeTags：标 destructive=true 并热同步
+    const chiefEditCompanionArgs = {
+      path: companionRoleJsonPath,
+      edits: [
+        { oldText: '"bash": false', newText: '"bash": true,\n    "disabledSkillIds": ["doc-ops"]' },
+        { oldText: '"knowledgeTags": []', newText: '"knowledgeTags": ["diary", "life"]' },
+      ],
+    }
+    const pChiefEdit = chiefHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-rolejson-chief',
+      input: chiefEditCompanionArgs,
+    })
+    const reqChief = await waitForApprovalRequest(published, 1)
+    expect(reqChief.approval.destructive).toBe(true)
+    expect(reqChief.approval.summary).toContain('capabilities')
+    expect(reqChief.approval.summary).toContain('knowledgeTags')
+    broker.respond(reqChief.approval.requestId, { action: 'allow-once' })
+    expect(await pChiefEdit).toBeUndefined()
+
+    await chiefTools
+      .get(CLOUD_FILE_EDIT_TOOL_NAME)!
+      .execute('tc-rolejson-chief', chiefEditCompanionArgs)
+    const updatedPartner = store.getRole(companionRole.id)!
+    expect(updatedPartner.capabilities.bash).toBe(true)
+    expect(updatedPartner.capabilities.disabledSkillIds).toEqual(['doc-ops'])
+    expect(updatedPartner.knowledgeTags).toEqual(['diary', 'life'])
+    expect(updatedRoles).toContain(companionRole.id)
+
+    // 3. 前置校验：语法错误、未知字段、未知 capability、篡改只读元数据、非法思考档位/头像、slug 冲突、归档 default、仅改 updatedAt 均不弹审批卡
+    const beforeBadCount = published.filter((ev) => ev.type === 'approval_request').length
+    const latestAssistantRaw = await fs.readFile(assistantRoleJsonPath, 'utf8')
+    const latestAssistantObj = JSON.parse(latestAssistantRaw) as Record<string, unknown>
+    const latestDefaultObj = JSON.parse(
+      await fs.readFile(defaultRoleJsonPath, 'utf8')
+    ) as Record<string, unknown>
+
+    const invalidCases: Array<{ label: string; path: string; content: string; expectReason: string }> = [
+      { label: 'invalid-json', path: assistantRoleJsonPath, content: '{broken', expectReason: 'Invalid JSON' },
+      {
+        label: 'unknown-top-key',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, mysteryField: 1 }, null, 2),
+        expectReason: 'Unknown field',
+      },
+      {
+        label: 'unknown-cap-key',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify(
+          {
+            ...latestAssistantObj,
+            capabilities: { ...(latestAssistantObj.capabilities as Record<string, unknown>), allowBash: true },
+          },
+          null,
+          2
+        ),
+        expectReason: 'Unknown field(s) in capabilities',
+      },
+      {
+        label: 'tamper-id',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, id: 'hacked' }, null, 2),
+        expectReason: '"id" is immutable',
+      },
+      {
+        label: 'tamper-isDefault',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, isDefault: true }, null, 2),
+        expectReason: '"isDefault" is immutable',
+      },
+      {
+        label: 'tamper-sessionId',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, sessionId: 'hijacked-sid' }, null, 2),
+        expectReason: '"sessionId" is system-managed',
+      },
+      {
+        label: 'tamper-sessionDirHint',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, sessionDirHint: '../../etc' }, null, 2),
+        expectReason: '"sessionDirHint" is system-managed',
+      },
+      {
+        label: 'tamper-createdAt',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, createdAt: 12345 }, null, 2),
+        expectReason: '"createdAt" is immutable',
+      },
+      {
+        label: 'bad-thinking',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, thinkingLevel: 'ultra' }, null, 2),
+        expectReason: 'Invalid thinkingLevel',
+      },
+      {
+        label: 'bad-avatar',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, avatar: 'dragon' }, null, 2),
+        expectReason: 'Invalid role avatar',
+      },
+      {
+        label: 'slug-conflict',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, slug: companionRole.slug }, null, 2),
+        expectReason: 'already in use',
+      },
+      {
+        label: 'archive-default',
+        path: defaultRoleJsonPath,
+        content: JSON.stringify({ ...latestDefaultObj, archived: true }, null, 2),
+        expectReason: 'chief role cannot be archived',
+      },
+      {
+        label: 'change-default-slug',
+        path: defaultRoleJsonPath,
+        content: JSON.stringify({ ...latestDefaultObj, slug: 'boss' }, null, 2),
+        expectReason: 'chief role slug cannot be changed',
+      },
+      {
+        label: 'only-updatedAt',
+        path: assistantRoleJsonPath,
+        content: JSON.stringify({ ...latestAssistantObj, updatedAt: Date.now() + 99999 }, null, 2),
+        expectReason: 'is unchanged',
+      },
+    ]
+
+    for (const c of invalidCases) {
+      const blocked = await chiefHook({
+        toolName: CLOUD_FILE_WRITE_TOOL_NAME,
+        toolCallId: `tc-invalid-${c.label}`,
+        input: { path: c.path, content: c.content },
+      })
+      expect(blocked?.block, `expected block for ${c.label}`).toBe(true)
+      expect(blocked?.reason, `unexpected reason for ${c.label}`).toContain(c.expectReason)
+    }
+    expect(published.filter((ev) => ev.type === 'approval_request')).toHaveLength(beforeBadCount)
+
+    // 4. TOCTOU 保护：审批等待期间磁盘 role.json 被改写，批准后拒绝静默覆盖
+    const toctouRoleArgs = {
+      path: assistantRoleJsonPath,
+      edits: [{ oldText: '"description": "专注深度技术调研"', newText: '"description": "二次修改"' }],
+    }
+    const pToctou = assistantHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-rolejson-toctou',
+      input: toctouRoleArgs,
+    })
+    const reqToctou = await waitForApprovalRequest(published, 2)
+    const manualRole: CloudRoleRecord = {
+      ...store.getRole(assistantRole.id)!,
+      description: '用户在界面刚改的新简介',
+      updatedAt: Date.now() + 5000,
+    }
+    store.upsertRole(manualRole)
+    await writeRoleFiles(dir, agentDir, manualRole, { writeSoul: false })
+    broker.respond(reqToctou.approval.requestId, { action: 'allow-once' })
+    expect(await pToctou).toBeUndefined()
+    const toctouRes = await assistantTools
+      .get(CLOUD_FILE_EDIT_TOOL_NAME)!
+      .execute('tc-rolejson-toctou', toctouRoleArgs)
+    expect(toctouRes.content[0]?.text).toContain('was modified on disk while waiting for approval')
+    expect(store.getRole(assistantRole.id)?.description).toBe('用户在界面刚改的新简介')
+
+    // 5. 主管家通过 role.json 归档非默认角色：触发 onRoleArchived + onRoleUpdated
+    const archiveArgs = {
+      path: assistantRoleJsonPath,
+      edits: [{ oldText: '"archived": false', newText: '"archived": true' }],
+    }
+    const pArchive = chiefHook({
+      toolName: CLOUD_FILE_EDIT_TOOL_NAME,
+      toolCallId: 'tc-rolejson-archive',
+      input: archiveArgs,
+    })
+    const reqArchive = await waitForApprovalRequest(published, 3)
+    expect(reqArchive.approval.destructive).toBe(true)
+    broker.respond(reqArchive.approval.requestId, { action: 'allow-once' })
+    expect(await pArchive).toBeUndefined()
+    await chiefTools
+      .get(CLOUD_FILE_EDIT_TOOL_NAME)!
+      .execute('tc-rolejson-archive', archiveArgs)
+    expect(store.getRole(assistantRole.id)?.archived).toBe(true)
+    expect(archivedRoles).toEqual([assistantRole.id])
 
     store.close()
   })

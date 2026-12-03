@@ -491,7 +491,14 @@ export async function createCloudServer(
     dataDir: config.dataDir,
     agentDir: config.agentDir,
     workspaceDir: config.workspaceDir,
+    modelsStore,
     onRolesChanged: broadcastRolesUpdated,
+    onRoleUpdated: async (roleId: string) => {
+      await sessionPool.applyRoleUpdate(roleId)
+    },
+    onRoleArchived: async (roleId: string) => {
+      await cleanupRoleRuntimeResources(roleId, 'Role was archived.')
+    },
   }
   const alwaysAskBuiltinCloudTools = new Set<string>(CLOUD_FILE_WRITE_TOOL_NAMES)
   const builtinCloudToolSet = new Set<string>(

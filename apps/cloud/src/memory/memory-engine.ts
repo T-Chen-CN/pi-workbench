@@ -793,13 +793,13 @@ export async function buildCloudPromptLayers(
         const modeTag = isCompanionModeConfig(item.companionConfig) ? 'companion' : 'assistant'
         const rDir = path.join(rolesDir, item.id)
         pathLines.push(
-          `- Role "${item.name}" (id=${item.id}, slug=${item.slug}, mode=${modeTag}): ${path.join(rDir, '{SOUL.md,USER.md,EXAMPLES.md}')}`
+          `- Role "${item.name}" (id=${item.id}, slug=${item.slug}, mode=${modeTag}): ${path.join(rDir, '{role.json,SOUL.md,USER.md,EXAMPLES.md}')}`
         )
       }
     } else {
       const selfDir = path.join(rolesDir, role.id)
       pathLines.push(
-        `- This role "${role.name}" (id=${role.id}): ${path.join(selfDir, '{SOUL.md,USER.md,EXAMPLES.md}')}`
+        `- This role "${role.name}" (id=${role.id}): ${path.join(selfDir, '{role.json,SOUL.md,USER.md,EXAMPLES.md}')}`
       )
       if (useGlobalUser) {
         pathLines.push(`- Global USER.md (read-only): ${path.join(memoryDir, 'USER.md')}`)

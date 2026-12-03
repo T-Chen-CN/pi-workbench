@@ -4,14 +4,14 @@
  * 安全铁律（fail-closed）：
  * 1. 先按与 Pi SDK `read` 一致的规则展开 `@` / `~` / 相对路径，再做 `lstat` + `realpath` 校验，
  *    拒绝任何符号链接、目录、NUL 字节、`..` 逃逸与超大文件（> 256 KiB）；
- * 2. 严格封死 `cloud.db*`、`auth.json`、`models.json`、`config.json`、`role.json`、`sessions/*.jsonl`、
+ * 2. 严格封死 `cloud.db*`、`auth.json`、`models.json`、`config.json`、`sessions/*.jsonl`、
  *    系统目录（`/etc`、`/proc` 等）以及脚本/二进制后缀；
  * 3. 分角色隔离：
- *    - 主管家（`default`）：可读全局 `memory/{AGENTS,USER,SOUL}.md`、任意角色 `roles/<id>/{SOUL,USER,EXAMPLES}.md`
+ *    - 主管家（`default`）：可读全局 `memory/{AGENTS,USER,SOUL}.md`、任意角色 `roles/<id>/{role.json,SOUL.md,USER.md,EXAMPLES.md}`
  *      与预留 `memory/`、`notes/` 子目录下的 `.md` 文件，以及云端技能目录文本文件；
- *    - 其他助理角色：仅可读自己 `roles/<self>/` 下白名单 MD、（未关闭时）全局 `USER.md` /（非 `role_only` 时）`AGENTS.md`
+ *    - 其他助理角色：仅可读自己 `roles/<self>/` 下白名单文档（含 `role.json`）、（未关闭时）全局 `USER.md` /（非 `role_only` 时）`AGENTS.md`
  *      与技能目录文本文件；
- *    - 陪伴模式角色：仅可读自己 `roles/<self>/` 下白名单 MD、（未关闭时）全局 `USER.md` 与 `${dataDir}/skills/` 用户技能，
+ *    - 陪伴模式角色：仅可读自己 `roles/<self>/` 下白名单 MD（严禁 `role.json`）、（未关闭时）全局 `USER.md` 与 `${dataDir}/skills/` 用户技能，
  *      严禁读 `AGENTS.md`、他角色目录与内置工程类技能。
  */
 
@@ -182,7 +182,8 @@ function resolveSkillFileId(dirReal: string, canonicalPath: string): string | nu
 function resolveRoleSubpathAllowed(
   rolesRootReal: string,
   canonicalPath: string,
-  caller: CloudRoleRecord
+  caller: CloudRoleRecord,
+  isCompanion: boolean
 ): { matched: true; allowed: boolean; reason?: string } | { matched: false } {
   const rel = relativeInsideDir(rolesRootReal, canonicalPath)
   if (!rel) return { matched: false }
@@ -201,7 +202,7 @@ function resolveRoleSubpathAllowed(
       reason: `Role "${caller.name}" can only read files belonging to itself.`,
     }
   }
-  // 禁止读取任意隐藏文件或 role.json / sessions/*.jsonl
+  // 禁止读取任意隐藏文件与 sessions/*.jsonl
   if (parts.slice(1).some((seg) => seg.startsWith('.'))) {
     return { matched: true, allowed: false, reason: 'Hidden files cannot be read in the cloud sandbox.' }
   }
@@ -210,10 +211,22 @@ function resolveRoleSubpathAllowed(
     if (ROLE_TOP_LEVEL_READABLE_DOCS.has(filename)) {
       return { matched: true, allowed: true }
     }
+    if (filename === 'role.json') {
+      if (isCompanion) {
+        return {
+          matched: true,
+          allowed: false,
+          reason: 'role.json cannot be read in companion mode.',
+        }
+      }
+      return { matched: true, allowed: true }
+    }
     return {
       matched: true,
       allowed: false,
-      reason: `Only SOUL.md, USER.md, and EXAMPLES.md can be read at the role root (blocked: ${filename}).`,
+      reason: isCompanion
+        ? `Only SOUL.md, USER.md, and EXAMPLES.md can be read at the role root in companion mode (blocked: ${filename}).`
+        : `Only role.json, SOUL.md, USER.md, and EXAMPLES.md can be read at the role root (blocked: ${filename}).`,
     }
   }
   // 预留角色扩展只读 Markdown 子目录：roles/<id>/{memory,notes}/**/*.md
@@ -225,7 +238,7 @@ function resolveRoleSubpathAllowed(
   return {
     matched: true,
     allowed: false,
-    reason: 'Only whitelisted Markdown documents may be read inside a role directory.',
+    reason: 'Only whitelisted configuration documents may be read inside a role directory.',
   }
 }
 
@@ -300,8 +313,8 @@ export async function resolveCloudReadAccess(
       return { allowed: false, reason: 'Only the default chief role can read legacy memory/SOUL.md.' }
     }
 
-    // 2. 角色目录白名单 MD（roles/<id>/{SOUL,USER,EXAMPLES}.md 及预留 memory/notes/*.md）
-    const roleMatch = resolveRoleSubpathAllowed(rolesRootReal, canonicalPath, caller)
+    // 2. 角色目录白名单文档（roles/<id>/{SOUL,USER,EXAMPLES}.md、助理角色 role.json 及预留 memory/notes/*.md）
+    const roleMatch = resolveRoleSubpathAllowed(rolesRootReal, canonicalPath, caller, isCompanion)
     if (roleMatch.matched) {
       return roleMatch.allowed
         ? { allowed: true, canonicalPath }

@@ -12,20 +12,25 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {
   CLOUD_DEFAULT_ROLE_ID,
+  CLOUD_ROLE_AVATARS,
   isCloudRoleAvatar,
   isCompanionModeConfig,
   isValidCloudRoleId,
+  isValidCloudSkillId,
   normalizeCloudRoleCapabilities,
   normalizeCloudRoleCompanionConfig,
   type CloudRoleAvatar,
   type CloudRoleCapabilities,
   type CloudRoleCompanionConfig,
   type CloudRoleMemoryPolicy,
+  type TrackedModelsStore,
 } from 'pi-bridge'
 import { readJsonAsyncWithBackup, writeJsonAtomicAsync } from 'pi-bridge/atomic-json'
+import { isEffectiveCatalogModel } from '../agent/provider-models.js'
 import { CLOUD_DOC_MAX_BYTES, type CloudMemoryStore } from '../memory/memory-store.js'
 import type { CloudRoleRecord, CloudStore } from '../store/store.js'
 import { writeTextAtomic } from '../utils/atomic-text.js'
+import { sanitizeRoleSlug } from './role-policy.js'
 
 const ROLE_CONFIG_FILENAME = 'role.json'
 const ROLE_SOUL_FILENAME = 'SOUL.md'
@@ -33,6 +38,7 @@ const ROLE_USER_FILENAME = 'USER.md'
 const ROLE_EXAMPLES_FILENAME = 'EXAMPLES.md'
 const ROLE_SESSIONS_DIRNAME = 'sessions'
 
+export const CLOUD_ROLE_CONFIG_MAX_BYTES = 32 * 1024
 export const CLOUD_EXAMPLES_MAX_BYTES = 16 * 1024
 export const CLOUD_SOUL_DB_MAX_CHARS = 32_000
 
@@ -164,7 +170,7 @@ async function readTextIfExists(
   }
 }
 
-function toConfigFile(
+export function buildRoleConfigFile(
   dataDir: string,
   agentDir: string,
   role: CloudRoleRecord
@@ -199,6 +205,575 @@ function toConfigFile(
   }
 }
 
+export function formatRoleConfigFile(
+  dataDir: string,
+  agentDir: string,
+  role: CloudRoleRecord
+): string {
+  return JSON.stringify(buildRoleConfigFile(dataDir, agentDir, role), null, 2)
+}
+
+/** 读取角色 `role.json` 原始文本（优先直读磁盘，缺失时由数据库记录规范序列化兜底） */
+export async function readRoleConfigMetaFromDisk(
+  dataDir: string,
+  agentDir: string,
+  role: CloudRoleRecord
+): Promise<{ content: string; exists: boolean; updatedAt: number | null }> {
+  try {
+    const configPath = path.join(resolveRoleDir(dataDir, role.id), ROLE_CONFIG_FILENAME)
+    const found = await readTextIfExists(configPath, CLOUD_ROLE_CONFIG_MAX_BYTES)
+    if (found) {
+      return { content: found.text, exists: true, updatedAt: Math.floor(found.mtimeMs) }
+    }
+  } catch {
+    // ignore invalid/unreadable path and fall back to serialized DB state
+  }
+  return {
+    content: formatRoleConfigFile(dataDir, agentDir, role),
+    exists: false,
+    updatedAt: role.updatedAt,
+  }
+}
+
+const ALLOWED_ROLE_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'schemaVersion',
+  'id',
+  'slug',
+  'name',
+  'avatar',
+  'description',
+  'sessionId',
+  'sessionDirHint',
+  'modelId',
+  'thinkingLevel',
+  'capabilities',
+  'memoryPolicy',
+  'knowledgeTags',
+  'useGlobalUserProfile',
+  'companionConfig',
+  'isDefault',
+  'archived',
+  'sortOrder',
+  'createdAt',
+  'updatedAt',
+])
+
+const ALLOWED_ROLE_CAPABILITY_KEYS: ReadonlySet<string> = new Set([
+  'webSearch',
+  'knowledgeRead',
+  'knowledgeWrite',
+  'memoryReadWrite',
+  'schedules',
+  'desktopDispatch',
+  'subagents',
+  'mcpMode',
+  'mcpServerIds',
+  'allowAsSubagent',
+  'bash',
+  'disabledSkillIds',
+])
+
+const ROLE_CAPABILITY_BOOLEAN_KEYS = [
+  'webSearch',
+  'knowledgeRead',
+  'knowledgeWrite',
+  'memoryReadWrite',
+  'schedules',
+  'desktopDispatch',
+  'subagents',
+  'allowAsSubagent',
+  'bash',
+] as const
+
+const ALLOWED_COMPANION_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'mode',
+  'relationship',
+  'userNickname',
+  'antiSlop',
+  'replyLength',
+  'burstCoalesceMs',
+  'splitReplies',
+  'showTechnicalDetails',
+  'proactive',
+  'voice',
+])
+
+const ALLOWED_PROACTIVE_KEYS: ReadonlySet<string> = new Set(['level', 'maxPerDay', 'minGapHours'])
+const ALLOWED_VOICE_KEYS: ReadonlySet<string> = new Set(['enabled', 'voiceId', 'speed', 'autoPlay'])
+const ALLOWED_THINKING_LEVELS: ReadonlySet<string> = new Set([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+])
+const ALLOWED_MEMORY_POLICIES: ReadonlySet<string> = new Set([
+  'global_plus_role',
+  'role_only',
+  'global_only',
+])
+const EDITABLE_DIFF_FIELDS = [
+  'name',
+  'slug',
+  'avatar',
+  'description',
+  'modelId',
+  'thinkingLevel',
+  'capabilities',
+  'memoryPolicy',
+  'knowledgeTags',
+  'useGlobalUserProfile',
+  'companionConfig',
+  'archived',
+  'sortOrder',
+] as const
+
+export interface ValidatedRoleConfigUpdate {
+  nextRole: CloudRoleRecord
+  /** 用于审批卡 Diff 预览的规范 JSON（保留原 updatedAt，避免时间戳噪声干扰阅读） */
+  previewJson: string
+  changedFields: string[]
+  /** 涉及权限边界（capabilities / archived / modelId / 模式切换）时标为高敏变更 */
+  sensitiveChanged: boolean
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 校验并合并 Agent 提交的 `role.json` 文本：
+ * - 锁定 `schemaVersion`/`id`/`isDefault`/`sessionId`/`sessionDirHint`/`createdAt` 等内部元数据；
+ * - 复用与 `PUT /v1/roles/:id` 对齐的业务规则（slug 唯一性、模型目录白名单、思考档位、能力/陪伴字段规范化）；
+ * - 任何语法错误、未知字段、非法类型或实质无变更都会在弹审批卡前直接拦截。
+ */
+export async function validateRoleConfigJsonUpdate(input: {
+  dataDir: string
+  agentDir: string
+  store: CloudStore
+  modelsStore?: TrackedModelsStore
+  targetRole: CloudRoleRecord
+  rawJsonText: string
+  now?: number
+}): Promise<{ ok: true; result: ValidatedRoleConfigUpdate } | { ok: false; error: string }> {
+  const { dataDir, agentDir, store, modelsStore, targetRole, rawJsonText } = input
+  const now = input.now ?? Date.now()
+
+  let parsedUnknown: unknown
+  try {
+    parsedUnknown = JSON.parse(rawJsonText)
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    return { ok: false, error: `Invalid JSON in role.json: ${msg}` }
+  }
+  if (!isPlainRecord(parsedUnknown)) {
+    return { ok: false, error: 'role.json must contain a JSON object at the top level.' }
+  }
+  const raw = parsedUnknown
+
+  const unknownKeys = Object.keys(raw).filter((k) => !ALLOWED_ROLE_CONFIG_KEYS.has(k))
+  if (unknownKeys.length > 0) {
+    return {
+      ok: false,
+      error: `Unknown field(s) in role.json: ${unknownKeys.join(', ')}.`,
+    }
+  }
+
+  const baselineConfig = buildRoleConfigFile(dataDir, agentDir, targetRole)
+
+  // 1. 不可变系统元数据锁定（防角色冒充、提权为 default 或劫持会话目录）
+  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
+    return { ok: false, error: 'role.json field "schemaVersion" is read-only and must remain 1.' }
+  }
+  if (raw.id !== undefined && raw.id !== targetRole.id) {
+    return {
+      ok: false,
+      error: `role.json field "id" is immutable and must remain "${targetRole.id}".`,
+    }
+  }
+  if (raw.isDefault !== undefined && raw.isDefault !== targetRole.isDefault) {
+    return {
+      ok: false,
+      error: `role.json field "isDefault" is immutable and must remain ${String(targetRole.isDefault)}.`,
+    }
+  }
+  if (raw.sessionId !== undefined && raw.sessionId !== targetRole.sessionId) {
+    return {
+      ok: false,
+      error: 'role.json field "sessionId" is system-managed and cannot be modified.',
+    }
+  }
+  if (raw.sessionDirHint !== undefined && raw.sessionDirHint !== baselineConfig.sessionDirHint) {
+    return {
+      ok: false,
+      error: 'role.json field "sessionDirHint" is system-managed and cannot be modified.',
+    }
+  }
+  if (raw.createdAt !== undefined && raw.createdAt !== targetRole.createdAt) {
+    return {
+      ok: false,
+      error: 'role.json field "createdAt" is immutable and cannot be modified.',
+    }
+  }
+  if (
+    raw.updatedAt !== undefined &&
+    (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt))
+  ) {
+    return { ok: false, error: 'role.json field "updatedAt" must be a finite timestamp number.' }
+  }
+
+  // 2. 业务字段校验（与 PUT /v1/roles/:id 保持一致）
+  let nextName = targetRole.name
+  if (raw.name !== undefined) {
+    if (typeof raw.name !== 'string' || !raw.name.trim()) {
+      return { ok: false, error: 'role.json field "name" must be a non-empty string.' }
+    }
+    nextName = raw.name.trim().slice(0, 80)
+  }
+
+  let nextSlug = targetRole.slug
+  if (raw.slug !== undefined) {
+    if (typeof raw.slug !== 'string' || !raw.slug.trim()) {
+      return { ok: false, error: 'role.json field "slug" must be a non-empty string.' }
+    }
+    const cleaned = sanitizeRoleSlug(raw.slug)
+    if (!cleaned) {
+      return { ok: false, error: `Invalid role slug "${raw.slug}".` }
+    }
+    if (targetRole.isDefault && cleaned !== targetRole.slug) {
+      return { ok: false, error: 'The built-in chief role slug cannot be changed.' }
+    }
+    const owner = store.findRoleBySlug(cleaned)
+    if (owner && owner.id !== targetRole.id) {
+      return { ok: false, error: `Role slug "${cleaned}" is already in use.` }
+    }
+    nextSlug = cleaned
+  }
+
+  let nextAvatar = targetRole.avatar
+  if (raw.avatar !== undefined) {
+    if (!isCloudRoleAvatar(raw.avatar)) {
+      return {
+        ok: false,
+        error: `Invalid role avatar "${String(raw.avatar)}". Allowed values: ${CLOUD_ROLE_AVATARS.join(', ')}.`,
+      }
+    }
+    nextAvatar = raw.avatar
+  }
+
+  let nextDescription = targetRole.description
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string') {
+      return { ok: false, error: 'role.json field "description" must be a string.' }
+    }
+    nextDescription = raw.description.trim().slice(0, 400)
+  }
+
+  let nextModelId = targetRole.modelId
+  if (raw.modelId !== undefined) {
+    if (raw.modelId === null) {
+      nextModelId = null
+    } else if (typeof raw.modelId === 'string') {
+      const trimmed = raw.modelId.trim().slice(0, 256)
+      nextModelId = trimmed || null
+    } else {
+      return { ok: false, error: 'role.json field "modelId" must be a string or null.' }
+    }
+    if (nextModelId && nextModelId !== targetRole.modelId) {
+      const activeConfig = store.getCloudConfig()
+      if (
+        activeConfig &&
+        !(await isEffectiveCatalogModel(activeConfig.providerId, nextModelId, modelsStore))
+      ) {
+        return {
+          ok: false,
+          error: `Model "${nextModelId}" is not in the Pi catalog for provider "${activeConfig.providerId}".`,
+        }
+      }
+    }
+  }
+
+  let nextThinkingLevel = targetRole.thinkingLevel
+  if (raw.thinkingLevel !== undefined) {
+    if (raw.thinkingLevel === null) {
+      nextThinkingLevel = null
+    } else if (typeof raw.thinkingLevel === 'string') {
+      const cleaned = raw.thinkingLevel.trim().toLowerCase()
+      if (!cleaned) {
+        nextThinkingLevel = null
+      } else if (!ALLOWED_THINKING_LEVELS.has(cleaned)) {
+        return {
+          ok: false,
+          error: `Invalid thinkingLevel "${raw.thinkingLevel}". Allowed values: ${[...ALLOWED_THINKING_LEVELS].join(', ')} or null.`,
+        }
+      } else {
+        nextThinkingLevel = cleaned
+      }
+    } else {
+      return { ok: false, error: 'role.json field "thinkingLevel" must be a string or null.' }
+    }
+  }
+
+  let nextCompanionConfig = targetRole.companionConfig
+  if (Object.prototype.hasOwnProperty.call(raw, 'companionConfig')) {
+    if (raw.companionConfig === null) {
+      nextCompanionConfig = undefined
+    } else {
+      if (!isPlainRecord(raw.companionConfig)) {
+        return { ok: false, error: 'role.json field "companionConfig" must be an object or null.' }
+      }
+      const cc = raw.companionConfig
+      const badCcKeys = Object.keys(cc).filter((k) => !ALLOWED_COMPANION_CONFIG_KEYS.has(k))
+      if (badCcKeys.length > 0) {
+        return {
+          ok: false,
+          error: `Unknown field(s) in companionConfig: ${badCcKeys.join(', ')}.`,
+        }
+      }
+      if (cc.mode !== undefined && cc.mode !== 'assistant' && cc.mode !== 'companion') {
+        return {
+          ok: false,
+          error: 'companionConfig.mode must be "assistant" or "companion".',
+        }
+      }
+      if (
+        cc.replyLength !== undefined &&
+        cc.replyLength !== 'short' &&
+        cc.replyLength !== 'balanced' &&
+        cc.replyLength !== 'detailed'
+      ) {
+        return {
+          ok: false,
+          error: 'companionConfig.replyLength must be "short", "balanced", or "detailed".',
+        }
+      }
+      if (cc.proactive !== undefined) {
+        if (!isPlainRecord(cc.proactive)) {
+          return { ok: false, error: 'companionConfig.proactive must be an object.' }
+        }
+        const badProKeys = Object.keys(cc.proactive).filter((k) => !ALLOWED_PROACTIVE_KEYS.has(k))
+        if (badProKeys.length > 0) {
+          return {
+            ok: false,
+            error: `Unknown field(s) in companionConfig.proactive: ${badProKeys.join(', ')}.`,
+          }
+        }
+        if (
+          cc.proactive.level !== undefined &&
+          cc.proactive.level !== 'off' &&
+          cc.proactive.level !== 'events_only' &&
+          cc.proactive.level !== 'gentle'
+        ) {
+          return {
+            ok: false,
+            error: 'companionConfig.proactive.level must be "off", "events_only", or "gentle".',
+          }
+        }
+      }
+      let clearVoice = false
+      if (Object.prototype.hasOwnProperty.call(cc, 'voice')) {
+        if (cc.voice === null) {
+          clearVoice = true
+        } else if (!isPlainRecord(cc.voice)) {
+          return { ok: false, error: 'companionConfig.voice must be an object or null.' }
+        } else {
+          const badVoiceKeys = Object.keys(cc.voice).filter((k) => !ALLOWED_VOICE_KEYS.has(k))
+          if (badVoiceKeys.length > 0) {
+            return {
+              ok: false,
+              error: `Unknown field(s) in companionConfig.voice: ${badVoiceKeys.join(', ')}.`,
+            }
+          }
+        }
+      }
+      const normalized = normalizeCloudRoleCompanionConfig(cc, targetRole.companionConfig)
+      if (clearVoice) {
+        delete normalized.voice
+      }
+      nextCompanionConfig = normalized
+    }
+  }
+
+  let nextCapabilities = normalizeCloudRoleCapabilities(targetRole.capabilities, undefined, {
+    companion: isCompanionModeConfig(nextCompanionConfig),
+  })
+  if (raw.capabilities !== undefined) {
+    if (!isPlainRecord(raw.capabilities)) {
+      return { ok: false, error: 'role.json field "capabilities" must be an object.' }
+    }
+    const caps = raw.capabilities
+    const badCapKeys = Object.keys(caps).filter((k) => !ALLOWED_ROLE_CAPABILITY_KEYS.has(k))
+    if (badCapKeys.length > 0) {
+      return {
+        ok: false,
+        error: `Unknown field(s) in capabilities: ${badCapKeys.join(', ')}.`,
+      }
+    }
+    for (const key of ROLE_CAPABILITY_BOOLEAN_KEYS) {
+      if (caps[key] !== undefined && typeof caps[key] !== 'boolean') {
+        return { ok: false, error: `capabilities.${key} must be a boolean.` }
+      }
+    }
+    if (
+      caps.mcpMode !== undefined &&
+      caps.mcpMode !== 'all' &&
+      caps.mcpMode !== 'selected' &&
+      caps.mcpMode !== 'none'
+    ) {
+      return { ok: false, error: 'capabilities.mcpMode must be "all", "selected", or "none".' }
+    }
+    if (
+      caps.mcpServerIds !== undefined &&
+      (!Array.isArray(caps.mcpServerIds) ||
+        caps.mcpServerIds.some((item) => typeof item !== 'string'))
+    ) {
+      return { ok: false, error: 'capabilities.mcpServerIds must be an array of strings.' }
+    }
+    if (caps.disabledSkillIds !== undefined) {
+      if (
+        !Array.isArray(caps.disabledSkillIds) ||
+        caps.disabledSkillIds.some((item) => typeof item !== 'string')
+      ) {
+        return { ok: false, error: 'capabilities.disabledSkillIds must be an array of strings.' }
+      }
+      for (const item of caps.disabledSkillIds) {
+        const cleaned = (item as string).trim().toLowerCase()
+        if (!cleaned || !isValidCloudSkillId(cleaned)) {
+          return {
+            ok: false,
+            error: `Invalid skill id "${String(item)}" in capabilities.disabledSkillIds.`,
+          }
+        }
+      }
+    }
+    nextCapabilities = normalizeCloudRoleCapabilities(caps, targetRole.capabilities, {
+      companion: isCompanionModeConfig(nextCompanionConfig),
+    })
+  }
+
+  let nextMemoryPolicy = targetRole.memoryPolicy
+  if (raw.memoryPolicy !== undefined) {
+    if (typeof raw.memoryPolicy !== 'string' || !ALLOWED_MEMORY_POLICIES.has(raw.memoryPolicy)) {
+      return {
+        ok: false,
+        error: `Invalid memoryPolicy "${String(raw.memoryPolicy)}". Allowed values: global_plus_role, role_only, global_only.`,
+      }
+    }
+    nextMemoryPolicy = raw.memoryPolicy as CloudRoleMemoryPolicy
+  }
+
+  let nextKnowledgeTags = targetRole.knowledgeTags
+  if (raw.knowledgeTags !== undefined) {
+    if (
+      !Array.isArray(raw.knowledgeTags) ||
+      raw.knowledgeTags.some((item) => typeof item !== 'string')
+    ) {
+      return { ok: false, error: 'role.json field "knowledgeTags" must be an array of strings.' }
+    }
+    const seen = new Set<string>()
+    const deduped: string[] = []
+    for (const tag of raw.knowledgeTags as string[]) {
+      const clean = tag.trim().slice(0, 32)
+      if (!clean) continue
+      const key = clean.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(clean)
+      if (deduped.length >= 20) break
+    }
+    nextKnowledgeTags = deduped
+  }
+
+  let nextUseGlobalUserProfile = targetRole.useGlobalUserProfile !== false
+  if (raw.useGlobalUserProfile !== undefined) {
+    if (typeof raw.useGlobalUserProfile !== 'boolean') {
+      return { ok: false, error: 'role.json field "useGlobalUserProfile" must be a boolean.' }
+    }
+    nextUseGlobalUserProfile = raw.useGlobalUserProfile
+  }
+
+  let nextArchived = targetRole.archived
+  if (raw.archived !== undefined) {
+    if (typeof raw.archived !== 'boolean') {
+      return { ok: false, error: 'role.json field "archived" must be a boolean.' }
+    }
+    if (targetRole.isDefault && raw.archived) {
+      return { ok: false, error: 'The built-in chief role cannot be archived.' }
+    }
+    nextArchived = raw.archived
+  }
+
+  let nextSortOrder = targetRole.sortOrder
+  if (raw.sortOrder !== undefined) {
+    if (typeof raw.sortOrder !== 'number' || !Number.isFinite(raw.sortOrder)) {
+      return { ok: false, error: 'role.json field "sortOrder" must be a finite number.' }
+    }
+    nextSortOrder = Math.floor(raw.sortOrder)
+  }
+
+  const nextRole: CloudRoleRecord = {
+    ...targetRole,
+    slug: nextSlug,
+    name: nextName,
+    avatar: nextAvatar,
+    description: nextDescription,
+    modelId: nextModelId,
+    thinkingLevel: nextThinkingLevel,
+    capabilities: nextCapabilities,
+    memoryPolicy: nextMemoryPolicy,
+    knowledgeTags: nextKnowledgeTags,
+    useGlobalUserProfile: nextUseGlobalUserProfile,
+    archived: nextArchived,
+    sortOrder: nextSortOrder,
+    updatedAt: now,
+  }
+  if (nextCompanionConfig !== undefined) {
+    nextRole.companionConfig = nextCompanionConfig
+  } else {
+    delete nextRole.companionConfig
+  }
+
+  const nextConfig = buildRoleConfigFile(dataDir, agentDir, nextRole)
+  const changedFields: string[] = []
+  for (const field of EDITABLE_DIFF_FIELDS) {
+    if (JSON.stringify(baselineConfig[field]) !== JSON.stringify(nextConfig[field])) {
+      changedFields.push(field)
+    }
+  }
+  if (changedFields.length === 0) {
+    return {
+      ok: false,
+      error: `Role config ${targetRole.name} (${targetRole.slug}) / role.json is unchanged; no update is needed.`,
+    }
+  }
+
+  const modeChanged =
+    isCompanionModeConfig(targetRole.companionConfig) !==
+    isCompanionModeConfig(nextRole.companionConfig)
+  const sensitiveChanged =
+    changedFields.includes('capabilities') ||
+    changedFields.includes('archived') ||
+    changedFields.includes('modelId') ||
+    modeChanged
+
+  const previewConfig: CloudRoleConfigFile = {
+    ...nextConfig,
+    updatedAt: baselineConfig.updatedAt,
+  }
+  const previewJson = JSON.stringify(previewConfig, null, 2)
+  return {
+    ok: true,
+    result: {
+      nextRole,
+      previewJson,
+      changedFields,
+      sensitiveChanged,
+    },
+  }
+}
+
 /** 原子落盘单个角色的 `role.json`、（可选）规范 `SOUL.md` 与专属 `sessions/` 目录 */
 export async function writeRoleFiles(
   dataDir: string,
@@ -213,7 +788,7 @@ export async function writeRoleFiles(
   }
   const configPath = path.join(roleDir, ROLE_CONFIG_FILENAME)
   const soulPath = path.join(roleDir, ROLE_SOUL_FILENAME)
-  const payload = toConfigFile(dataDir, agentDir, role)
+  const payload = buildRoleConfigFile(dataDir, agentDir, role)
   await writeJsonAtomicAsync(configPath, payload, { backup: false })
   if (options?.writeSoul !== false) {
     const safeSoul = truncateUtf8Bytes(role.systemPrompt, CLOUD_DOC_MAX_BYTES)

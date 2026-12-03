@@ -152,34 +152,43 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     const globalAgents = path.join(dir, 'memory', 'AGENTS.md')
     const globalUser = path.join(dir, 'memory', 'USER.md')
     const writerSoul = path.join(dir, 'roles', assistantRole.id, 'SOUL.md')
+    const writerRoleJson = path.join(dir, 'roles', assistantRole.id, 'role.json')
     const partnerSoul = path.join(dir, 'roles', companionRole.id, 'SOUL.md')
     const partnerUser = path.join(dir, 'roles', companionRole.id, 'USER.md')
     const partnerRoleJson = path.join(dir, 'roles', companionRole.id, 'role.json')
     const partnerExamplesMissing = path.join(dir, 'roles', companionRole.id, 'EXAMPLES.md')
     const cloudDb = path.join(dir, 'cloud.db')
 
-    // 1. 主管家：全局 MD + 任意角色 MD + 预留角色 memory/*.md + 全部技能文本文件
+    // 1. 主管家：全局 MD + 任意角色 MD 与 role.json + 预留角色 memory/*.md + 全部技能文本文件
     expect((await resolveCloudReadAccess(deps, globalAgents, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, globalUser, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerSoul, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
+    expect((await resolveCloudReadAccess(deps, partnerRoleJson, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
+    expect((await resolveCloudReadAccess(deps, writerRoleJson, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerDiaryMd, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, bundledSkillFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, userSkillFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
-    // 主管家也绝不能读数据库、auth.json、role.json、会话 JSONL、二进制文件或沙盒外路径；技能附属脚本文件可读
+    // 主管家也绝不能读数据库、auth.json、会话 JSONL、二进制文件或沙盒外路径；技能附属脚本文件可读
     expect((await resolveCloudReadAccess(deps, cloudDb, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, authFile, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
-    expect((await resolveCloudReadAccess(deps, partnerRoleJson, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, fakeSession, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, userSkillScript, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, userSkillBinary, CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
     expect((await resolveCloudReadAccess(deps, path.join(dir, '..', 'etc', 'passwd'), CLOUD_DEFAULT_ROLE_ID)).allowed).toBe(false)
 
-    // 2. 普通助理：可读自己 + 全局 MD + 技能，不能读他角色
+    // 2. 普通助理：可读自己（含 role.json）+ 全局 MD + 技能，不能读他角色（含他角色 role.json）
     expect((await resolveCloudReadAccess(deps, writerSoul, assistantRole.id)).allowed).toBe(true)
+    expect((await resolveCloudReadAccess(deps, writerRoleJson, assistantRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, globalUser, assistantRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, globalAgents, assistantRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, bundledSkillFile, assistantRole.id)).allowed).toBe(true)
     expect((await resolveCloudReadAccess(deps, partnerSoul, assistantRole.id)).allowed).toBe(false)
+    expect((await resolveCloudReadAccess(deps, partnerRoleJson, assistantRole.id)).allowed).toBe(false)
+    // 后台 Sub-Agent（skillsOnly）禁止读任何 role.json
+    expect(
+      (await resolveCloudReadAccess(deps, writerRoleJson, assistantRole.id, undefined, { skillsOnly: true }))
+        .allowed
+    ).toBe(false)
 
     // 隔离助理（role_only + useGlobalUserProfile=false）：不能读全局 USER.md 与 AGENTS.md
     expect((await resolveCloudReadAccess(deps, globalUser, isolatedAssistant.id)).allowed).toBe(false)
@@ -233,12 +242,14 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     expect(chiefCtx).toContain('Cloud Config Document Paths')
     expect(chiefCtx).toContain(globalAgents)
     expect(chiefCtx).toContain(companionRole.id)
+    expect(chiefCtx).toContain('role.json')
 
     const writerCtx = await buildMemoryContextBlock(memoryStore, '写文章', undefined, {
       role: assistantRole,
       docPathIndex: { dataDir: dir },
     })
     expect(writerCtx).toContain(assistantRole.id)
+    expect(writerCtx).toContain('role.json')
     expect(writerCtx).not.toContain(companionRole.id)
 
     const companionCtx = await buildCompanionSystemPrompt(memoryStore, '聊聊', {
@@ -249,6 +260,7 @@ describe('Cloud Sandboxed read Tool & Native Skills Infrastructure', () => {
     expect(companionCtx).toContain(companionRole.id)
     expect(companionCtx).toContain(globalUser)
     expect(companionCtx).not.toContain('AGENTS.md')
+    expect(companionCtx).not.toContain('role.json')
 
     store.close()
   })
