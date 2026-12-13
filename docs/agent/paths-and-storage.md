@@ -25,7 +25,7 @@
 ```
 {dataDir}/config/   settings.json、providers.json、credentials.json、web-search.json、mcp.json、mcp-trust.json、device-id、last-run-version.json、migrations.json
 {dataDir}/cache/    drafts/（崩溃恢复草稿）、temp/（含 Web dev 模式的 web-agent/，可随时删）、pi-workbench-updater/（差分更新缓存）
-{dataDir}/data/     agent/（模型与会话）、profile/（Chromium userData）、workspaces.db、cloud/
+{dataDir}/data/     agent/（模型与会话）、profile/（Chromium userData）、workspaces.db
 {dataDir}/logs/     main.log、renderer.log、agent.log
 ```
 
@@ -54,7 +54,7 @@
 | 清理完成后 | **`app.exit(0)`**，不再二次 `app.quit()` | — |
 
 清理顺序（依赖反序，每步独立超时，超时只记警告并继续）：
-`approval-broker → cloud-device → agents → worktree-deps → workspace-tasks(watchers/repoSync/plugins) → terminals → child-processes → workers → workspace-store → logger-flush → tray`。
+`approval-broker → agents → worktree-deps → workspace-tasks(watchers/repoSync/plugins) → terminals → child-processes → workers → workspace-store → logger-flush → tray`。
 
 - 托盘**最后**销毁：清理变慢时用户还能从托盘重新触发退出，而不是只能开任务管理器。
 - 子进程（PTY shell、`npm install`）登记在 `electron/child-registry.ts`，退出时先杀整棵进程树（Windows `taskkill /T /F` / Unix `-pid` 进程组）再补杀根进程，避免先杀父导致孤儿孙进程逃逸；故意脱离的（`shell-refresh` 的 `detached` 子进程）不登记。

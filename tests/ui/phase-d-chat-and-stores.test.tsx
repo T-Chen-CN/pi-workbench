@@ -34,7 +34,6 @@ import {
   useEditorStore,
 } from '../../src/store/editorStore'
 import { diffStoreFor, resetDiffStores, useDiffStore } from '../../src/store/diffStore'
-import { selectRunningTasks, useCloudStore } from '../../src/store/cloudStore'
 import {
   WorkspaceStoresProvider,
   peekDiffStore,
@@ -182,43 +181,6 @@ describe('Zustand v5 migration — useShallow & custom comparator stability', ()
       useChatStore.getState().setDraftInput(key, 'hello')
     })
     expect(screen.getByTestId('combined').textContent).toBe('hello|false|true:1|queue:true')
-    expect(errorSpy).not.toHaveBeenCalled()
-  })
-
-  it('memoizes cloudStore.selectRunningTasks per tasks array reference without getSnapshot warnings', () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const tasks = [
-      {
-        id: 't1',
-        deviceId: 'd1',
-        workspacePath: '/ws',
-        prompt: 'a',
-        status: 'running' as const,
-        createdAt: 1,
-        updatedAt: 1,
-      },
-      {
-        id: 't2',
-        deviceId: 'd1',
-        workspacePath: '/ws',
-        prompt: 'b',
-        status: 'done' as const,
-        createdAt: 2,
-        updatedAt: 2,
-      },
-    ]
-    useCloudStore.setState({ tasks: tasks as any })
-    const first = selectRunningTasks(useCloudStore.getState())
-    const second = selectRunningTasks(useCloudStore.getState())
-    expect(first).toBe(second)
-    expect(first.map((item) => item.id)).toEqual(['t1'])
-
-    function RunningProbe() {
-      const running = useCloudStore(selectRunningTasks)
-      return <div data-testid="running-count">{running.length}</div>
-    }
-    render(<RunningProbe />)
-    expect(screen.getByTestId('running-count').textContent).toBe('1')
     expect(errorSpy).not.toHaveBeenCalled()
   })
 })

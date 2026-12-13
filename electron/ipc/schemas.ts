@@ -1,7 +1,7 @@
 /**
  * 主进程高危写操作 IPC 的运行时 Zod Schema 契约。
  *
- * 目标：在进入文件系统、PTY 终端、设置落盘、Git 变更与云端控制面之前阻断畸形/越界/超长入参，
+ * 目标：在进入文件系统、PTY 终端、设置落盘与 Git 变更之前阻断畸形/越界/超长入参，
  * 避免 `...args: any[]` 导致类型漂移或将未知/恶意字段直接落盘。
  */
 
@@ -189,18 +189,6 @@ export const gitMergeSchema = z.object({
   strategy: z.enum(['merge', 'squash', 'rebase']).optional(),
 })
 
-export const cloudPairSchema = z.object({
-  baseUrl: z.string().min(1).max(2048),
-  code: z.string().min(1).max(128),
-  deviceName: z.string().max(128).optional(),
-})
-
-export const cloudSaveConfigSchema = z.object({
-  providerId: z.string().min(1).max(64),
-  model: z.string().min(1).max(256),
-  apiKey: z.string().max(4096).optional(),
-})
-
 export const mcpServerIdInputSchema = z
   .string()
   .trim()
@@ -218,23 +206,6 @@ export const mcpSetProjectTrustSchema = z.object({
   serverId: mcpServerIdInputSchema,
   enabled: z.boolean(),
 })
-
-export const cloudSkillIdInputSchema = z
-  .string()
-  .trim()
-  .min(1, 'Skill id is required')
-  .max(64, 'Skill id is too long')
-  .regex(/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/, 'Invalid skill id')
-
-export const cloudSkillRelPathInputSchema = z
-  .string()
-  .trim()
-  .min(1, 'File path is required')
-  .max(256, 'File path is too long')
-  .refine(
-    (v) => !v.includes('\0') && !v.includes('..') && !v.startsWith('/') && !v.startsWith('\\'),
-    'Invalid skill relative path'
-  )
 
 export function parseIpcInput<T>(
   schema: z.ZodType<T>,

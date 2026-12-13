@@ -94,7 +94,7 @@ const SAFE_WEB_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
 function isSafeExternalHref(href: string | undefined): boolean {
   if (!href) return false
   try {
-    const parsed = new URL(href, 'https://pi-cloud.invalid')
+    const parsed = new URL(href, 'https://pi-workbench.invalid')
     return SAFE_WEB_PROTOCOLS.has(parsed.protocol)
   } catch {
     return false

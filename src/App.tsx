@@ -16,7 +16,6 @@ import { BrandSeal } from './components/ui/BrandSeal'
 import type { SettingsSection } from './components/settings/Settings'
 import { UpdateDialog } from './components/settings/UpdateDialog'
 import { UpdateStatusIndicator } from './components/settings/UpdateStatusIndicator'
-import { CloudStatusIndicator } from './components/cloud/CloudStatusIndicator'
 import { ToastContainer } from './components/ui/Toast'
 import { DialogHost } from './components/ui/DialogHost'
 import { WelcomeScreen } from './components/workspace/WelcomeScreen'
@@ -37,7 +36,6 @@ import { useGitStore } from './store/gitStore'
 import { useSelectionStore } from './store/selectionStore'
 import { conversationKey, useChatStore } from './store/chatStore'
 import { useSessionStore } from './store/sessionStore'
-import { useCloudStore } from './store/cloudStore'
 import { confirmDialog } from './store/dialogStore'
 import { useSettingsStore } from './store/settingsStore'
 import { useApprovalStore } from './store/approvalStore'
@@ -54,12 +52,9 @@ import { restoreEditorTabs, saveEditorTabs } from './workspace/editorTabs'
 import { basename } from './utils/filePath'
 import { emitAppEvent, onAppEvent } from './utils/appEvents'
 
-// 非首屏重组件（工作区、云端视图、设置页、命令面板、开发调试面板）均走按需分包，不阻塞启动页
+// 非首屏重组件（工作区、设置页、命令面板、开发调试面板）均走按需分包，不阻塞启动页
 const WorkspaceView = lazy(() =>
   import('./components/workspace/WorkspaceView').then((module) => ({ default: module.WorkspaceView }))
-)
-const CloudView = lazy(() =>
-  import('./components/cloud/CloudView').then((module) => ({ default: module.CloudView }))
 )
 const Settings = lazy(() =>
   import('./components/settings/Settings').then((module) => ({ default: module.Settings }))
@@ -751,17 +746,7 @@ export default function App() {
   })
 
   useEffect(() => {
-    const off = piAgentAPI.onNotifyClick(({ target, roleId, workspaceDir, sessionId }) => {
-      if (target === 'cloud') {
-        setView('cloud')
-        if (roleId) {
-          useCloudStore.getState().selectRole(roleId)
-        }
-        if (sessionId === 'cloud:subtasks') {
-          useCloudStore.getState().requestOpenModal('subtasks')
-        }
-        return
-      }
+    const off = piAgentAPI.onNotifyClick(({ workspaceDir, sessionId }) => {
       void (async () => {
         if (workspaceDir) {
           await openWorkspaceRef.current(workspaceDir)
@@ -1085,19 +1070,6 @@ export default function App() {
             />
           ))}
         </Suspense>
-        {view === 'cloud' && (
-          <div className="absolute inset-0 flex flex-col overflow-hidden bg-surface">
-            <Suspense
-              fallback={
-                <div className="flex flex-1 items-center justify-center gap-2 type-label text-ink-muted">
-                  <Spinner size={14} />
-                </div>
-              }
-            >
-              <CloudView onBackHome={() => setView(workspace ? 'workspace' : 'home')} />
-            </Suspense>
-          </div>
-        )}
         {(view === 'home' || (view === 'workspace' && !workspace)) && (
           <div className="absolute inset-0 flex flex-col overflow-hidden bg-surface">
             <WelcomeScreen
@@ -1106,7 +1078,6 @@ export default function App() {
               onOpenWorkspace={(path) => void openWorkspaceAt(path)}
               onOpenSettings={(section) => openSettings(section)}
               onRefreshRecent={() => void refreshRecentWorkspaces()}
-              onOpenCloud={() => setView('cloud')}
             />
           </div>
         )}
@@ -1122,7 +1093,6 @@ export default function App() {
           </span>
         )}
         <div className="ml-auto flex items-center gap-4">
-          <CloudStatusIndicator onOpen={() => setView('cloud')} />
           <UpdateStatusIndicator onOpenSettings={() => openSettings('about')} />
           <FooterFileLanguage workspace={workspace} />
           <span>UTF-8</span>

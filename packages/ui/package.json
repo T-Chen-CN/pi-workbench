@@ -2,7 +2,7 @@
   "name": "@pi-workbench/ui",
   "private": true,
   "version": "0.1.0",
-  "description": "Shared Paper & Ink UI primitives, Markdown/Streamdown rendering, and scroll hooks for Desktop and Cloud Web",
+  "description": "Shared Paper & Ink UI primitives, Markdown/Streamdown rendering, and scroll hooks",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

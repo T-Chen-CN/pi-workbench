@@ -33,7 +33,7 @@ npm run dev
 ```
 
 `npm install` / `npm ci` 会通过根 `package.json` 的 `prepare` **自动构建** `pi-bridge`（`pi-bridge/dist`）。
-主进程、`apps/cloud` 与测试都用裸导入 `pi-bridge`，走 `node_modules` 解析到 `dist/index.d.ts`；该目录 gitignore，
+主进程与测试都用裸导入 `pi-bridge`，走 `node_modules` 解析到 `dist/index.d.ts`；该目录 gitignore，
 不建就 `type-check` / `test` 直接报 `TS2307`（干净检出与 CI 都是这条路径）。
 
 `npm run dev` 会通过 `predev` **自动先构建** `pi-bridge`（`pi-bridge/dist`）与 Electron 主进程（`dist-electron`），再并行启动：
@@ -192,7 +192,7 @@ npm run lint         # ESLint（含 jsx-a11y、跨包边界、AST 色值护栏�
 npm run format       # Prettier（会重排源码，按需执行）
 ```
 
-CI（`.github/workflows/ci.yml`）在 push / PR 时执行：`npm ci` → `build:bridge` → `type-check` → `build:cloud` → `test` → `lint` → `build`。
+CI（`.github/workflows/ci.yml`）在 push / PR 时执行：`npm ci` → `build:i18n` → `build:bridge` → `type-check` → `test` → `lint` → `build`。
 
 ---
 

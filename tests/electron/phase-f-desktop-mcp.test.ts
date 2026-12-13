@@ -11,7 +11,6 @@ import {
   createFileCredentialStore,
   createFileModelsStore,
   type AgentConfig,
-  type CloudTaskSpec,
   type McpServerConfig,
   type McpServerStatus,
 } from 'pi-bridge'
@@ -42,7 +41,6 @@ const {
   setGlobalMcpServerEnabled,
   setProjectServerTrust,
 } = await import('../../electron/mcp-store')
-const { CloudTaskRunner } = await import('../../electron/cloud/task-runner')
 const { ChildRegistry } = await import('../../electron/child-registry')
 const { AgentHostClient } = await import('../../electron/agent-host-client')
 const { attachAgentHostWorker } = await import('../../electron/agent-host-worker')
@@ -390,110 +388,6 @@ describe('Phase F · Step F2: Desktop MCP Store, Project Trust & Runtime Wiring'
     // 停用全局项与未信任项目项均被排除
     expect(effective.find((s) => s.id === 'global-off')).toBeUndefined()
     expect(effective.find((s) => s.id === 'project-untrusted')).toBeUndefined()
-  })
-
-  it('wires CloudTaskRunner to pass global + approved project MCP servers, allowMcpTools=true, and mcpOutputRedactor', async () => {
-    const appDir = await makeTempDir('pi-mcp-cloud-app-')
-    const repoDir = await makeTempDir('pi-mcp-cloud-repo-')
-    const wtDir = await makeTempDir('pi-mcp-cloud-wt-')
-    const dataDir = await makeTempDir('pi-mcp-cloud-data-')
-    const opts = { appDir, codec: testCodec }
-
-    await saveGlobalMcpServer(
-      {
-        id: 'global-mcp',
-        name: 'Global MCP',
-        enabled: true,
-        transport: 'http',
-        url: 'https://mcp.global.test/rpc',
-        headers: { Authorization: 'Bearer tok-global-cloud-task' },
-      },
-      opts
-    )
-    await fs.writeFile(
-      path.join(repoDir, '.mcp.json'),
-      JSON.stringify({
-        mcpServers: {
-          'trusted-repo-mcp': { command: 'node', args: ['ok.js'], cwd: './sub' },
-          'untrusted-repo-mcp': { command: 'node', args: ['blocked.js'] },
-        },
-      }),
-      'utf-8'
-    )
-    await setProjectServerTrust(repoDir, 'trusted-repo-mcp', true, opts)
-
-    let capturedInit: Record<string, unknown> | null = null
-    const runner = new CloudTaskRunner({
-      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
-      dataDir,
-      getApiConfig: async () => ({
-        providerId: 'openai',
-        modelId: 'gpt-4o',
-        fingerprint: 'fp-1',
-      }),
-      installPrePushHook: async () => ({ ok: true }),
-      getCoordinator: async () => ({
-        bind: async () => ({ success: true, worktree: { path: wtDir, branch: 'pi/task-mcp' } }),
-        getSessionBinding: () => ({ key: 'cloud:u1', path: wtDir, branch: 'pi/task-mcp' }),
-        hasBinding: () => true,
-        release: async () => ({ success: true, removed: true, dirty: false, worktreePath: wtDir }),
-      }),
-      getMcpServers: (workspacePath, worktreePath) =>
-        resolveEffectiveMcpServers(workspacePath, { ...opts, cwdOverride: worktreePath }),
-      createAgentManager: () => ({
-        initialize: async (options) => {
-          capturedInit = options
-          return { success: true }
-        },
-        createSession: async () => ({ success: true, session: { id: 'sess-cloud-mcp' } }),
-        subscribeTrace: () => () => undefined,
-        chat: async () => ({ success: true, response: 'done' }),
-        closeSession: async () => undefined,
-        abort: async () => undefined,
-        dispose: async () => undefined,
-      }),
-      onStatus: () => undefined,
-      onWorktree: () => undefined,
-      onMilestone: () => undefined,
-      onQuestion: () => undefined,
-      onResult: () => undefined,
-      onFailed: () => undefined,
-      onInterrupted: () => undefined,
-      onUnitClosed: () => undefined,
-      onUnitState: () => undefined,
-    })
-
-    const spec: CloudTaskSpec = {
-      workUnitId: 'u-mcp-1',
-      deviceId: 'dev-1',
-      repo: { workspacePath: repoDir, baseBranch: 'main' },
-      title: 'Run task with MCP',
-      background: 'bg',
-      goal: 'goal',
-      acceptance: 'acc',
-      output: { summary: true, changeList: true, testResult: false },
-      commit: false,
-      authorizationId: 'auth-1',
-    }
-
-    await runner.start('T-mcp-1', spec)
-    await runner.dispose()
-
-    expect(capturedInit).not.toBeNull()
-    expect(capturedInit!.allowMcpTools).toBe(true)
-    expect(capturedInit!.mcpCwd).toBe(wtDir)
-
-    const passedServers = capturedInit!.mcpServers as McpServerConfig[]
-    expect(passedServers.map((s) => s.id)).toEqual(['global-mcp', 'trusted-repo-mcp'])
-    expect(passedServers[1].cwd).toBe(path.resolve(wtDir, './sub'))
-
-    // 验证 mcpOutputRedactor 对常见密钥执行脱敏
-    const redactor = capturedInit!.mcpOutputRedactor as (text: string) => string
-    expect(typeof redactor).toBe('function')
-    const leaked = 'token=ghp_1234567890abcdef1234567890abcdef1234'
-    const redacted = redactor(leaked)
-    expect(redacted).not.toContain('ghp_1234567890abcdef1234567890abcdef1234')
-    expect(redacted).toContain('[REDACTED:')
   })
 
   it('fetches MCP servers over host RPC in AgentHostClient <-> agent-host-worker without leaking secrets in init payload', async () => {

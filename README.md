@@ -148,7 +148,7 @@ npm run package:linux
 
 ```bash
 npm run type-check
-npm test           # 2,090+ Vitest 用例
+npm test           # 1,750+ Vitest 用例
 npm run lint
 npm run build
 npm run test:e2e:smoke
@@ -165,7 +165,7 @@ npm run test:e2e:smoke
 3. **选模型** —— 目录里的全部模型可选；上下文窗口与输出上限可**向下调**，按模型保存，改完在下一轮对话生效。
 
 **联网搜索**（可选）：十家服务商单选，Key 加密存入 `config/web-search.json`。
-**MCP 服务器**（可选）：在**设置 → MCP 服务器**配置全局 `stdio` / Streamable HTTP / SSE 服务（密钥加密存 `config/mcp.json`），或按需审批工作区 `.pi-workbench/mcp.json` / `.mcp.json`（SHA-256 指纹钉住）；配对自建云端后也可双端统一管理云端 MCP。
+**MCP 服务器**（可选）：在**设置 → MCP 服务器**配置全局 `stdio` / Streamable HTTP / SSE 服务（密钥加密存 `config/mcp.json`），或按需审批工作区 `.pi-workbench/mcp.json` / `.mcp.json`（SHA-256 指纹钉住）。
 
 ---
 
@@ -173,14 +173,14 @@ npm run test:e2e:smoke
 
 | 项       | 现状                                                                                                                   |
 | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 当前版本 | `0.12.5`（2026-12-03）                                                                                                 |
+| 当前版本 | `0.13.0`（2026-12-14）                                                                                                 |
 | 发布     | 三平台安装包、Windows 便携 `.zip` 与 `latest*.yml` 由 CI 在 tag 上产出                                                 |
-| 阶段     | 本地 Agent 工作台与云端 Agent（Pi 内核）全面稳定；完成进程隔离（含云端工单执行器）、原生多窗、统一 MCP、云端多角色陪伴/技能与严格两目录改造 |
-| 质量     | 全仓 9 份 type-check + `eslint --max-warnings 0` + 2,320+ Vitest 用例 + 全量 build / build:cloud + Playwright Electron 冒烟 |
+| 阶段     | 本地优先 Agent 开发工作台全面稳定；完成 `utilityProcess` 进程隔离、原生多窗拆窗、统一 MCP 与严格两目录改造（旧内置云端 Agent 已整体移除） |
+| 质量     | 全仓 7 份 type-check + `eslint --max-warnings 0` + 1,750+ Vitest 用例 + 全量 build + Playwright Electron 冒烟 |
 | 依赖     | Electron 44 · React 19 · TypeScript 5.9 · Zustand 5 · Monaco 0.57 · Zod 4 · i18next · `@earendil-works/pi-coding-agent` 1.3 |
 | 已知边界 | 未签名未公证；旧格式 Office 不解析；扫描件不做 OCR；Linux 托盘降级为最小化；macOS / Linux 实机与真实账号手工验收仍待补测 |
 
-**接下来在做的**：供应商预设真实凭证手工验收、macOS / Linux 平台手工验收、云端 OAuth 登录与托管工作树目录方案评估。当前状态见 [STATUS](docs/progress/STATUS.md)，任务与停放项在 [BACKLOG](docs/progress/BACKLOG.md)。
+**接下来在做的**：供应商预设真实凭证手工验收、macOS / Linux 平台手工验收与托管工作树目录方案评估。当前状态见 [STATUS](docs/progress/STATUS.md)，任务与停放项在 [BACKLOG](docs/progress/BACKLOG.md)。
 
 ---
 
@@ -192,7 +192,7 @@ npm run test:e2e:smoke
   window.electronAPI  ←  contextBridge  ←  preload.cjs
         │  IPC：全部经 handleIpc（来源校验 + Zod 校验，fail-closed）
 主进程（Electron 44 / Node 24）
-  fs · 对话框 · safeStorage · chokidar · PTY · 更新 · 云端执行器
+  fs · 对话框 · safeStorage · chokidar · PTY · 更新
         ├── worker_threads：PDF / OOXML 文档解析、仓库地图扫描
         └── utilityProcess（直连 MessagePort 推流，崩溃自愈）
               AgentManager（pi-coding-agent）+ MCP Client + 工作区插件
@@ -206,14 +206,12 @@ Pi Agent 与工作区插件隔离运行在 Electron `utilityProcess` 中，经 `
 ## 项目结构
 
 ```
-electron/           主进程：类型化 IPC 契约与 Zod 校验、Agent 宿主、MCP 存储、Git、Worker 解析、终端、更新、云端执行器
-src/                渲染层：components（10 个业务域）、store（Zustand 5）、hooks、api（IPC 封装）、theme
-pi-bridge/          Agent 桥接层：会话投影、工具/审批策略、统一 MCP 宿主、标题与云端协议契约
-packages/ui/        桌面端与云端 Web 共享 Paper & Ink 基础 UI 原语与流式渲染组件
-packages/i18n/      三端共享类型安全 i18next 中英词条与错误本地化
-packages/cloud-ui/  桌面端与云端 Web 共享云端业务 UI（工单卡片、记忆、MCP 管理、WS 帧归并）
-apps/cloud/         云端 Agent 服务（Node 24 node:sqlite + 双 WS + Web 控制台）
-tests/              Vitest 用例（按域分子目录：agent / cloud / electron / git / ui / utils）+ Playwright Electron 冒烟
+electron/           主进程：类型化 IPC 契约与 Zod 校验、Agent 宿主、MCP 存储、Git、Worker 解析、终端、更新
+src/                渲染层：components（9 个业务域）、store（Zustand 5）、hooks、api（IPC 封装）、theme
+pi-bridge/          Agent 桥接层：会话投影、工具/审批策略、统一 MCP 宿主与标题服务
+packages/ui/        Paper & Ink 基础 UI 原语与流式渲染组件
+packages/i18n/      渲染层与主进程共享的类型安全 i18next 中英词条与错误本地化
+tests/              Vitest 用例（按域分子目录：agent / electron / git / ui / utils）+ Playwright Electron 冒烟
 docs/               项目文档
 examples/           插件示例（git-tools）
 ```

@@ -20,14 +20,14 @@
 
 | ID | 项目 | 优先级 | 状态 |
 | --- | --- | --- | --- |
-| P-01 | 供应商预设与鉴权（8 家）：固定 provider + safeStorage 凭证 + OAuth 登录 | P1 | 🟡 桌面端随 0.11.0 发布（P0–P5 配置部分，`71a572c`→`5278080`）：凭证文件存储 / 旧配置迁移 / 运行时切 catalog / 协议与回落修正 / 设置页 + OAuth 登录（`providers:*` IPC）。方案见 [provider-presets](../architecture/provider-presets.md)，剩下的是 P-02 / P-03 |
-| P-02 | 云端 OAuth 登录（D18 / D19） | P2 | ⬜ 未做：服务端 auth flow（`start` / `events` / `answer` / `cancel`）+ 临时状态表（PKCE verifier、device code，**不可跨实例**）+ 云端配置页登录 UI + 成功凭证写回 `CloudConfigRecord.credentialCipher`。四条路径各一次：`xai` device code · `anthropic` copy-code · `openai-codex` device code · `openai` 粘贴回调 URL |
-| P-03 | 供应商预设的真实凭证手工验收（发布前必做） | P1 | ⬜ 未做（清单见 [provider-presets §11.2](../architecture/provider-presets.md)）：8 家 × api_key 各一次；4 条 OAuth（含验证 `openai` 粘贴回调 `client_id` 换 token 与各家订阅策略）；下调上下文/输出上限在**轮次边界**生效且不打断；换模型档位自动降级；会话模型回落不弹提示；云端配置页 Key 只回掩码 |
+| P-01 | 供应商预设与鉴权（8 家）：固定 provider + safeStorage 凭证 + OAuth 登录 | P1 | 🟡 桌面端随 0.11.0 发布（P0–P5 配置部分，`71a572c`→`5278080`）：凭证文件存储 / 旧配置迁移 / 运行时切 catalog / 协议与回落修正 / 设置页 + OAuth 登录（`providers:*` IPC）。方案见 [provider-presets](../architecture/provider-presets.md)，剩下的是 P-03 |
+| P-03 | 供应商预设的真实凭证手工验收（发布前必做） | P1 | ⬜ 未做（清单见 [provider-presets §11.2](../architecture/provider-presets.md)）：8 家 × api_key 各一次；4 条 OAuth（含验证 `openai` 粘贴回调 `client_id` 换 token 与各家订阅策略）；下调上下文/输出上限在**轮次边界**生效且不打断；换模型档位自动降级；会话模型回落不弹提示 |
 | S-01 | 工作区级 `.pi/extensions` / `.pi/settings.json` 显式信任机制 | P2 | ⬜ 未做：阶段 0 已默认以 `projectTrusted: false` + `noExtensions: true` 封堵打开不可信仓库即执行扩展的 RCE 风险；后续按需评估是否增加类似 VS Code Workspace Trust 的按工作区显式弹窗授权与持久化信任开关 |
 | D-02 | 托管工作树存放位置（仓库内 `.pi-workbench/worktrees/` vs 仓库外独立缓存目录） | P2 | ⬜ 待单独讨论：暂保持 `.pi-workbench/worktrees/` 不变（兼顾项目所在盘空间与直观查找）；后续按需评估是否开放目录选项 |
-| C-08 | 陪伴模式主动关怀 `skip` 冷却退避与跨角色发送间隔 | P2 | ⬜ 未做（2026-12-03 延后至待办）：评估主动关怀判定 `skipped` 后的冷却策略与多陪伴角色之间的跨角色错峰发送间隔，避免短时间重复触发或连环推送 |
 | V-01 | macOS 手动验收（universal dmg） | 发布前 | ⬜ 未做 |
 | V-02 | Linux 手动验收（AppImage） | 发布前 | ⬜ 未做 |
+
+**2026-12-14 发版不阻塞记录（0.13.0 桌面端）**：彻底移除内置云端 Agent（关闭原云端待办 `P-02` / `C-08` / `C-09`），回归纯净本地优先开发工作台，其余桌面端跨版本待办不变：P-03 · S-01 · D-02 · V-01 / V-02。
 
 **2026-12-03 发版不阻塞记录（0.12.5 桌面端）**：同 0.12.4（交付陪伴模式、对话式新建角色向导、云端 Skills 全生命周期与按角色原生 Bash、桌面端工单执行器 `utilityProcess` 进程隔离、高危附件 Agent 初检放行、双端共享聊天体验齐平与全栈 P0–P3 加固；新增 `C-08` 主动关怀 `skip` 冷却与跨角色错峰待办）：P-03 · P-02 · S-01 · D-02 · C-08 · V-01 / V-02。
 
@@ -72,6 +72,8 @@
 
 ## 4. 已决定不做（保留备查）
 
+- **2026-12-14 项目所有者决定**：彻底移除 Pi Workbench 内置云端 Agent（`apps/cloud`、`packages/cloud-ui`、`electron/cloud`、云端 IPC 与 `cloud-release.yml`）及相关待办（`P-02` / `C-08` / `C-09`）。理由：云端个人助理已另立独立多用户项目（**副手 · Aide**）按 Instinct 模式重构；未来 Pi Workbench 仅通过 MCP 暴露开发能力给任意外部 Agent 调用。
+
 - **2026-11-28 项目所有者决定**：`F-01` 远端工单可选 OS/Docker 沙箱不做。理由：本地自托管工单已运行在受信任工作区独立 git worktree 并配有 `task-guard` 与工具/权限护栏，叠加 OS/Docker 沙箱会显著抬高跨平台部署、依赖缓存与容器维护门槛且收益不成正比；Phase F 聚焦于全栈统一 MCP 接入（已同日交付）。
 - **2026-11-26 项目所有者决定**：P-08 自建 OAuth 应用（用自己域名做回调）暂不做。理由：需向各家厂商逐个申请审批第三方 `client_id` 与回调域名（部分厂商不对第三方开放自助申请），且 `@earendil-works/pi-ai` 不暴露 `client_id` 覆写，继续复用 SDK 内置 OAuth。
 - **2026-10-24 项目所有者决定**：R-07 成本对比与预算细化 · R-11 通知安静时段与阈值 · R-12 消息间键盘导航 · R-14 全量快捷键自定义 · R-17 插件面板级 UI / 菜单 / 状态项 · R-18 符号选择改用语言服务（维持正则实现）。
@@ -82,4 +84,4 @@
 ---
 
 **维护者**: Pi Workbench Team
-**最后更新**: 2026-12-03
+**最后更新**: 2026-12-14

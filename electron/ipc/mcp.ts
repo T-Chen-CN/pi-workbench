@@ -15,7 +15,7 @@ import {
 } from 'pi-bridge'
 import { AgentHostClient } from '../agent-host-client.js'
 import type { AgentRegistry } from '../agent-registry.js'
-import { redactSecrets } from '../cloud/task-report.js'
+import { redactSecrets } from '../secret-redact.js'
 import {
   deleteGlobalMcpServer,
   getGlobalMcpServerConfig,

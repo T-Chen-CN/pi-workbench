@@ -9,7 +9,7 @@ import { z } from 'zod'
 
 export type McpTransportType = 'stdio' | 'http' | 'sse'
 
-export type McpServerSource = 'global' | 'project' | 'cloud'
+export type McpServerSource = 'global' | 'project'
 
 export interface McpServerConfig {
   id: string
@@ -217,7 +217,7 @@ export const canonicalizeMcpServerForHash = canonicalMcpFingerprintInput
 
 export const mcpTransportSchema = z.enum(['stdio', 'http', 'sse'])
 
-export const mcpServerSourceSchema = z.enum(['global', 'project', 'cloud'])
+export const mcpServerSourceSchema = z.enum(['global', 'project'])
 
 export const mcpServerIdSchema = z
   .string()

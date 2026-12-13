@@ -21,8 +21,6 @@ export default tseslint.config(
       'release/**',
       'pi-bridge/dist/**',
       'packages/i18n/dist/**',
-      'apps/cloud/dist/**',
-      'apps/cloud/web-dist/**',
       'node_modules/**',
       'cache/**',
       'data/**',
@@ -57,7 +55,6 @@ export default tseslint.config(
     // 窄豁免：Pi SDK 无类型适配层与测试替身允许显式 any
     files: [
       'pi-bridge/src/**/*.ts',
-      'apps/cloud/src/agent/tools.ts',
       'tests/**/*.{ts,tsx}',
     ],
     rules: {
@@ -70,8 +67,6 @@ export default tseslint.config(
       'src/**/*.{ts,tsx}',
       'electron/**/*.ts',
       'packages/ui/src/**/*.{ts,tsx}',
-      'packages/cloud-ui/src/**/*.{ts,tsx}',
-      'apps/cloud/web-src/**/*.{ts,tsx}',
     ],
     languageOptions: {
       parserOptions: {
@@ -84,13 +79,11 @@ export default tseslint.config(
     },
   },
   {
-    // A11y 门禁：覆盖桌面渲染层、共享 UI、共享云端 UI 与云端 Web 控制台
+    // A11y 门禁：覆盖桌面渲染层与共享 UI
     ...jsxA11y.flatConfigs.recommended,
     files: [
       'src/**/*.tsx',
       'packages/ui/**/*.tsx',
-      'packages/cloud-ui/**/*.tsx',
-      'apps/cloud/web-src/**/*.tsx',
     ],
     rules: {
       ...jsxA11y.flatConfigs.recommended.rules,
@@ -106,20 +99,18 @@ export default tseslint.config(
     },
   },
   {
-    // 跨包边界：共享包与云端 Web 禁止引入桌面端 src/ 源码、Zustand store 或 Electron（仅允许 ../../../src/index.css）
+    // 跨包边界：共享包禁止引入桌面端 src/ 源码、Zustand store 或 Electron（仅允许 ../../../src/index.css）
     files: [
       'packages/ui/**/*.{ts,tsx}',
       'packages/i18n/**/*.{ts,tsx}',
-      'packages/cloud-ui/**/*.{ts,tsx}',
-      'apps/cloud/web-src/**/*.{ts,tsx}',
     ],
     rules: {
       'no-restricted-imports': [
         'error',
         {
           paths: [
-            { name: 'electron', message: '共享包与云端 Web 禁止依赖 Electron' },
-            { name: 'zustand', message: '共享包与云端 Web 禁止引入桌面 Zustand store' },
+            { name: 'electron', message: '共享包禁止依赖 Electron' },
+            { name: 'zustand', message: '共享包禁止引入桌面 Zustand store' },
           ],
           patterns: [
             {
@@ -227,8 +218,6 @@ export default tseslint.config(
     files: [
       'src/**/*.{ts,tsx}',
       'packages/ui/**/*.{ts,tsx}',
-      'packages/cloud-ui/**/*.{ts,tsx}',
-      'apps/cloud/web-src/**/*.{ts,tsx}',
     ],
     ignores: [
       'src/theme/**',
@@ -238,7 +227,6 @@ export default tseslint.config(
       'packages/ui/src/primitives.tsx',
       'packages/ui/src/patterns.tsx',
       'packages/ui/src/shikiHighlighter.ts',
-      'packages/cloud-ui/src/primitives.tsx',
     ],
     rules: {
       'no-restricted-syntax': [
@@ -265,7 +253,7 @@ export default tseslint.config(
   },
   {
     // 构建期脚本（Node ESM）
-    files: ['scripts/**/*.{js,mjs}', 'docs/**/*.mjs', 'apps/cloud/scripts/**/*.mjs'],
+    files: ['scripts/**/*.{js,mjs}', 'docs/**/*.mjs'],
     languageOptions: {
       sourceType: 'module',
       globals: {

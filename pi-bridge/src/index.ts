@@ -90,10 +90,7 @@ export type {
 
 export type { SessionExtras } from './session-extras.js'
 
-/** 云端 Agent 的传输契约（帧格式 / 状态模型 / 默认值）；桌面端与 apps/cloud 共用一份 */
-export * from './cloud-protocol.js'
-
-/** 有序流式事件合帧器（pi-bridge / apps/cloud 共用） */
+/** 有序流式事件合帧器 */
 export { createStreamCoalescer } from './stream-coalescer.js'
 export type {
   CoalescableStreamEvent,

@@ -13,7 +13,6 @@
   },
   "include": [
     "vite.config.ts",
-    "vite.config.cloud-web.ts",
     "vitest.config.ts",
     "scripts/*.ts",
     "scripts/*.mjs"

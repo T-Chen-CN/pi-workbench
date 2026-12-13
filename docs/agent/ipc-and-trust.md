@@ -33,7 +33,7 @@ export function isTrustedIpcSender(event: IpcMainInvokeEvent): boolean {
 
 **面板辅助窗口为纯 DOM Portal**：拆出的 `BrowserWindow` 由主框架经 `window.open('about:blank')` 创建，**不继承 `preload`、也不登记 `trustIpcSender`**；Portal 内所有 React 事件与 IPC 调用均运行在主窗口 JS Realm 中并天然经由主窗口 `webContents` 校验。`setWindowOpenHandler` 采用来源白名单（仅放行 `pw-app://bundle/` 或当前 Vite dev origin，拒绝空/不透明/`pw-file:`/`about:blank` 来源），封堵 HTML 预览沙箱逃逸。细节见 [panels-and-windows](panels-and-windows.md)。
 
-**高危 IPC 入参经 Zod 校验**：`electron/ipc/schemas.ts` 定义文件写/删/重命名、设置保存、终端创建/写入/缩放、Git 与云端配对/发帧等高危入参的 Zod v4 Schema；解析失败统一返回 `{ success: false, error: ... }`，不落盘脏结构。
+**高危 IPC 入参经 Zod 校验**：`electron/ipc/schemas.ts` 定义文件写/删/重命名、设置保存、终端创建/写入/缩放与 Git 变更等高危入参的 Zod v4 Schema；解析失败统一返回 `{ success: false, error: ... }`，不落盘脏结构。
 
 **文件写与外部打开安全边界**：`fs:writeFile` 采用同目录临时文件 + rename 原子写（Windows 带 `EPERM`/`EBUSY` 重试、POSIX 尽量保留权限位），避免崩溃截断源文件；`fs:openExternally` 强制 `isFile()` 与 `SAFE_EXTERNAL_OPEN_EXTENSIONS` 安全文档/媒体白名单，非白名单后缀不调用 `shell.openPath`，改由 `shell.showItemInFolder` 安全定位并返回 `{ success: true, revealed: true }`。
 

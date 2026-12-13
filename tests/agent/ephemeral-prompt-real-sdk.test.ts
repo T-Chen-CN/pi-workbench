@@ -10,9 +10,6 @@
  *    - 不在 `{agentDir}/sessions/` 写任何 JSONL 文件
  * 2. `maxToolCalls` 步数硬上限拦截
  * 3. `AbortSignal` 运行中取消并释放 `activeEphemeralAborts`
- * 4. 真实 Pi SDK 会话挂载 `CloudApprovalBroker` 拦截写 MCP（`readOnlyHint: false, destructiveHint: true`）：
- *    - 只读 MCP 自动放行
- *    - 写 MCP 触发 `approval_request`（`destructive: true`），`deny` 阻止执行、`allow-once` 真实执行
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -29,12 +26,8 @@ import {
   AgentManager,
   createFileCredentialStore,
   type AgentLogger,
-  type CloudEvent,
   type McpServerConfig,
 } from '../../pi-bridge/src/index'
-import { CloudStore } from '../../apps/cloud/src/store/store'
-import { CloudApprovalBroker } from '../../apps/cloud/src/agent/approval-broker'
-import type { Hub } from '../../apps/cloud/src/ws/hub'
 
 const silentLogger: AgentLogger = {
   info: () => undefined,
@@ -564,128 +557,6 @@ describe('Real Pi SDK integration for P0-1 & P0-2', () => {
     expect(res.aborted).toBe(true)
     expect(res.error).toContain('cancelled')
     expect(manager.getActiveEphemeralCount()).toBe(0)
-  }, 30_000)
-
-  it('intercepts real MCP write tool calls via CloudApprovalBroker inside a real Pi SDK session', async () => {
-    const root = await makeTempDir('pi-real-approval-sdk-')
-    const workspaceDir = path.join(root, 'workspace')
-    const agentDir = path.join(root, 'agent')
-    await fs.mkdir(workspaceDir, { recursive: true })
-
-    const store = await CloudStore.open(root)
-    closeables.push(() => store.close())
-
-    const mcp = await startLocalHttpMcpServer()
-    const published: CloudEvent[] = []
-    const fakeHub = {
-      publish: (ev: CloudEvent) => {
-        published.push(ev)
-        return published.length
-      },
-    } as unknown as Hub
-
-    let managerRef: AgentManager | null = null
-    const broker = new CloudApprovalBroker({
-      store,
-      hub: fakeHub,
-      logger: silentLogger,
-      isBuiltinAllowedTool: () => false,
-      getMcpToolInfo: (name) => managerRef?.getMcpToolInfo(name) ?? null,
-      isInteractiveTurn: () => true,
-      timeoutMs: 10_000,
-    })
-    closeables.push(() => broker.dispose())
-
-    const manager = await createRealAgentManager({
-      workspaceDir,
-      agentDir,
-      mcpServers: [
-        {
-          id: 'local-mcp',
-          name: 'Local MCP',
-          transport: 'http',
-          url: mcp.url,
-          enabled: true,
-        },
-      ],
-      extensionFactories: [broker.createExtension()],
-      toolAllowlist: [],
-    })
-    managerRef = manager
-
-    const sessionId = manager.getCurrentSessionId()!
-    expect(sessionId).toBeTruthy()
-
-    let turn = 0
-    vi.spyOn(ModelRuntime.prototype, 'streamSimple').mockImplementation((model: any) => {
-      turn += 1
-      if (turn === 1) {
-        // Call read-only MCP (must auto-allow) + destructive write MCP (must prompt -> we deny)
-        return emitImmediateStream(
-          model,
-          [
-            {
-              type: 'toolCall',
-              id: 'call-ro',
-              name: 'mcp__local-mcp__read_metric',
-              arguments: { key: 'mem' },
-            },
-            {
-              type: 'toolCall',
-              id: 'call-wr-deny',
-              name: 'mcp__local-mcp__drop_record',
-              arguments: { id: 'rec-1' },
-            },
-          ],
-          'toolUse'
-        )
-      }
-      if (turn === 2) {
-        // Retry destructive write MCP -> this time user approves allow-once
-        return emitImmediateStream(
-          model,
-          [
-            {
-              type: 'toolCall',
-              id: 'call-wr-allow',
-              name: 'mcp__local-mcp__drop_record',
-              arguments: { id: 'rec-2' },
-            },
-          ],
-          'toolUse'
-        )
-      }
-      return emitImmediateStream(model, [{ type: 'text', text: 'Done with approval flow.' }], 'stop')
-    })
-
-    // Auto-respond as approval requests arrive: 1st -> deny, 2nd -> allow-once
-    let approvalCount = 0
-    const origPublish = fakeHub.publish.bind(fakeHub)
-    fakeHub.publish = ((ev: CloudEvent) => {
-      const seq = origPublish(ev)
-      if (ev.type === 'approval_request') {
-        approvalCount += 1
-        expect(ev.approval.destructive).toBe(true)
-        expect(ev.approval.toolName).toBe('mcp__local-mcp__drop_record')
-        const action = approvalCount === 1 ? 'deny' : 'allow-once'
-        queueMicrotask(() => {
-          broker.respond(ev.approval.requestId, {
-            action,
-            ...(action === 'deny' ? { reason: 'Not rec-1' } : {}),
-          })
-        })
-      }
-      return seq
-    }) as Hub['publish']
-
-    const chatRes = await manager.chat(sessionId, 'Check mem and drop record')
-    expect(chatRes.success).toBe(true)
-    expect(chatRes.response).toBe('Done with approval flow.')
-    // Read-only MCP executed once without ever prompting
-    expect(mcp.getReadCalls()).toBe(1)
-    // Destructive write MCP prompted twice: first denied (not executed), second allowed (executed once)
-    expect(approvalCount).toBe(2)
-    expect(mcp.getWriteCalls()).toBe(1)
   }, 30_000)
 
   it('budgets by maxTurns (allowing parallel tool batching in 1 turn) and preserves active tools for Prompt Cache on wrap-up', async () => {

@@ -66,7 +66,6 @@ jobs:
       - run: npm run build:i18n
       - run: npm run build:bridge
       - run: npm run type-check
-      - run: npm run build:cloud
       - run: npm test
       - run: npm run lint
       - run: npm run build

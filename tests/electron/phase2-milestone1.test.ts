@@ -18,8 +18,6 @@ import {
 } from '../../pi-bridge/src/approval-policy'
 import { parseGithubRemote } from '../../electron/git-worktrees'
 import { PluginManager } from '../../electron/plugin-manager'
-import { runDreamConsolidation } from '../../apps/cloud/src/memory/memory-engine'
-import { CloudMemoryStore } from '../../apps/cloud/src/memory/memory-store'
 
 describe('Phase 2 Milestone 1 hardening', () => {
   it('categorizes switch_worktree under write and strips OSC/BiDi/CR spoofing from approval text', () => {
@@ -77,33 +75,6 @@ describe('Phase 2 Milestone 1 hardening', () => {
       await mgr.disposeAllAsync()
       await fs.rm(workspace, { recursive: true, force: true })
       await fs.rm(stateDir, { recursive: true, force: true })
-    }
-  })
-
-  it('guards dream consolidation against destructive wipe with empty upsert', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-dream-guard-'))
-    try {
-      const store = await CloudMemoryStore.open(dir)
-      await store.mergeAutoMemories(
-        Array.from({ length: 10 }, (_, i) => ({
-          kind: 'fact',
-          content: `Auto fact number ${i + 1} with distinct details`,
-          tags: ['auto'],
-        })),
-        'auto',
-        1000
-      )
-      const allIds = store.listMemories().map((m) => m.id)
-      const res = await runDreamConsolidation(
-        store,
-        'manual',
-        async () => JSON.stringify({ summary: 'wipe all', removeIds: allIds, upsert: [] }),
-        2000
-      )
-      expect(res).toBeNull()
-      expect(store.listMemories()).toHaveLength(10)
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true })
     }
   })
 })

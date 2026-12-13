@@ -9,20 +9,22 @@
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **0.12.5**（2026-12-03） |
+| 版本 | **0.13.0**（2026-12-14） |
 | 阶段 | 本地 Agent 工作台与云端 Agent 完成 Phase A–F 全面升级：安全边界与云端 SQLite 关系化、性能/体积瘦身与后台休眠、6 大手写底层替换、Zustand 5 / `@pi-workbench/{ui,i18n,cloud-ui}` / 单源 Typed IPC / 上帝文件拆解 / 严格门禁与 Playwright E2E、`utilityProcess` 进程隔离与原生多 `BrowserWindow` 拆窗，以及全栈统一 MCP 服务器接入（桌面全局/项目级 SHA-256 信任 + 云端远程/本地 stdio 与双端共享管理 UI） |
 | 技术栈 | Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`) |
 | Agent SDK | `@earendil-works/pi-coding-agent` 1.3.0（独立 Electron `utilityProcess` + 直连 `MessagePort` 流式；重 CPU 非 Agent 解析走 `worker_threads`） |
-| 质量门槛 | 全仓 9 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` / `build:cloud` · Playwright `_electron` 冒烟（本地与打包版）全绿 |
-| 云端 Agent | **P0/P1 + Phase A/B/D/F + Personal Agent 全能力 + Multi-Role + 陪伴模式 + 技能管理与 P0–P3 全面加固：Node 24 `node:sqlite` (WAL) v15 关系化与热路径索引 + Pi SDK 原生 `bash`（按角色 `capabilities.bash` 开关控制与 Sub-Agent 交集继承）+ 24K 上下文预算与 3K 易变层保底 + 定时任务连续失败自动暂停与所属角色主动汇报 + 7 天附件/语音缓存清理 + 桌面端高危附件 Agent 初检放行 + 终端工单 `utilityProcess` 进程隔离 + 双端共享 `CloudChatPane` 与服务端/IPC 模块化拆分**；剩余仅 P2（`P-02` 云端 OAuth、`C-08` 主动关怀 `skip` 冷却与跨角色错峰） |
+| 质量门槛 | 全仓 7 份 `type-check` · `eslint . --max-warnings 0`（含 `no-explicit-any` / `no-floating-promises` / `jsx-a11y` / 跨包边界 / AST 色值）· `npm test` · `design-system`（AST）· `build` · Playwright `_electron` 冒烟全绿 |
+| 云端 Agent | **已彻底移除（2026-12-14）**：项目所有者决定回归本地优先开发工作台，另开独立项目（**副手 · Aide**）按 Instinct 模式演进；未来 Pi Workbench 通过 MCP 暴露本地开发能力供任意 Agent 调用 |
 
 ## 正在做 / 下一步
 
 - **供应商预设的真实凭证手工验收**（[BACKLOG](./BACKLOG.md) P-03）：0.11.0 发布时未执行，需补 8 家 API Key、4 条 OAuth、容量下调在轮次边界生效、会话模型静默回落各一次。
 - **架构待单独讨论项**（[BACKLOG](./BACKLOG.md) `D-02`）：托管工作树存放位置（当前保持仓库内 `.pi-workbench/worktrees/`）。
-- **云端 OAuth 登录**（[BACKLOG](./BACKLOG.md) P-02，P2）与 **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
+- **平台手动验收** V-01（macOS dmg）/ V-02（Linux AppImage）。
 
 ## 已交付（一行一项，细节在 git）
+
+- **彻底移除内置云端 Agent（2026-12-14）**：移除 `apps/cloud`、`packages/cloud-ui`、`electron/cloud`、`src/components/cloud`、`pi-bridge/src/cloud-protocol.ts`、全部 `cloud:*` IPC 与 `.github/workflows/cloud-release.yml`，回归纯净本地开发工作台（独立个人助理项目迁移至 **副手 · Aide**）。
 
 - **Cloud Agent P0–P3 全面优化与深度加固（2026-12-03）**：8 阶段全栈收口——① 彻底移除定制受控 `bash-tool.ts`，主会话与 Sub-Agent 统一改用 Pi SDK 原生 `bash`（按角色 `capabilities.bash` 开关与 `caller ∩ target` 交集控制，`sanitizeAgentShellEnv` 清洗敏感环境）；② SQLite 升级至 Schema v15（`tasks.work_unit_id/dispatched_at`、`attachments.role_id`、`schedules.consecutive_failures`、`tool_approval_policies.server_id` 及热路径索引）、`pi-cloud.service` V8 堆帽收紧至 `640M`、`backup.sh` 排除 `./models` 与 `./voice-cache`、已用附件 7 天自动清理 + 删角色级联清附件、`voice-cache/` 7 天/200 MiB LRU 清理；③ 上下文总预算抬升至 24K tokens（3K 易变层保底）、定时任务连续失败默认 5 次自动暂停熔断并唤醒创建角色主动汇报、主动关怀锁屏推送脱敏通用化、桌面端受信任源音频录制放行与高危附件拦截交由活跃云端 Agent 初检；④ 终端 `task-guard` fail-closed 强化、派发/心跳/收口修复与 `CloudTaskRunner` 迁入独立 Electron `utilityProcess`（`task-agent-worker.ts` / `task-agent-client.ts`，安全凭证 RPC + 崩溃自动 `interrupted` 与自愈）；⑤ 前端/音频/PWA 修复与补齐 UI（角色级语音覆写、主动关怀审计与手动检查面板、音频手动重转写、API Key 清空按钮、第 5 反应 `bookmark`、Web Toast 与乐观气泡、有界 Audio LRU 缓存）；⑥ 双端共享 `CloudChatPane`/`CloudChatMessageRow` 去重 ~1,000 行，以及 `store.ts`/`routes.ts`/`main.ts`/`cloud-session.ts`/`electron/ipc/cloud.ts` 模块化拆解；主动关怀 `skip` 冷却与跨角色错峰登记至 `BACKLOG`（`C-08`）。
 
@@ -56,6 +58,7 @@
 
 - **v0.1 ~ v0.7.9**：本地 Agent 工作台——编辑器 / 会话与分支 / 终端 / Git 与工作树 / 阅读视图 / 面板拆窗 / 托盘常驻 / 自动更新与三平台发布。
 - **v0.8.0 ~ v0.9.1**：云端 Agent 的 Hermes 实现（配对、会话与 SSE、审批闭环、内嵌控制台、任务与媒体、云端工作区派活 H3），**已整体移除**（代码与文档都不在仓库里，需要考古看 `git log`）。
+- **0.13.0**：回归纯净本地优先 Agent 开发工作台——彻底移除内置云端 Agent 全栈代码（`apps/cloud`、`packages/cloud-ui`、`electron/cloud`、云端 IPC/视图/词条与 `cloud-release.yml`），恢复严格 fail-closed 媒体权限，新增 `cloud-agent-v2-removed` 升级一次性磁盘清理迁移（安全清理旧配对凭据、工单目录与云附件缓存），同步精简依赖（移除 `croner` / `ws`）与全仓文档。
 - **0.12.5**：云端 Agent 深度迭代与桌面端全面对齐发版——新增持续陪伴 AI 模式（本地 ONNX 语义记忆、主动关怀与锁屏脱敏、活态状态/角色日记、STT/TTS 语音消息与角色级覆写、轻量表情/书签反应、`<<SPLIT>>` 多气泡连发聚合）、全局/按角色 `USER.md` 用户档案与对话式角色创建向导、云端 Skills 全生命周期在线管理（`SKILL.md`/附属文件编辑、`.zip` 导入、按角色启停与显式运行时重启）、Pi SDK 原生 `bash`（按角色 `capabilities.bash` 开关与 Sub-Agent 交集继承）、24K 上下文预算与 3K 易变层保底、定时任务连续失败自动暂停并唤醒创建角色主动汇报、7 天附件/语音缓存自动清理、桌面端语音录制放行与高危附件经活跃云端 Agent 初检放行、终端派活 `CloudTaskRunner` 迁入独立 Electron `utilityProcess` 进程隔离，以及双端共享 `CloudChatPane` 与服务端/IPC 模块化重构。
 - **0.12.4**：云端个人助理全能力与双端全面对齐发版——集成云端联网搜索、主动记忆工具、持久化定时调度与提醒、多模态附件与 FTS5 个人知识库（含全文阅读与笔记编辑）、MCP 外部写操作分级审批闸门、隔离后台 Sub-Agent、自有客户端主动通知/PWA Web Push/桌面原生云端通知、多角色独立对话与后台专家委派，以及 Schema v11 多角色隔离加固、`bootId` 重连保护、同供应商切模型免重填 Key、在线改密与 5 条新桌面云端 IPC（连通性测试/撤销授权/附件管理与缩略图代理）。
 - **0.12.3**：修复 Agent 与插件独立 `utilityProcess` 未遵循系统代理导致代理环境下模型对话 / 联网搜索 / 远程 MCP 报 `fetch failed` 的问题（抽取零静态 Electron 依赖的 `electron/proxy-fetch.ts`，在子进程按需加载 `electron.net.fetch` 并默认 `credentials: 'omit'` 隔离 Cookie、保留回环直连，并经 `sync-state` / `sync-proxy` 在设置页保存后即时热切换）。
@@ -70,4 +73,4 @@
 ---
 
 **维护者**: Pi Workbench Team
-**最后更新**: 2026-12-03（0.12.5 发版）
+**最后更新**: 2026-12-14（0.13.0 发版）

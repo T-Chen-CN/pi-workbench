@@ -6,8 +6,6 @@ import { describe, expect, it } from 'vitest'
 const ROOT = resolve(__dirname, '../..')
 const SRC = resolve(ROOT, 'src')
 const UI_PKG_SRC = resolve(ROOT, 'packages/ui/src')
-const CLOUD_UI_SRC = resolve(ROOT, 'packages/cloud-ui/src')
-const CLOUD_WEB_SRC = resolve(ROOT, 'apps/cloud/web-src')
 
 const EXEMPT_STYLE_FILES = new Set([
   'src/components/ui/ui.tsx',
@@ -16,7 +14,6 @@ const EXEMPT_STYLE_FILES = new Set([
   'packages/ui/src/primitives.tsx',
   'packages/ui/src/patterns.tsx',
   'packages/ui/src/shikiHighlighter.ts',
-  'packages/cloud-ui/src/primitives.tsx',
 ])
 
 function walk(dir: string): string[] {
@@ -42,14 +39,10 @@ function isExemptFromStyleGuards(rel: string): boolean {
 
 const srcAllFiles = walk(SRC).filter(isTsSource)
 const uiPkgAllFiles = walk(UI_PKG_SRC).filter(isTsSource)
-const cloudUiAllFiles = walk(CLOUD_UI_SRC).filter(isTsSource)
-const cloudWebAllFiles = walk(CLOUD_WEB_SRC).filter(isTsSource)
 
 const allScannedFiles = [
   ...srcAllFiles,
   ...uiPkgAllFiles,
-  ...cloudUiAllFiles,
-  ...cloudWebAllFiles,
 ]
 const businessFiles = allScannedFiles.filter((file) => !isExemptFromStyleGuards(relFromRoot(file)))
 const allTsxFiles = allScannedFiles.filter((file) => file.endsWith('.tsx'))
@@ -209,7 +202,7 @@ describe('design system usage', () => {
     expect(violations, violations.join('\n')).toEqual([])
   })
 
-  it('does not allow hardcoded hex colors in renderer, shared UI, or cloud web sources', () => {
+  it('does not allow hardcoded hex colors in renderer or shared UI sources', () => {
     const violations: string[] = []
 
     for (const file of businessFiles) {
@@ -347,7 +340,6 @@ describe('design system usage', () => {
       'src/App.tsx',
       'src/components/chat/ChatPanel.tsx',
       'src/components/chat/ChatSessionList.tsx',
-      'src/components/cloud/CloudStatusIndicator.tsx',
       'src/components/workspace/CommandPalette.tsx',
       'src/components/editor/DiffViewer.tsx',
       'src/components/files/FileExplorer.tsx',
@@ -356,7 +348,6 @@ describe('design system usage', () => {
       'src/components/ui/StreamingTranscript.tsx',
       'src/components/ui/Toast.tsx',
       'packages/ui/src/StreamingTranscript.tsx',
-      'apps/cloud/web-src/CloudWebApp.tsx',
     ])
     const violations: string[] = []
     for (const file of businessFiles) {
@@ -434,39 +425,5 @@ describe('design system usage', () => {
     const patterns = readFileSync(resolve(UI_PKG_SRC, 'patterns.tsx'), 'utf-8')
     const close = patterns.slice(patterns.indexOf('data-tab-aux=""'))
     expect(close).toContain('h-6 w-6')
-  })
-})
-
-describe('cloud web design system compliance (D-06)', () => {
-  const indexHtml = readFileSync(resolve(CLOUD_WEB_SRC, 'index.html'), 'utf-8')
-  const faviconSvg = readFileSync(resolve(CLOUD_WEB_SRC, 'public/favicon.svg'), 'utf-8')
-  const mainTsx = readFileSync(resolve(CLOUD_WEB_SRC, 'main.tsx'), 'utf-8')
-
-  it('reuses shared Paper & Ink stylesheet, slim display/mono fonts (D11), and Pine favicon', () => {
-    expect(mainTsx).toContain("import '../../../src/index.css'")
-    expect(mainTsx).toContain('@fontsource/instrument-serif')
-    expect(mainTsx).toContain('@fontsource-variable/geist-mono')
-    expect(mainTsx).not.toContain('@fontsource-variable/noto-sans-sc')
-    expect(mainTsx).not.toContain('@fontsource-variable/noto-serif-sc')
-    expect(mainTsx).not.toContain('@fontsource-variable/noto-sans')
-    expect(faviconSvg).toContain('#2F5D4E')
-    expect(indexHtml).toContain('viewport-fit=cover')
-  })
-
-  it('forbids innerHTML, dangerouslySetInnerHTML, and eval in Cloud Web sources', () => {
-    const forbidden = [
-      /[.]innerHTML\b/,
-      /[.]outerHTML\b/,
-      /insertAdjacentHTML/,
-      /document[.]write\(/,
-      /\beval\(/,
-      /\bdangerouslySetInnerHTML\b/,
-    ]
-    for (const file of cloudWebAllFiles) {
-      const source = readFileSync(file, 'utf-8')
-      for (const pattern of forbidden) {
-        expect(pattern.test(source), `${pattern} in ${file}`).toBe(false)
-      }
-    }
   })
 })

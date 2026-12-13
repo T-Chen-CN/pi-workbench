@@ -11,7 +11,6 @@
 
 import type { AgentMessage, AgentTracePart, AgentUsage, MessageContext } from './types.js'
 import type { TimelineItem } from './session-entries.js'
-import { CLOUD_TASK_EVENT_CUSTOM_TYPE } from './cloud-protocol.js'
 import {
   parseContextBlock,
   stripContextBlock,
@@ -166,9 +165,8 @@ export function deriveMessages(
     }
 
     if (item.kind === 'custom_message') {
-      // 事件唤醒（task-event）或显式展示的自定义消息作为轮次边界：先收束前一轮，
-      // 防止连续事件触发的助手回复合并为同一条消息，同时绝不伪造用户气泡。
-      if (item.customType === CLOUD_TASK_EVENT_CUSTOM_TYPE || item.display === true) {
+      // 显式展示的自定义消息作为轮次边界：先收束前一轮，同时绝不伪造用户气泡。
+      if (item.display === true) {
         flushTurn()
       }
       continue

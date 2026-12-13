@@ -256,50 +256,36 @@ describe('buildSessionMessagesFromEntries', () => {
     expect(history[1].parts?.[0]).toMatchObject({ type: 'compaction', entryId: 'c-1' })
   })
 
-  it('flushes separate assistant turns across task-event custom_message boundaries without faking user bubbles', () => {
+  it('flushes separate assistant turns across displayed custom_message boundaries without faking user bubbles', () => {
     const history = buildSessionMessagesFromEntries(
       [
-        { kind: 'message', entryId: 'u-1', message: { role: 'user', content: 'dispatch', timestamp: 1000 } },
+        { kind: 'message', entryId: 'u-1', message: { role: 'user', content: 'start', timestamp: 1000 } },
         {
           kind: 'message',
           entryId: 'a-1',
-          message: { role: 'assistant', content: [{ type: 'text', text: 'dispatched' }], timestamp: 1100 },
+          message: { role: 'assistant', content: [{ type: 'text', text: 'turn 1' }], timestamp: 1100 },
         },
         {
           kind: 'custom_message',
           entryId: 'ev-1',
           timestamp: 2000,
-          customType: 'task-event',
-          content: '[task-event] T-1 done',
-          display: false,
+          customType: 'system-notice',
+          content: '[notice] checkpoint',
+          display: true,
         },
         {
           kind: 'message',
           entryId: 'a-2',
-          message: { role: 'assistant', content: [{ type: 'text', text: 'T-1 finished' }], timestamp: 2100 },
-        },
-        {
-          kind: 'custom_message',
-          entryId: 'ev-2',
-          timestamp: 3000,
-          customType: 'task-event',
-          content: '[task-event] T-2 done',
-          display: false,
-        },
-        {
-          kind: 'message',
-          entryId: 'a-3',
-          message: { role: 'assistant', content: [{ type: 'text', text: 'T-2 finished' }], timestamp: 3100 },
+          message: { role: 'assistant', content: [{ type: 'text', text: 'turn 2' }], timestamp: 2100 },
         },
       ],
       options
     )
 
     expect(history.map((m) => ({ role: m.role, entryId: m.entryId, content: m.content }))).toEqual([
-      { role: 'user', entryId: 'u-1', content: 'dispatch' },
-      { role: 'assistant', entryId: 'a-1', content: 'dispatched' },
-      { role: 'assistant', entryId: 'a-2', content: 'T-1 finished' },
-      { role: 'assistant', entryId: 'a-3', content: 'T-2 finished' },
+      { role: 'user', entryId: 'u-1', content: 'start' },
+      { role: 'assistant', entryId: 'a-1', content: 'turn 1' },
+      { role: 'assistant', entryId: 'a-2', content: 'turn 2' },
     ])
   })
 

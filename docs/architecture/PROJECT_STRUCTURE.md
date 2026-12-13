@@ -89,9 +89,8 @@ pi-workbench/
 │   └── tsconfig.preload.json     # preload 构建（CommonJS）
 │
 ├── src/                          # React 渲染进程
-│   ├── components/               # 按业务域分组（10 个子目录）
+│   ├── components/               # 按业务域分组（9 个子目录）
 │   │   ├── chat/                 # AgentMarkdown / AgentTrace / ApprovalCard / Chat* / SessionTabs / ToolResultViewer
-│   │   ├── cloud/                # CloudStatusIndicator / CloudTraceSection / CloudView / TaskResultSection
 │   │   ├── editor/               # DiffViewer / EditorTabs / FileView / HtmlPreview / MarkdownReadingView / MediaView / MonacoEditor / OfficeDocumentView / PdfReadingView / TerminalPanel
 │   │   ├── files/                # FileExplorer
 │   │   ├── git/                  # CommitDetailView / GitView / WorktreeChip
@@ -144,58 +143,20 @@ pi-workbench/
 │   │   └── index.ts              # 编辑器通用类型
 │   └── i18n/                     # 中英文文案与错误本地化
 │
-├── tests/                        # Vitest 单元/组件测试（agent / cloud / electron / git / ui / utils）+ e2e/electron-smoke.mjs（Playwright 冒烟）
+├── tests/                        # Vitest 单元/组件测试（agent / electron / git / ui / utils）+ e2e/electron-smoke.mjs（Playwright 冒烟）
 │
 ├── packages/
-│   ├── ui/                       # 桌面端与云端 Web 共享 Paper & Ink 基础 UI（@pi-workbench/ui，零桌面 store / Electron 依赖）
+│   ├── ui/                       # Paper & Ink 基础 UI（@pi-workbench/ui，零桌面 store / Electron 依赖）
 │   │   └── src/                  # primitives / patterns / BrandSeal / StreamdownView / StreamingTranscript / chatScroll / shikiHighlighter
-│   ├── i18n/                     # 类型安全 i18next 词条与错误目录（@pi-workbench/i18n，供桌面端渲染层、主进程与云端 Web 共用）
-│   │   └── src/                  # resources / errors / index
-│   └── cloud-ui/                 # 桌面端与云端 Web 共享云端业务 UI（@pi-workbench/cloud-ui，基于 @pi-workbench/ui & @pi-workbench/i18n）
-│       └── src/                  # types / format / frameReducer / transport / hooks / cloudAudioPlayer / primitives（再导出）/ cards / CloudChatPane / CloudChatMessageRow / CloudProactivePanel / Cloud* 组件（含 CloudRoleSidebar / CloudRoleEditorModal / CloudRoleWizardPanel / CloudRoleAvatarIcon / CloudMcpManager / CloudSkillsManager / CloudWebSearchForm / CloudScheduleManager / CloudKnowledgeManager / CloudChatComposer / CloudApprovalCard / CloudSubtaskPanel / CloudSessionControls / CloudNotificationSettings / CloudEmbeddingSettings / CloudVoiceSettings / CloudMessageExtras）
+│   └── i18n/                     # 类型安全 i18next 词条与错误目录（@pi-workbench/i18n，供桌面端渲染层与主进程共用）
+│       └── src/                  # resources / errors / index
 │
-├── apps/cloud/                   # 云端服务（npm workspace，不依赖 Electron）
-│   ├── src/
-│   │   ├── main.ts               # 装配：存储 / 多角色会话池 / 陪伴心跳与语音 / 本地向量 / 审批代理 / 后台 Sub-Agent / 推送通知 / 调度器 / 附件与知识库 / 派活器 / 两条 WS / 静态客户端
-│   │   ├── config.ts             # 环境变量（PI_CLOUD_*），加密 key 与 cookie secret 必填
-│   │   ├── utils/                # 共享工具（atomic-text.ts / text-normalize.ts / workspaces.ts）
-│   │   ├── companion/            # 陪伴模式主动关心心跳（proactive-engine.ts，5 道硬护栏，锁屏脱敏推送）与语音 STT/TTS 服务（voice-service.ts，7 天/200 MiB LRU 清理）
-│   │   ├── memory/               # 结构化记忆、陪伴空闲抽取、近期状态、角色日记、梦境整理与本地 ONNX 向量工作线程（embedding-service.ts / embedding-worker.ts；24K 上下文预算 + 3K 易变层保底）
-│   │   ├── roles/                # 多角色能力编译与只读交集（role-policy.ts）、独立磁盘资产 role.json/SOUL.md/USER.md/EXAMPLES.md/sessions 原子读写与启动同步（role-files.ts）及对话式新建角色临时会话向导（role-wizard.ts）
-│   │   ├── http/                 # Router、route-context.ts、按域拆分的 routes/{auth-device,memory-knowledge,tools-ops,roles-session}-routes.ts、Web 客户端与 PWA 静态托管
-│   │   ├── mcp/                  # 云端 MCP 配置加密存储、脱敏、连接测试与输出脱敏
-│   │   ├── skills/               # 云端 Skills 文件系统真值服务（skill-service.ts：内置/自定义/Agent 扫描、SKILL.md 与附属文件 CRUD、.zip 技能包安全导入与 Zip Bomb/软链/越界防护）
-│   │   ├── notifications/        # 自有客户端主动通知与 Web Push 分发服务（@block65/webcrypto-web-push + 加密 ES256 VAPID + 免打扰与 404/410 清理）
-│   │   ├── scheduler/            # croner 持久化定时任务与提醒调度器（宽限补跑 + 5 分钟下限护栏 + 连续失败自动暂停熔断并唤醒所属角色汇报 + main/subagent 模式 + 分角色路由）
-│   │   ├── subagent/             # 后台轻量 Sub-Agent 运行器（SessionManager.inMemory 隔离、多角色专家点名、目标角色 Skill + skillsOnly read 继承与 caller ∩ target bash 交集、多轮 StallWatchdog、partialReport 降级、长报告自动入库、subagent-event 防抖聚合唤醒）
-│   │   ├── knowledge/            # 多模态附件存储（图片/文档/音频转写，7 天自动清理与删角色级联清理）、文档分块、unpdf PDF 提取与 FTS5 知识库读写服务
-│   │   ├── ws/                   # hub.ts（双通道、seq/ack/resume、outbox）+ unread-tracker.ts + client-handler.ts + device-handler.ts
-│   │   ├── tasks/                # 工单状态机、授权强制点、派活器
-│   │   ├── agent/                # 多角色会话池（session-pool.ts LRU 6）、cloud-session.ts（拆出 prompt-markers.ts / tool-result.ts / session-history.ts；18 个内置工具含 Pi SDK 原生 bash 按角色开关控制与沙盒 read-guard.ts + 陪伴模式连发合并/分气泡/主动关心隐藏轮次 + pi-web-access 联网只读工具 + 云端 MCP + CloudApprovalBroker 外部写审批 + 会话控制与导出）
-│   │   ├── auth/                 # scrypt 口令、token 哈希、限速熔断、cookie
-│   │   ├── secure/               # AES-256-GCM 配置加密
-│   │   └── store/                # Node 24 node:sqlite (WAL Schema v15：拆出 types.ts / mappers.ts / migrations.ts / statements.ts + store.ts，含 tasks.work_unit_id/dispatched_at、attachments.role_id、schedules.consecutive_failures、tool_approval_policies.server_id 及热路径索引)
-│   ├── web-src/                  # Web 控制台与 PWA 源码（React + Tailwind + @pi-workbench/cloud-ui + manifest.webmanifest/sw.js/icons，本地 Vite 构建到 web-dist/）
-│   └── deploy/                   # systemd 单元（NODE_OPTIONS=--max-old-space-size=640）、Caddy 片段（含 /v1/attachments* 与 /v1/knowledge* 25MB 路由）、每日备份（排除 ./models 与 ./voice-cache）、按需拉取更新脚本
-│
-├── electron/cloud/               # 终端执行器（device agent），主进程协调 + 独立 utilityProcess 承载工单 Agent
-│   ├── device-agent.ts           # /device/ws、心跳、重连、离线队列、G6 恢复
-│   ├── task-runner.ts            # 单元 worktree + 工单会话调度（含桌面联网只读工具透传、崩溃 interrupted 结算与自愈）+ 里程碑/结果回流
-│   ├── task-agent-protocol.ts    # 工单执行器 utilityProcess 通信协议（零 electron 依赖）
-│   ├── task-agent-worker.ts      # 独立 utilityProcess 宿主（承载 Pi SDK AgentManager、task-guard、ask_cloud RPC 与 MCP 子进程隔离）
-│   ├── task-agent-client.ts      # 主进程 utilityProcess 代理客户端（safeStorage 凭证 RPC、轨迹回传与退出崩溃回收）
-│   ├── task-guard.ts             # 工具守卫（fail-closed：越界写、git push、curl|sh、越界 rm -rf、复合命令拆解与只读 MCP 白名单）
-│   ├── client-link.ts            # 桌面端云端页的客户端通道（token 留在主进程）
-│   ├── link-store.ts             # 配对凭据（safeStorage 加密）
-│   └── inventory.ts              # 工作区上报清单（路径 / remote / 默认分支）
-│
-├── pi-bridge/                    # Agent 桥接层（主进程内运行；子路径导出：. / protocol / presets / images / atomic-json / mcp / web-search / documents）
+├── pi-bridge/                    # Agent 桥接层（主进程内运行；子路径导出：. / presets / images / atomic-json / mcp / web-search / documents）
 │   ├── src/
 │   │   ├── agent-manager.ts      # 会话协调入口（拆分出 agent-runtime-types / agent-session-events / agent-title-service / agent-catalog）
 │   │   ├── session-controller.ts # 会话控制编排（轮次状态、工作树边界切换、扩展装配）
 │   │   ├── session-repository.ts # 会话持久化仓库（头信息读取、打开标签态、列表与清理）
 │   │   ├── session-view.ts       # 聊天消息唯一投影（deriveMessages / 持久化 entryId / 聚合 usage）
-│   │   ├── protocol.ts           # 子路径入口 `pi-bridge/protocol`（云端协议帧与 Zod 契约）
 │   │   ├── presets.ts            # 子路径入口 `pi-bridge/presets`（内置供应商预设）
 │   │   ├── images.ts             # 子路径入口 `pi-bridge/images`（图片附件预处理）
 │   │   ├── mcp.ts                # 子路径入口 `pi-bridge/mcp`（纯 MCP 类型与脱敏/规范化工具，浏览器安全）
@@ -209,7 +170,6 @@ pi-workbench/
 │   │   ├── tool-policy.ts        # 模式对应的工具集
 │   │   ├── approval-extension.ts # 审批请求扩展
 │   │   ├── plan.ts               # 结构化计划
-│   │   ├── cloud-protocol.ts     # 云端协议契约（帧、状态机常量、事件载荷；桌面端/云端/Web 共用）
 │   │   ├── plan-extension.ts     # 计划工具扩展
 │   │   ├── worktree-extension.ts # 工作树切换工具扩展
 │   │   ├── session-extras.ts     # 会话 sidecar（计划、权限）
@@ -228,7 +188,7 @@ pi-workbench/
 │   │   └── index.ts              # 对外导出
 │   └── dist/                     # 构建产物（不纳入版本库）
 │
-├── scripts/                      # 构建与打包脚本（build-preload.mjs / build-cloud-bundle.mjs / build-win-portable.mjs / vite 插件）
+├── scripts/                      # 构建与打包脚本（build-preload.mjs / build-win-portable.mjs / vite 插件）
 ├── docs/                         # 项目文档
 ├── vite.config.ts                # Vite + 仅开发环境的 dev 中间件
 ├── vitest.config.ts              # Vitest 配置（将 pi-bridge 及子路径直接 alias 到 pi-bridge/src/*.ts）
@@ -339,24 +299,6 @@ ChatPanel.handleSubmit
 | `clipboard:writeText` | invoke | 写系统剪贴板（`pw-app://` 下 `navigator.clipboard` 不可用） |
 | `webSearch:get` / `save` | invoke | 联网搜索供应商与 Key（`safeStorage` 加密） |
 | `mcp:list` / `saveGlobal` / `deleteGlobal` / `approveProject` / `test` / `statuses` | invoke | 桌面全局与项目级 MCP 服务器管理、信任审批、连接测试与运行状态 |
-| `cloud:linkStatus` / `testConnection` / `pair` / `unlink` / `reconnect` / `refreshWorkspaces` / `listWorkspaces` | invoke | 云端配对前连通性测试、配对与终端执行器状态 |
-| `cloud:getConfig` / `saveConfig` / `fetchModels` / `authorizations:revoke` | invoke | 云端模型配置（主进程代理，同供应商切模型免重填 Key）与撤销派活授权 |
-| `cloud:mcp:list` / `save` / `delete` / `test` | invoke | 云端 MCP 服务器管理与测试（主进程代理，凭据不进渲染层） |
-| `cloud:skills:list` / `get` / `save` / `readFile` / `saveFile` / `deleteFile` / `importZip` / `delete` · `cloud:runtime:restart` | invoke | 云端 Skills 与附属文件 CRUD、`.zip` 技能包导入及显式 Agent 运行时重启（主进程代理） |
-| `cloud:webSearch:get` / `save` | invoke | 云端联网搜索配置读写（主进程代理，Key 不进渲染层） |
-| `cloud:schedules:list` / `create` / `update` / `delete` / `runNow` / `runs` | invoke | 云端定时任务与提醒管理与运行日志查询 |
-| `cloud:attachments:upload` / `delete` / `open` / `reveal` / `thumbnail` / `audioUrl` | invoke | 云端对话附件上传（含音频与 `roleId`）、取消清理、主进程鉴权下载至缓存打开（高危可执行/脚本默认拦截并支持交由活跃云端 Agent 初检、文件夹定位或显式放行）与图片/音频 DataURL 代理（HTTP/缓存逻辑拆至 `electron/ipc/cloud-http.ts`） |
-| `cloud:knowledge:list` / `read` / `update` / `addNote` / `upload` / `delete` / `search` | invoke | 云端个人知识库条目管理、全文阅读与笔记编辑、文件入库与 FTS5 检索 |
-| `cloud:approvals:list` / `respond` / `setPolicy` / `deletePolicy` | invoke | 云端外部写操作审批队列查询、多端确认与逐工具权限覆盖管理 |
-| `cloud:subtasks:list` / `get` / `cancel` | invoke | 后台 Sub-Agent 任务列表、完整报告读取与运行中中止 |
-| `cloud:session:status` / `history` / `compact` / `setThinking` / `export` | invoke | 云端多角色会话上下文/累计用量统计查询、历史分页检索、手动压缩、思考档位切换与 Markdown 导出（支持 `roleId`） |
-| `cloud:notifications:get` / `save` / `deleteSub` / `test` | invoke | 云端主动通知偏好（含陪伴主动关心开关）、免打扰时段、推送设备管理与测试推送 |
-| `cloud:roles:list` / `create` / `update` / `delete` / `wizard:turn` / `wizard:reset` | invoke | 云端多角色通讯录、创建/编辑（人设/模式与陪伴配置/语音覆写/两层 USER.md/示例/模型/能力/记忆策略/MCP 范围）、临时对话式新建角色向导、归档与硬删除（同步清理该角色附件，可选删私有记忆） |
-| `cloud:roles:livingState:get` / `save` / `diary:list` / `diary:save` / `diary:delete` / `proactiveLogs` / `proactiveCheck` / `reactions:list` / `reactions:toggle` | invoke | 陪伴角色近期状态、角色日记、主动关心审计日志与手动立即检查、消息轻反应管理 |
-| `cloud:embedding:get` / `save` / `warmup` / `unload` | invoke | 云端语义记忆向量设置（本地量化 ONNX / 远端 OpenAI 兼容 / 关闭）、预热与释放 |
-| `cloud:voice:get` / `save` / `transcribe` / `tts` | invoke | 云端语音 STT/TTS 服务配置、录音转写与按需朗读合成 |
-| `cloud:clientOpen` / `clientSend` / `clientClose` / `clientState` | invoke | 云端页的客户端通道（token 留在主进程） |
-| `cloud:state` / `cloud:client-frame` / `cloud:client-state` | main → renderer | 执行器状态、云端帧与通道状态 |
 
 ---
 
@@ -368,8 +310,8 @@ ChatPanel.handleSubmit
 
 ### 新增组件 / Store
 
-- 组件按业务域放入 `src/components/{chat,cloud,editor,files,git,panels,repo-map,settings,ui,workspace}/`，Tailwind 语义 token 写样式
-- 测试按域放入 `tests/{agent,cloud,electron,git,ui,utils}/`
+- 组件按业务域放入 `src/components/{chat,editor,files,git,panels,repo-map,settings,ui,workspace}/`，Tailwind 语义 token 写样式
+- 测试按域放入 `tests/{agent,electron,git,ui,utils}/`
 - Store 放 `src/store/`，每个功能域一个；状态更新必须不可变（创建新对象/数组）
 - 工作区级状态用 `xxxStoreFor(workspacePath)` 工厂（铁律见 [AGENTS.md §4](../../AGENTS.md)）
 
@@ -389,5 +331,4 @@ ChatPanel.handleSubmit
 | `dist-electron/` | 主进程 + esbuild 打包后的 `preload.cjs` | 否 |
 | `packages/i18n/dist/` | `@pi-workbench/i18n` 编译产物 | 否（`predev`/`build` 自动生成） |
 | `pi-bridge/dist/` | AgentManager 与子路径编译产物 | 否（`predev`/`build` 自动生成） |
-| `apps/cloud/web-dist/` | 云端 Web 静态产物 | 否（`build:cloud-web` / `build:cloud` 生成） |
 | `release/` | 安装包/解包目录 | 否 |

@@ -16,11 +16,6 @@
       "import": "./dist/atomic-json.js",
       "default": "./dist/atomic-json.js"
     },
-    "./protocol": {
-      "types": "./dist/protocol.d.ts",
-      "import": "./dist/protocol.js",
-      "default": "./dist/protocol.js"
-    },
     "./presets": {
       "types": "./dist/presets.d.ts",
       "import": "./dist/presets.js",
@@ -52,9 +47,6 @@
     "*": {
       "atomic-json": [
         "./dist/atomic-json.d.ts"
-      ],
-      "protocol": [
-        "./dist/protocol.d.ts"
       ],
       "presets": [
         "./dist/presets.d.ts"

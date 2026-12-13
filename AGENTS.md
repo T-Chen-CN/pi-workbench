@@ -4,7 +4,7 @@
 
 **一句话**：本地优先的 Agent 原生开发工作台 —— Electron 桌面应用，Pi Agent 跑在主进程里，直接读写工作区、执行命令。
 **栈**：Electron 44 + React 19 + TypeScript 5.9 + Vite 5 + Zustand 5 + Tailwind 3 + Monaco 0.57 + Zod 4 + i18next + Playwright (`_electron`)。**Node ≥ 24**（`node:sqlite`、构建脚本依赖）。
-**阶段**：本地 Agent 工作台（0.12.5）+ 云端 Agent（Pi 内核），已完成安全止血、性能瘦身、Phase A–F 架构升级与统一 MCP 接入（快照见 [STATUS](docs/progress/STATUS.md)，待办见 [BACKLOG](docs/progress/BACKLOG.md)）。
+**阶段**：本地优先 Agent 开发工作台（0.13.0），已完成安全止血、性能瘦身、Phase A–F 架构升级与统一 MCP 接入（旧内置云端 Agent 已整体移除并独立演进，快照见 [STATUS](docs/progress/STATUS.md)，待办见 [BACKLOG](docs/progress/BACKLOG.md)）。
 
 ---
 
@@ -16,13 +16,13 @@ npm test              # Vitest 全量（vitest.config.ts 直接将 pi-bridge 及
 npx vitest run tests/<域>/<file>.test.ts   # 单个文件（加 -t "<名称>" 只跑一条）
 npm run test:e2e:smoke # Playwright _electron 真实窗口冒烟（需先 npm run build，可用 PI_E2E_EXECUTABLE 指向打包产物）
 npm run lint          # eslint . --max-warnings 0（含 jsx-a11y、no-explicit-any、no-floating-promises、跨包/进程边界、AST 色值护栏）
-npm run type-check    # 全仓 9 份 tsconfig（i18n / src / tsconfig.node / electron / preload / pi-bridge / ui / cloud / cloud-ui）
+npm run type-check    # 全仓 7 份 tsconfig（i18n / src / tsconfig.node / electron / preload / pi-bridge / ui）
 npm run build         # @pi-workbench/i18n + 渲染层 + pi-bridge + 主进程（esbuild 打包 preload.cjs）
 ```
 
 - 只能用 **npm**（`package-lock.json` 是唯一锁文件）。
 - 改 `tailwind.config.js`（新增颜色 / 工具类）后**必须重启 `npm run dev`**：Tailwind 只在服务器启动时读配置，CSS HMR 不会生成新类。
-- **不要**提交 `dist/` `dist-electron/` `pi-bridge/dist/` `packages/i18n/dist/` `apps/cloud/web-dist/` `release/`：均已 gitignore，由命令重建。
+- **不要**提交 `dist/` `dist-electron/` `pi-bridge/dist/` `packages/i18n/dist/` `release/`：均已 gitignore，由命令重建。
 
 ## 2. 仓库地图
 
@@ -30,15 +30,12 @@ npm run build         # @pi-workbench/i18n + 渲染层 + pi-bridge + 主进程�
 | --- | --- |
 | `electron/` | 主进程。**IPC 一律写在 `electron/ipc/<域>.ts`，用 `handleIpc()` 注册**；单一 IPC 契约在 `electron/ipc/contract.ts`，高危入参经 `electron/ipc/schemas.ts`（Zod）校验；`scripts/build-preload.mjs` 用 esbuild 打包 `preload.cts` → `dist-electron/preload.cjs`；重 CPU 解析（`documents/`、`repo-map.ts`）卸载到 `worker_threads` |
 | `electron/ipc/register.ts` | `handleIpc` + `isTrustedIpcSender`：只接受主窗口与已登记的独立原生面板窗口主框架（`pw-app://bundle/` 或开发服同源，拒绝 `about:blank`），ready 之后 fail-closed |
-| `src/` | 渲染进程分层：`components/{chat,cloud,editor,files,git,panels,repo-map,settings,ui,workspace}/` · `store/`（一域一个 Zustand store）· `hooks/` · `utils/` · `workspace/` · `panelHost/` · `theme/` · `pdf/` · `api/`（IPC 封装 + 仅 DEV 回退 mock） |
-| `packages/ui/` | 桌面端与云端 Web 共享 Paper & Ink UI 基础包（`@pi-workbench/ui`：`primitives.tsx`、`patterns.tsx`、`BrandSeal`、`StreamdownView`、`StreamingTranscript`、`chatScroll`、`shikiHighlighter`），零桌面 store / Electron 依赖 |
-| `packages/i18n/` | 类型安全多语言资源包（`@pi-workbench/i18n`：i18next 中英文词条与错误本地化），供渲染进程、Electron 主进程与云端 Web 共用；改完需 `npm run build:i18n` |
-| `packages/cloud-ui/` | 桌面端与云端 Web 共享云端业务 UI（`@pi-workbench/cloud-ui`：类型、WS 帧归并器、云端卡片/弹窗，基于 `@pi-workbench/ui` 与 `@pi-workbench/i18n`），ESLint 强制禁止引入桌面 `src/` / Zustand / Electron |
-| `pi-bridge/` | 独立的 Agent 桥接包（`AgentManager`、`SessionController`、`SessionRepository`、`session-view`、`McpClientHost` 及 `agent-catalog` / `agent-session-events` / `agent-title-service` 等），提供子路径导出（`pi-bridge`、`pi-bridge/protocol`、`pi-bridge/presets`、`pi-bridge/images`、`pi-bridge/atomic-json`、`pi-bridge/mcp`、`pi-bridge/web-search`、`pi-bridge/documents`）；改完需 `npm run build:bridge` |
-| `apps/cloud/` | 云端服务（`@pi-workbench/cloud`）：控制面 + 两条 WS + 单会话 + `node:sqlite` (WAL) + Web 控制台（`web-src/` → `web-dist/`）；`npm run build:cloud`；协议帧与 Zod 校验在 `pi-bridge/src/cloud-protocol.ts`；推送 `main` 由 `cloud-release.yml` 自动备包，**上线需按需手动跑 `/opt/pi-cloud/update.sh`**，见 [cloud-agent §5](docs/agent/cloud-agent.md#5-部署与主动更新-sopoptpi-cloud) |
-| `tests/` | 按域分子目录：`tests/{agent,cloud,electron,git,ui,utils}/` + `tests/e2e/electron-smoke.mjs`；`tests/ui/design-system.test.ts` 与 `npm run lint`（`--max-warnings 0`）是强制门槛 |
+| `src/` | 渲染进程分层：`components/{chat,editor,files,git,panels,repo-map,settings,ui,workspace}/` · `store/`（一域一个 Zustand store）· `hooks/` · `utils/` · `workspace/` · `panelHost/` · `theme/` · `pdf/` · `api/`（IPC 封装 + 仅 DEV 回退 mock） |
+| `packages/ui/` | Paper & Ink UI 基础包（`@pi-workbench/ui`：`primitives.tsx`、`patterns.tsx`、`BrandSeal`、`StreamdownView`、`StreamingTranscript`、`chatScroll`、`shikiHighlighter`），零桌面 store / Electron 依赖 |
+| `packages/i18n/` | 类型安全多语言资源包（`@pi-workbench/i18n`：i18next 中英文词条与错误本地化），供渲染进程与 Electron 主进程共用；改完需 `npm run build:i18n` |
+| `pi-bridge/` | 独立的 Agent 桥接包（`AgentManager`、`SessionController`、`SessionRepository`、`session-view`、`McpClientHost` 及 `agent-catalog` / `agent-session-events` / `agent-title-service` 等），提供子路径导出（`pi-bridge`、`pi-bridge/presets`、`pi-bridge/images`、`pi-bridge/atomic-json`、`pi-bridge/mcp`、`pi-bridge/web-search`、`pi-bridge/documents`）；改完需 `npm run build:bridge` |
+| `tests/` | 按域分子目录：`tests/{agent,electron,git,ui,utils}/` + `tests/e2e/electron-smoke.mjs`；`tests/ui/design-system.test.ts` 与 `npm run lint`（`--max-warnings 0`）是强制门槛 |
 | `docs/` | 规范原文，`docs/README.md` 是唯一索引 |
-| `electron/cloud/` | 终端执行器（device agent / 工单 worktree / 工具守卫），只跑在桌面端主进程 |
 
 文件级完整目录见 [PROJECT_STRUCTURE](docs/architecture/PROJECT_STRUCTURE.md)。
 
@@ -87,11 +84,11 @@ npm run build         # @pi-workbench/i18n + 渲染层 + pi-bridge + 主进程�
 
 | 改动范围 | 必须跑 |
 | --- | --- |
-| 日常小功能 / 局部修复（`src/` / `apps/cloud/web-src/` / `packages/*`） | 相关单测（或 `npx vitest related <改动文件>`）+ `npx eslint --max-warnings 0 <改动文件>` + `npm run type-check` |
+| 日常小功能 / 局部修复（`src/` / `packages/*`） | 相关单测（或 `npx vitest related <改动文件>`）+ `npx eslint --max-warnings 0 <改动文件>` + `npm run type-check` |
 | `electron/` | `npm run type-check` + 相关 `tests/electron/*.test.ts` / `tests/git/*.test.ts` |
 | `pi-bridge/` | `npm run build:bridge` + 相关 `tests/agent/*.test.ts` |
 | UI / 样式 | `npx vitest run tests/ui/design-system.test.ts` + `npx eslint --max-warnings 0 <改动文件>` |
-| 公共底座 / 依赖升级 / 跨模块重构 / 发版前 | 全量 `npm test` + `npm run lint` + `npm run build` + `npm run build:cloud` + `npm run test:e2e:smoke` |
+| 公共底座 / 依赖升级 / 跨模块重构 / 发版前 | 全量 `npm test` + `npm run lint` + `npm run build` + `npm run test:e2e:smoke` |
 | 打包 / 更新 / NSIS | `npx electron-builder --win --dir --publish never` + `PI_E2E_EXECUTABLE="release/win-unpacked/Pi Workbench.exe" npm run test:e2e:smoke` |
 
 渲染层测试用 `// @vitest-environment jsdom`；Monaco / xterm 用 `vi.mock` 替身。改交互后补或改用例 —— 测试是这类改动的唯一回归网。
@@ -135,8 +132,6 @@ npm run build         # @pi-workbench/i18n + 渲染层 + pi-bridge + 主进程�
 | [workspace-panel](docs/agent/workspace-panel.md) | 改编辑区面板 / 仓库地图画布（视图切换、上浮链、视口、落盘） |
 | [AGENT_TRACE](docs/architecture/AGENT_TRACE.md) | 流式事件协议与思考 / 工具轨迹数据模型 |
 | [GIT_WORKTREE_SESSIONS](docs/requirements/GIT_WORKTREE_SESSIONS.md) | 工作树会话的完整需求与验收场景 |
-| [CLOUD_AGENT_PI](docs/requirements/CLOUD_AGENT_PI.md) | 动云端 Agent / 终端派活（工单）之前的唯一需求源 |
-| [cloud-agent](docs/agent/cloud-agent.md) | 云端服务架构、本地运行、现网部署与**按需主动更新 SOP（方式 B）**、排障 |
 | [AGENT-TESTING](docs/guides/AGENT-TESTING.md) | Agent 功能手动验收步骤 |
 | [reporting](docs/agent/reporting.md) | 什么时候该写报告、写到哪、怎么清理 |
 | [STATUS](docs/progress/STATUS.md) · [BACKLOG](docs/progress/BACKLOG.md) | 现状快照（STATUS）与唯一任务表（BACKLOG） |

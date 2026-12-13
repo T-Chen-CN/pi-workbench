@@ -3,7 +3,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AgentParts } from '../../src/components/chat/AgentTrace'
-import { CloudTraceSection } from '../../src/components/cloud/CloudTraceSection'
 import { useChatStore } from '../../src/store/chatStore'
 import { useI18nStore } from '../../src/store/i18nStore'
 import type { AgentTracePart } from '../../src/types/electron'
@@ -125,51 +124,6 @@ describe('AgentParts 两阶段渐进收展与整轮归并（1A + 2A）', () => {
     expect(id1).toBeTruthy()
     expect(id2).toBeTruthy()
     expect(id1).not.toBe(id2)
-  })
-})
-
-describe('CloudTraceSection 两阶段渐进收展与限高滚窗', () => {
-  it('流式无正文时自动以 max-h-60 展开，正文到达自动收起，手动展开取消限高且修复 <0.1 秒', () => {
-    const { rerender } = render(
-      <CloudTraceSection
-        messageId="m-cloud-1"
-        thinking="先查在线终端"
-        traces={[{ id: 't-1', toolName: 'list_devices', summary: '{}', status: 'running' }]}
-        isStreaming={true}
-        hasBodyText={false}
-        language="zh"
-      />
-    )
-
-    const liveToggle = screen.getByRole('button', { name: /list_devices/ })
-    expect(liveToggle.getAttribute('aria-expanded')).toBe('true')
-    const livePanel = document.getElementById('cloud-trace-m-cloud-1')
-    expect(livePanel?.getAttribute('data-live-scroll')).toBe('true')
-    expect(livePanel?.className).toContain('max-h-60')
-
-    // 正文开始输出 → 自动收起
-    rerender(
-      <CloudTraceSection
-        messageId="m-cloud-1"
-        thinking="先查在线终端"
-        thinkingDurationMs={35}
-        traces={[{ id: 't-1', toolName: 'list_devices', summary: '主力机在线', status: 'ok', durationMs: 40 }]}
-        isStreaming={true}
-        hasBodyText={true}
-        language="zh"
-      />
-    )
-    const collapsedToggle = screen.getByRole('button', { name: /过程/ })
-    expect(collapsedToggle.getAttribute('aria-expanded')).toBe('false')
-    expect(collapsedToggle.textContent).toContain('思考 <0.1 秒')
-    expect(collapsedToggle.textContent).not.toContain('思考 0 秒')
-
-    // 手动展开复盘 → 取消限高
-    fireEvent.click(collapsedToggle)
-    expect(collapsedToggle.getAttribute('aria-expanded')).toBe('true')
-    const expandedPanel = document.getElementById('cloud-trace-m-cloud-1')
-    expect(expandedPanel?.getAttribute('data-live-scroll')).toBeNull()
-    expect(expandedPanel?.className).not.toContain('max-h-60')
   })
 })
 

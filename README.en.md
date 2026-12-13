@@ -148,7 +148,7 @@ Artifacts land in `release/`. Building, signing, auto-update and troubleshooting
 
 ```bash
 npm run type-check
-npm test           # 2,090+ Vitest cases
+npm test           # 1,750+ Vitest cases
 npm run lint
 npm run build
 npm run test:e2e:smoke
@@ -165,7 +165,7 @@ Open **Settings → Providers** on first run and complete three steps:
 3. **Choose a model** — any model in the catalog is selectable; context window and max output tokens can be **lowered** per model and take effect on the next turn.
 
 **Web search** (optional): pick one of ten providers; the key is encrypted into `config/web-search.json`.
-**MCP servers** (optional): configure global `stdio` / Streamable HTTP / SSE servers in **Settings → MCP Servers** (secrets encrypted in `config/mcp.json`), or explicitly approve workspace `.pi-workbench/mcp.json` / `.mcp.json` files (SHA-256 fingerprint pinned); when paired with a self-hosted cloud service, cloud MCP servers can also be managed from both the desktop app and web console.
+**MCP servers** (optional): configure global `stdio` / Streamable HTTP / SSE servers in **Settings → MCP Servers** (secrets encrypted in `config/mcp.json`), or explicitly approve workspace `.pi-workbench/mcp.json` / `.mcp.json` files (SHA-256 fingerprint pinned).
 
 ---
 
@@ -173,14 +173,14 @@ Open **Settings → Providers** on first run and complete three steps:
 
 | Item            | State                                                                                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Current version | `0.12.5` (2026-12-03)                                                                                                                                         |
+| Current version | `0.13.0` (2026-12-14)                                                                                                                                         |
 | Releases        | Installers, Windows Portable `.zip` and `latest*.yml` produced by CI on version tags                                                                          |
-| Phases          | Local Agent workbench & Pi-kernel Cloud Agent live; `utilityProcess` isolation (including cloud task executor), native multi-window detach, unified MCP, multi-role cloud companion & skills, and strict two-folder layout shipped |
-| Quality         | 9-tsconfig type-check + `eslint --max-warnings 0` + 2,320+ Vitest cases + full `build` / `build:cloud` + Playwright Electron smoke E2E                        |
+| Phases          | Local-first Agent workbench live; `utilityProcess` isolation, native multi-window detach, unified MCP, and strict two-folder layout shipped (legacy built-in cloud agent removed) |
+| Quality         | 7-tsconfig type-check + `eslint --max-warnings 0` + 1,750+ Vitest cases + full `build` + Playwright Electron smoke E2E                                        |
 | Stack           | Electron 44 · React 19 · TypeScript 5.9 · Zustand 5 · Monaco 0.57 · Zod 4 · i18next · `@earendil-works/pi-coding-agent` 1.3                                   |
 | Known limits    | Not signed or notarized; legacy Office formats are not parsed; no OCR for scans; Linux tray degrades to minimize; manual macOS / Linux & live-credential checks pending |
 
-**Next up**: live-credential manual acceptance for the 8 provider presets, manual macOS / Linux acceptance, cloud OAuth login, and evaluating managed worktree placement. Current state is in [STATUS](docs/progress/STATUS.md); tasks and parked items in [BACKLOG](docs/progress/BACKLOG.md).
+**Next up**: live-credential manual acceptance for the 8 provider presets, manual macOS / Linux acceptance, and evaluating managed worktree placement. Current state is in [STATUS](docs/progress/STATUS.md); tasks and parked items in [BACKLOG](docs/progress/BACKLOG.md).
 
 ---
 
@@ -192,7 +192,7 @@ Renderer (sandboxed, no Node; native multi-window support)
   window.electronAPI  ←  contextBridge  ←  preload.cjs
         │  IPC: every channel goes through handleIpc (sender + Zod validation, fail-closed)
 Main process (Electron 44 / Node 24)
-  fs · dialogs · safeStorage · chokidar · PTY · updater · cloud runner
+  fs · dialogs · safeStorage · chokidar · PTY · updater
         ├── worker_threads: PDF / OOXML parsing, repo-map scanning
         └── utilityProcess (direct MessagePort streaming, crash recovery)
               AgentManager (pi-coding-agent) + MCP Client + workspace plugins
@@ -206,14 +206,12 @@ The Pi Agent and workspace plugins run isolated in an Electron `utilityProcess` 
 ## Project structure
 
 ```
-electron/           main process: typed IPC contract & Zod validation, agent host, MCP store, git, worker parsing, terminal, updater, cloud runner
-src/                renderer: components (10 domains), store (Zustand 5), hooks, api (IPC wrappers), theme
-pi-bridge/          Agent bridge: session projection, tool/approval policy, unified MCP host, titles and cloud protocol contracts
-packages/ui/        shared Paper & Ink UI primitives and streaming renderers for desktop and cloud web
+electron/           main process: typed IPC contract & Zod validation, agent host, MCP store, git, worker parsing, terminal, updater
+src/                renderer: components (9 domains), store (Zustand 5), hooks, api (IPC wrappers), theme
+pi-bridge/          Agent bridge: session projection, tool/approval policy, unified MCP host and title service
+packages/ui/        Paper & Ink UI primitives and streaming renderers
 packages/i18n/      shared typed i18next Chinese/English catalogs and error localization
-packages/cloud-ui/  shared cloud UI between desktop and cloud web (task cards, memory, MCP manager, WS frame reducer)
-apps/cloud/         cloud agent service (Node 24 node:sqlite + dual WS + web console)
-tests/              Vitest suites (grouped by domain: agent / cloud / electron / git / ui / utils) + Playwright Electron smoke
+tests/              Vitest suites (grouped by domain: agent / electron / git / ui / utils) + Playwright Electron smoke
 docs/               project documentation
 examples/           plugin examples (git-tools)
 ```

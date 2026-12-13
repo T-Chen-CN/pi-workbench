@@ -2,7 +2,7 @@
   "name": "@pi-workbench/i18n",
   "private": true,
   "version": "0.1.0",
-  "description": "Typed i18next translation resources and error catalog shared by Desktop Renderer, Electron Main, and Cloud Web",
+  "description": "Typed i18next translation resources and error catalog shared by Desktop Renderer and Electron Main",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

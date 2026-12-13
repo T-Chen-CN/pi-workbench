@@ -17,11 +17,9 @@ import { PluginManager } from './plugin-manager.js'
 import { DraftStore } from './draft-store.js'
 import { ApprovalBroker } from './approval-broker.js'
 import {
-  extractCloudFrameNotification,
   NotificationRouter,
   notificationCopy,
   notificationSummary,
-  type CloudNotificationTrackers
 } from './notifications.js'
 import { createWorkspaceStore, importRecentWorkspaces } from './workspace-store.js'
 import { canonicalizePath, trustWorkspace } from './workspace-trust.js'
@@ -40,7 +38,6 @@ import {
   isTrayReady,
   resolveCloseAction,
   showTrayHintOnce,
-  updateTrayBadge
 } from './tray.js'
 import { installSystemProxy } from './system-proxy.js'
 import { createBootWindowController } from './boot-window.js'
@@ -49,15 +46,6 @@ import { registerAttachmentsIpc } from './ipc/attachments.js'
 import { registerFileProtocol } from './file-protocol.js'
 import { registerSchemePrivileges } from './scheme-privileges.js'
 import { registerAgentIpc, type AgentIpcContext } from './ipc/agent.js'
-import {
-  getCloudDeviceAgent,
-  notifyCloudWorkspacesChanged,
-  reconnectCloudForProxyChange,
-  registerCloudIpc,
-  shutdownCloudDeviceAgent,
-  startCloudDeviceAgentIfLinked,
-  type CloudIpcContext
-} from './ipc/cloud.js'
 import { registerDocumentsIpc } from './ipc/documents.js'
 import { configureRenderBridge } from './documents/render-bridge.js'
 import { disposeAllWorkers } from './worker-runner.js'
@@ -350,8 +338,6 @@ const notificationRouter = new NotificationRouter(
       }
       if (!mainWindow.webContents.isDestroyed()) {
         mainWindow.webContents.send('app:notify-click', {
-          ...(payload.target ? { target: payload.target } : {}),
-          ...(payload.roleId ? { roleId: payload.roleId } : {}),
           workspaceDir: payload.workspaceDir,
           sessionId: payload.sessionId
         })
@@ -542,7 +528,6 @@ registerWorkspaceIpc({
   terminalManager,
   workspaceStore,
   waitForStartup: () => startupReady,
-    onWorkspacesChanged: () => notifyCloudWorkspacesChanged()
 })
 
 registerGitIpc({
@@ -561,8 +546,7 @@ function confirmBeforeUpdateInstall(): boolean {
     hasDrafts ||
     agentRegistry.listRunning().length > 0 ||
     approvalBroker.pendingCount > 0 ||
-    terminalManager.hasRecentActivity(3000) ||
-    Boolean(getCloudDeviceAgent()?.hasActiveTasks())
+    terminalManager.hasRecentActivity(3000)
 
   if (!hasActiveWork) {
     return true
@@ -622,167 +606,18 @@ registerAuxWindowIpc({
   },
 })
 
-// 主进程同步追踪云端运行中工单数与未读数，即使窗口收进托盘也能刷新角标（F-32 / C-03c）
-const cloudTrayTaskStatuses = new Map<string, string>()
-let cloudTrayUnreadCount = 0
-const CLOUD_ACTIVE_TRAY_STATUSES = new Set(['assigned', 'running', 'waiting_human'])
-
-function syncCloudTrayBadge(): void {
-  let runningTasks = 0
-  for (const status of cloudTrayTaskStatuses.values()) {
-    if (CLOUD_ACTIVE_TRAY_STATUSES.has(status)) runningTasks += 1
-  }
-  updateTrayBadge({ runningTasks, unreadCount: cloudTrayUnreadCount })
-}
-
-function updateCloudTrayFromFrame(raw: unknown): void {
-  if (!raw || typeof raw !== 'object') return
-  const frame = raw as Record<string, unknown>
-  if (frame.type === 'snapshot' && frame.snapshot && typeof frame.snapshot === 'object') {
-    const snap = frame.snapshot as Record<string, unknown>
-    cloudTrayTaskStatuses.clear()
-    if (Array.isArray(snap.tasks)) {
-      for (const item of snap.tasks) {
-        if (item && typeof item === 'object') {
-          const id = String((item as Record<string, unknown>).id ?? '')
-          const status = String((item as Record<string, unknown>).status ?? '')
-          if (id && status) cloudTrayTaskStatuses.set(id, status)
-        }
-      }
-    }
-    cloudTrayUnreadCount =
-      typeof snap.unreadCount === 'number' && Number.isFinite(snap.unreadCount)
-        ? Math.max(0, Math.floor(snap.unreadCount))
-        : 0
-    syncCloudTrayBadge()
-    return
-  }
-  if (frame.type === 'event' && frame.event && typeof frame.event === 'object') {
-    const event = frame.event as Record<string, unknown>
-    if (event.type === 'task' && event.task && typeof event.task === 'object') {
-      const task = event.task as Record<string, unknown>
-      const id = String(task.id ?? '')
-      const status = String(task.status ?? '')
-      if (id && status) {
-        const prevStatus = cloudTrayTaskStatuses.get(id)
-        cloudTrayTaskStatuses.set(id, status)
-        if (cloudTrayTaskStatuses.size > 200) {
-          const firstKey = cloudTrayTaskStatuses.keys().next().value
-          if (firstKey) cloudTrayTaskStatuses.delete(firstKey)
-        }
-        if (
-          prevStatus !== status &&
-          (status === 'waiting_human' ||
-            status === 'done' ||
-            status === 'failed' ||
-            status === 'cancelled' ||
-            status === 'interrupted' ||
-            status === 'expired' ||
-            status === 'rejected')
-        ) {
-          cloudTrayUnreadCount += 1
-        }
-        syncCloudTrayBadge()
-      }
-    } else if (event.type === 'read_state') {
-      cloudTrayUnreadCount =
-        typeof event.unreadCount === 'number' && Number.isFinite(event.unreadCount)
-          ? Math.max(0, Math.floor(event.unreadCount))
-          : 0
-      syncCloudTrayBadge()
-    } else if (event.type === 'approval_request') {
-      cloudTrayUnreadCount += 1
-      syncCloudTrayBadge()
-    } else if (event.type === 'subagent_run' && event.run && typeof event.run === 'object') {
-      const run = event.run as Record<string, unknown>
-      const status = String(run.status ?? '')
-      const id = String(run.id ?? '')
-      const prevStatus = id ? cloudNotificationTrackers.subagentStatuses.get(id) : undefined
-      if (id && prevStatus !== status && (status === 'completed' || status === 'failed')) {
-        cloudTrayUnreadCount += 1
-        syncCloudTrayBadge()
-      }
-    } else if (event.type === 'message_end') {
-      const messageId = String(event.messageId ?? '')
-      const text = String(event.text ?? '').trim()
-      if (!messageId.startsWith('u-') && text) {
-        cloudTrayUnreadCount += 1
-        syncCloudTrayBadge()
-      }
-    }
-  }
-}
-
-const cloudNotificationTrackers: CloudNotificationTrackers = {
-  taskStatuses: new Map<string, string>(),
-  subagentStatuses: new Map<string, string>(),
-  roleNames: new Map<string, string>(),
-}
-
-const cloudIpcContext: CloudIpcContext = {
-  logger: agentLogger,
-  listWorkspacePaths: () => workspaceStore.list().map((record) => record.path),
-  onStateChange: (state) => {
-    if (state.status === 'unlinked') {
-      cloudTrayTaskStatuses.clear()
-      cloudTrayUnreadCount = 0
-      cloudNotificationTrackers.taskStatuses.clear()
-      cloudNotificationTrackers.subagentStatuses.clear()
-      cloudNotificationTrackers.roleNames?.clear()
-      cloudNotificationTrackers.lastStructuredCompleteAt = undefined
-      syncCloudTrayBadge()
-    }
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('cloud:state', state)
-      }
-    }
-  },
-  onClientFrame: (frame) => {
-    updateCloudTrayFromFrame(frame)
-    const cloudNotice = extractCloudFrameNotification(
-      frame,
-      cloudNotificationTrackers,
-      getAppSettingsCache().language
-    )
-    if (cloudNotice) {
-      notificationRouter.notify(cloudNotice)
-    }
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('cloud:client-frame', frame)
-      }
-    }
-  },
-  onClientState: (state) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('cloud:client-state', state)
-      }
-    }
-  }
-}
-
-let lastUseSystemProxy: boolean | undefined
-
 registerSettingsIpc({
   onSettingsSaved: (saved) => {
     syncAllTitleBarOverlays(saved.theme)
     const useSystemProxy = saved.useSystemProxy !== false
-    const proxyChanged = lastUseSystemProxy !== undefined && lastUseSystemProxy !== useSystemProxy
-    lastUseSystemProxy = useSystemProxy
     for (const workspaceDir of agentRegistry.listWorkspaces()) {
       agentRegistry.get(workspaceDir)?.pushSyncState?.()
     }
     pluginManager.syncSystemProxy(useSystemProxy)
-    if (proxyChanged) {
-      reconnectCloudForProxyChange()
-    }
   }
 })
 registerWebSearchIpc()
 registerMcpIpc({ agentRegistry, logger: agentLogger })
-registerCloudIpc(cloudIpcContext)
 
 // 初始化应用目录结构
 async function initAppDirectories() {
@@ -1091,50 +926,12 @@ app.whenReady().then(async () => {
   }
 
   await initAppDirectories()
-  // 默认拒绝所有 Chromium Web 权限请求与权限检查（fail-closed）；
-  // 仅向可信应用源（pw-app://bundle 或开发服同源）放行纯麦克风（audio-only）媒体权限供云端语音消息录制
+  // 默认拒绝所有 Chromium Web 权限请求与权限检查（fail-closed）
   if (session?.defaultSession) {
-    const isTrustedMediaOrigin = (rawUrl: string): boolean => {
-      if (!rawUrl) return false
-      if (isAppUrl(rawUrl)) return true
-      const devServerUrl = process.env.VITE_DEV_SERVER_URL
-      if (devServerUrl) {
-        try {
-          return new URL(rawUrl).origin === new URL(devServerUrl).origin
-        } catch {
-          return false
-        }
-      }
-      return false
-    }
-    session.defaultSession.setPermissionRequestHandler?.((wc, permission, callback, details) => {
-      if (permission === 'media') {
-        const originUrl =
-          (details as { requestingUrl?: string } | undefined)?.requestingUrl || wc?.getURL?.() || ''
-        const mediaTypes = (details as { mediaTypes?: unknown } | undefined)?.mediaTypes
-        const isAudioOnly =
-          Array.isArray(mediaTypes) &&
-          mediaTypes.length > 0 &&
-          mediaTypes.every((kind) => kind === 'audio')
-        if (isTrustedMediaOrigin(originUrl) && isAudioOnly) {
-          callback(true)
-          return
-        }
-      }
+    session.defaultSession.setPermissionRequestHandler?.((_wc, _permission, callback) => {
       callback(false)
     })
-    session.defaultSession.setPermissionCheckHandler?.((_wc, permission, requestingOrigin, details) => {
-      if (permission === 'media') {
-        const mediaType = (details as { mediaType?: string } | undefined)?.mediaType
-        if (
-          isTrustedMediaOrigin(requestingOrigin) &&
-          (mediaType === 'audio' || mediaType === undefined)
-        ) {
-          return true
-        }
-      }
-      return false
-    })
+    session.defaultSession.setPermissionCheckHandler?.(() => false)
   }
   // 外壳协议必须在任何 loadURL 之前注册；辅助窗口依赖它拿到同源文档
   registerAppProtocol(path.join(__dirname, '../dist'))
@@ -1154,8 +951,7 @@ app.whenReady().then(async () => {
     console.error('[Main] Failed to load settings before window creation:', error)
   }
   setAppSettingsCache(startupSettings)
-  lastUseSystemProxy = startupSettings.useSystemProxy !== false
-  // 系统代理包装必须在任何出站请求（云端连接、供应商刷新、Agent、GitHub）之前装好；设置里的开关热生效
+  // 系统代理包装必须在任何出站请求（供应商刷新、Agent、GitHub）之前装好；设置里的开关热生效
   installSystemProxy({
     getEnabled: () => getAppSettingsCache().useSystemProxy !== false
   })
@@ -1180,17 +976,12 @@ app.whenReady().then(async () => {
     getLanguage: () => getAppSettingsCache().language,
     showMainWindow: () => showMainWindow(),
     quit: () => quitApplication(),
-    getMainWindow: () => mainWindow
   })
 
   // SQLite 播种与联网配置不阻塞首屏；最近工作区 IPC 会等它完成。
   startupReady = (async () => {
     await seedTrustedWorkspaces()
     await initializeWebSearch()
-    // 已配对才连云端；失败只记日志，不影响应用启动
-    await startCloudDeviceAgentIfLinked(cloudIpcContext).catch((error) =>
-      console.warn('[Main] Cloud device agent unavailable:', error)
-    )
   })()
   void startupReady.catch((error) => console.warn('[Main] Startup preparation failed:', error))
 
@@ -1311,12 +1102,6 @@ async function shutdownApplication(): Promise<void> {
       [
         { name: 'approval-broker', timeoutMs: 400, run: () => approvalBroker.dispose() },
         { name: 'agents', timeoutMs: 1600, run: () => agentRegistry.disposeAll() },
-        // 云端工单：先把自己标 interrupted 并冲队列（内部 flush 1.5s），超时必须大于 flush 上限
-        {
-          name: 'cloud-device',
-          timeoutMs: 1700,
-          run: () => shutdownCloudDeviceAgent()
-        },
         { name: 'worktree-deps', timeoutMs: 400, run: () => disposeAllCoordinators() },
         {
           name: 'workspace-tasks',

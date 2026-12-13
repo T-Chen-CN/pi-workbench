@@ -12,7 +12,6 @@
  * - deleteSession 清理无 .jsonl 落盘会话的 sidecar extras
  * - completeAuxiliaryPrompt 回退到 resolveActiveModel()
  * - worktree-extension Windows 路径大小写归一化
- * - cloudWorkspaceInfoSchema 校验 defaultBranch
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -23,10 +22,6 @@ import { AgentManager, type AgentConfig } from '../../pi-bridge/src/agent-manage
 import { isPiOffline, normalizePiOfflineEnv } from '../../pi-bridge/src/agent-catalog'
 import { extractTitleSourceTexts } from '../../pi-bridge/src/agent-projections'
 import { createWorktreeExtension } from '../../pi-bridge/src/worktree-extension'
-import {
-  CLOUD_PROTOCOL_VERSION,
-  parseDeviceToServerFrame,
-} from '../../pi-bridge/src/cloud-protocol'
 
 const sdk = vi.hoisted(() => ({
   createAgentSession: vi.fn(),
@@ -463,7 +458,7 @@ describe('AgentManager 生命周期与并发修复', () => {
   })
 })
 
-describe('worktree-extension 与 cloud-protocol 回归', () => {
+describe('worktree-extension 回归', () => {
   it('worktree-extension 在 Windows 下大小写不敏感地判定当前工作树相同', async () => {
     const scheduleRoot = vi.fn()
     const currentRoot = process.platform === 'win32' ? 'C:\\Repo\\Main' : '/repo/main'
@@ -487,34 +482,5 @@ describe('worktree-extension 与 cloud-protocol 回归', () => {
     const out = await tool!.execute('call-1', { target: 'main' })
     expect(out.content[0].text).toContain('already using the requested worktree')
     expect(scheduleRoot).not.toHaveBeenCalled()
-  })
-
-  it('cloudWorkspaceInfoSchema 校验 defaultBranch 字段（接受合法字符串，拒绝非法类型与超长串）', () => {
-    const valid = parseDeviceToServerFrame(
-      JSON.stringify({
-        v: CLOUD_PROTOCOL_VERSION,
-        type: 'workspaces',
-        workspaces: [{ path: '/repo', name: 'repo', isGit: true, defaultBranch: 'main' }],
-      })
-    )
-    expect(valid.ok).toBe(true)
-
-    const badType = parseDeviceToServerFrame(
-      JSON.stringify({
-        v: CLOUD_PROTOCOL_VERSION,
-        type: 'workspaces',
-        workspaces: [{ path: '/repo', name: 'repo', isGit: true, defaultBranch: 12345 }],
-      })
-    )
-    expect(badType).toMatchObject({ ok: false, code: 'invalid-frame' })
-
-    const tooLong = parseDeviceToServerFrame(
-      JSON.stringify({
-        v: CLOUD_PROTOCOL_VERSION,
-        type: 'workspaces',
-        workspaces: [{ path: '/repo', name: 'repo', isGit: true, defaultBranch: 'a'.repeat(300) }],
-      })
-    )
-    expect(tooLong).toMatchObject({ ok: false, code: 'invalid-frame' })
   })
 })

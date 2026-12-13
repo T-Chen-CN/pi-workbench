@@ -614,17 +614,9 @@ describe('SessionController turn state machine & lifecycle', () => {
 describe('pi-bridge browser-safe subpaths (zero node:* imports)', () => {
   const repoRoot = path.resolve(__dirname, '../..')
 
-  it('resolves pi-bridge/protocol, pi-bridge/presets, and pi-bridge/images exports', async () => {
-    const protocol = await import('pi-bridge/protocol')
+  it('resolves pi-bridge/presets and pi-bridge/images exports', async () => {
     const presets = await import('pi-bridge/presets')
     const images = await import('pi-bridge/images')
-
-    expect(protocol.CLOUD_PROTOCOL_VERSION).toBe(1)
-    expect(
-      protocol.parseClientToServerFrame(
-        JSON.stringify({ v: protocol.CLOUD_PROTOCOL_VERSION, type: 'ping', at: 123 })
-      )
-    ).toMatchObject({ ok: true })
 
     expect(presets.PROVIDER_PRESETS.length).toBeGreaterThan(0)
     expect(presets.isPresetProviderId('openai')).toBe(true)
@@ -645,12 +637,8 @@ describe('pi-bridge browser-safe subpaths (zero node:* imports)', () => {
       /\bfrom\s+['"](?:node:|fs(?:\/promises)?|path|os|crypto|child_process|http|https|net|tls|url|stream|worker_threads|@earendil-works\/pi-)/
 
     const files = [
-      path.join(repoRoot, 'pi-bridge/src/protocol.ts'),
-      path.join(repoRoot, 'pi-bridge/src/cloud-protocol.ts'),
       path.join(repoRoot, 'pi-bridge/src/presets.ts'),
       path.join(repoRoot, 'pi-bridge/src/images.ts'),
-      path.join(repoRoot, 'pi-bridge/dist/protocol.js'),
-      path.join(repoRoot, 'pi-bridge/dist/cloud-protocol.js'),
       path.join(repoRoot, 'pi-bridge/dist/presets.js'),
       path.join(repoRoot, 'pi-bridge/dist/images.js'),
     ]

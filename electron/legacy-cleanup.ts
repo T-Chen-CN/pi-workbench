@@ -29,6 +29,8 @@ const STATE_FILE = ['config', 'migrations.json'] as const
 
 /** 迁移 id 一旦发布就不要改：改了等于让老用户重跑一遍 */
 export const CLOUD_AGENT_REMOVED = 'cloud-agent-removed'
+/** 0.13.0 移除内置 Pi 云端 Agent：清理旧用户盘上的配对凭据、工单台账与云附件缓存 */
+export const CLOUD_AGENT_V2_REMOVED = 'cloud-agent-v2-removed'
 
 /**
  * 已删除功能的残留路径（相对 appDir）。
@@ -46,6 +48,16 @@ const CLOUD_AGENT_LEFTOVERS: string[] = [
   path.join('data', 'agent', 'dispatch-ledger.json.bak'),
   // 派活轨迹
   path.join('cache', 'dispatch-traces'),
+]
+
+const CLOUD_AGENT_V2_LEFTOVERS: string[] = [
+  // 配对凭据（safeStorage 加密 token）
+  path.join('config', 'cloud-link.json'),
+  path.join('config', 'cloud-link.json.bak'),
+  // 终端工单台账与独立工单会话目录
+  path.join('data', 'cloud'),
+  // 桌面端下载的云附件缓存
+  path.join('cache', 'cloud-attachments'),
 ]
 
 function readState(appDir: string): MigrationState {
@@ -81,19 +93,25 @@ export function runLegacyCleanups(appDir: string, log: MigrationLog = console): 
   const state = readState(appDir)
   const executed: string[] = []
 
-  if (!state.applied[CLOUD_AGENT_REMOVED]) {
+  const migrations: ReadonlyArray<{ id: string; paths: readonly string[] }> = [
+    { id: CLOUD_AGENT_REMOVED, paths: CLOUD_AGENT_LEFTOVERS },
+    { id: CLOUD_AGENT_V2_REMOVED, paths: CLOUD_AGENT_V2_LEFTOVERS },
+  ]
+
+  for (const migration of migrations) {
+    if (state.applied[migration.id]) continue
     try {
-      const removed = CLOUD_AGENT_LEFTOVERS.filter((relative) => removePath(appDir, relative))
-      state.applied[CLOUD_AGENT_REMOVED] = Date.now()
+      const removed = migration.paths.filter((relative) => removePath(appDir, relative))
+      state.applied[migration.id] = Date.now()
       writeJsonAtomicSync(path.join(appDir, ...STATE_FILE), state)
-      executed.push(CLOUD_AGENT_REMOVED)
+      executed.push(migration.id)
       log.info(
-        `[Migration] ${CLOUD_AGENT_REMOVED}: cleaned ${removed.length} leftover path(s)`,
+        `[Migration] ${migration.id}: cleaned ${removed.length} leftover path(s)`,
         removed
       )
     } catch (error) {
       // 不写标记：下次启动再试一次
-      log.warn(`[Migration] ${CLOUD_AGENT_REMOVED} failed, will retry next launch:`, error)
+      log.warn(`[Migration] ${migration.id} failed, will retry next launch:`, error)
     }
   }
 

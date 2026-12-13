@@ -424,11 +424,9 @@ export const piAgentAPI = {
     }
   },
 
-  /** 桌面通知点击：定位到工作区与会话，或切换至云端视图与对应角色 */
+  /** 桌面通知点击：定位到工作区与会话 */
   onNotifyClick(
     callback: (payload: {
-      target?: 'cloud'
-      roleId?: string
       workspaceDir: string | null
       sessionId: string
     }) => void
